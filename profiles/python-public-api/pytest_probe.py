@@ -346,7 +346,7 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
                 saved[check.method] = line, check
         for line, check in contracts["item_checks"](test_tree, source_lines):
             if (line in allowed and check.name in definitions
-                    and (check.predicate or check.local or definitions[check.name].decorator_list)):
+                    and (check.parameter or check.predicate or check.local or definitions[check.name].decorator_list)):
                 unowned[check.method] = line, check
     field_lines = set()
     if results:
@@ -369,6 +369,7 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
             late = []
             remaining = []
             predicates = []
+            parameters = []
             self.fallback = {}
             for item in items:
                 name = (getattr(item, "originalname", None) or item.name).removeprefix("test_")
@@ -390,7 +391,7 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
                         # A decorator hides the real call from the direct frame check.
                         # Preserve this item's slot and trace that specific wrapper.
                         hint = unowned.get(code.co_firstlineno)
-                        if (hint and not hint[1].local and not hint[1].predicate
+                        if (hint and not hint[1].local and not hint[1].predicate and not hint[1].parameter
                                 and not item.cls and type(item.obj) is type(sample)):
                             self.fallback[item.nodeid] = hint
                     elif code and code.co_filename == str(target) and code.co_firstlineno in saved:
@@ -400,15 +401,21 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
                           and code.co_firstlineno in unowned and type(item.obj) is type(sample)):
                         self.owners[item.nodeid] = None
                         hint = unowned[code.co_firstlineno]
+                        if hint[1].parameter:
+                            params = getattr(getattr(item, "callspec", None), "params", {})
+                            if params.get(hint[1].parameter) is None:
+                                continue
+                            parameters.append(item)
+                        else:
+                            (predicates if hint[1].predicate else remaining).append(item)
                         self.fallback[item.nodeid] = hint
-                        (predicates if hint[1].predicate else remaining).append(item)
             # Existing owners keep their slots, including on the released profile.
             items[:] = ([
                 group[i]
                 for i in range(max(map(len, groups.values()), default=0))
                 for group in groups.values()
                 if i < len(group)
-            ] + extra + late + remaining + predicates)[:test_limit]
+            ] + extra + late + remaining + predicates + parameters)[:test_limit]
 
         @pytest.hookimpl(hookwrapper=True)
         def pytest_runtest_call(self, item):
@@ -611,7 +618,12 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
                                expression=statement, expected=statement, source="test", edges=[],
                                observed="assertion passed" if report.passed else "returned " + self.returns[line],
                                status="guarded" if report.passed else "defect")
-                    if self.by_item and comparison.check.predicate:
+                    if self.by_item and comparison.check.parameter:
+                        row["parameter_check"] = True
+                        row["expression"] = f"pytest {item.nodeid[:180]} line {line}: {statement}"
+                        if report.failed:
+                            row["observed"] += f" (expected {comparison.value!r})"
+                    elif self.by_item and comparison.check.predicate:
                         row["predicate_check"] = True
                         row["expression"] = f"pytest {item.nodeid[:180]} line {line}: {statement}"
                         if report.failed:

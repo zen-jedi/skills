@@ -3922,3 +3922,58 @@ def test_predicate_credited_items_agree_with_replayed_witnesses():
         assert Counter(c for v in votes for c in v["claimed"]) == Counter(supported.keys())
         assert all(not v["claimed"] for v in votes if v["arm"] == "before" or v["mode"] != "fault")
         assert sum(v["hits"] for v in votes) == 3
+
+
+CASE_PARAMETER = DATA.parent / "r1_caseparam_20261231"
+
+
+def test_case_parameter_registration_and_disjoint_transfers():
+    raw = (CASE_PARAMETER / "registration.json").read_bytes()
+    assert digest(raw) == "9cbcbf3ac77a5690fec3dbe89ecb2af7e29b47fc8d78c6a72122d00606153e77"
+    reg = json.loads(raw)
+    data = (CASE_PARAMETER / "plan.json").read_bytes()
+    assert digest(data) == reg["plan_sha256"]
+    plan = json.loads(data)
+    check_bindings(CASE_PARAMETER, plan, reg, "bench/r1-caseparam.json")
+    assert plan["prior_plan"] == digest((PREDICATE / "plan.json").read_bytes())
+    assert set(plan["history"]) == {"isodate"} and "isodate" not in plan["corpus"]
+    assert len(plan["corpus"]) == 3 and {c["kind"] for c in plan["corpus"].values()} == {"constructed"}
+    phases = ("clean", "control", "fault")
+    seeds = (927007, 927023)
+    order = plan["order"]
+    expected = product(("before", "after"), plan["corpus"], phases, seeds)
+    assert Counter(map(tuple, order[:36])) == Counter(expected)
+    assert Counter(map(tuple, order[36:])) == Counter(product(["history_after"], ["isodate"], phases, seeds))
+    packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", CASE_PARAMETER)}
+    first = {}
+    for a, b in zip(order[:36:2], order[1:36:2], strict=True):
+        assert a[0] != b[0] and a[1:] == b[1:]
+        key = tuple(a[1:3])
+        if key in first:
+            assert first[key] != a[0]
+        first[key] = a[0]
+        old, new = (packets[arm, *key] for arm in ("before", "after"))
+        assert old["sha"] == new["sha"] and new["selected"][:len(old["selected"])] == old["selected"]
+    assert len({v["request_sha256"] for v in rows("votes", CASE_PARAMETER)}) == 42
+    _panel_accounting(CASE_PARAMETER, "2026-12-31T20:38:24+00:00", 42, 6, history_total=2)
+
+
+def test_case_parameter_primary_votes_match_confirmed_item_replays():
+    causes = json.loads((CASE_PARAMETER / "causes.json").read_bytes())
+    assert all(c["confirmed"] and c["results"] == [False, True, True] for c in causes)
+    supported = {(c["name"], c["component"], c["ballot"]["behavior"]) for c in causes}
+    for packet in rows("packets", CASE_PARAMETER):
+        if packet["mode"] != "fault" or packet["arm"] == "before":
+            assert not packet["defects"]
+            continue
+        target = packet["name"] == "isodate"
+        assert len(packet["defects"]) == (13 if target else 1)
+        for defect in packet["defects"]:
+            assert (packet["name"], defect["component"], defect["behavior"]) in supported
+            assert defect["test"] in defect["behavior"]
+            if target:
+                assert defect["component"] == "src/isodate/isodatetime.py::parse_datetime"
+                assert defect["line"] == 18 and defect["test_line"] == 148
+    for vote in rows("votes", CASE_PARAMETER):
+        assert vote["claimed"] == vote["confirmed"]
+        assert vote["hits"] == int(vote["arm"] != "before" and vote["mode"] == "fault")

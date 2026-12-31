@@ -478,9 +478,9 @@ def _example_inventory(module, source, area, *, contracts=False):
         # Store separately. Only blind v6 may use this lead, even on a cache hit.
         area["runner_assertions"] = list(_root_unittest_lines(module, lines))
     if contracts and len(source) <= 512_000 and ("direct_assertions" in area or "runner_assertions" in area):
-        items = [line for line, _ in item_checks(module, lines)]
-        if items:
-            area["item_assertions"] = items
+        for line, check in item_checks(module, lines):
+            key = "parameter_assertions" if check.parameter else "item_assertions"
+            area.setdefault(key, []).append(line)
         saved = [line for line, _ in saved_expected_checks(module, lines)]
         if saved:
             area["saved_assertions"] = saved

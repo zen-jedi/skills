@@ -374,9 +374,11 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
     # A fallback pytest item must not reorder a full ballot, even by changing
     # which components are considered implicated or related to a defect.
     predicates = []
+    parameters = []
     implicated = {(r["path"], r["name"].split(".")[-1]) for r in rows
-                  if r["status"] == "defect" and not (extended and r.get("predicate_check"))}
+                  if r["status"] == "defect" and not (extended and (r.get("predicate_check") or r.get("parameter_check")))}
     rows.sort(key=lambda r: (
+        extended and bool(r.get("parameter_check")),
         extended and bool(r.get("predicate_check")),
         r["status"] != "defect",
         (r["path"], r["name"].split(".")[-1]) not in implicated,
@@ -488,6 +490,9 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
             option["behavior"] += " | preservation reference " + r["preservation_sha"]
         if extended:
             ballot_sources[id(option)] = observations[id(r)]
+            if r.get("parameter_check"):
+                parameters.append(option)
+                continue
             if r.get("predicate_check"):
                 predicates.append(option)
                 continue
@@ -501,13 +506,15 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
     )
     leads = _packet_leads(root, report, defects)
     controls = _control_selection(options, replays, defects, leads, extended)
-    if predicates:
-        options.extend(predicates)
-        extra = _defect_selection([o for o in predicates if o["status"] == "defect"], 16 - len(defects))
+    for deferred in (predicates, parameters):
+        if not deferred:
+            continue
+        options.extend(deferred)
+        extra = _defect_selection([o for o in deferred if o["status"] == "defect"], 16 - len(defects))
         defects.extend(extra)
         covered = {o["component"] for o in extra}
         leads = [lead for lead in leads if lead["component"] not in covered]
-        passing = [o for o in predicates if o["status"] == "guarded"]
+        passing = [o for o in deferred if o["status"] == "guarded"]
         controls.extend(_control_selection(passing, passing, [], [], True)[:28 - len(controls)])
     selected = defects[:16] + controls
 
