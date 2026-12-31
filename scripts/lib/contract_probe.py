@@ -1211,6 +1211,112 @@ def testcase_methods(module):
                 yield method
 
 
+class RaisedCheck(NamedTuple):
+    method: int
+    name: str
+    module: str | None
+    arguments: tuple
+    value: object
+    raise_line: int
+
+
+def _branch_literal(value):
+    return _saved_scalar(value) or type(value) is float and math.isfinite(value)
+
+
+def _raised_checks(module, lines):
+    """A lone comparison may lead to a paired replay. Never infer a failure here."""
+    for test in module.body:
+        if (not isinstance(test, ast.FunctionDef) or not test.name.startswith("test_") or test.decorator_list
+                or test.args.args or test.args.posonlyargs or test.args.kwonlyargs
+                or test.args.vararg or test.args.kwarg):
+            continue
+        body = test.body[1:] if ast.get_docstring(test, clean=False) is not None else test.body
+        match body:
+            case [ast.If(
+                test=ast.Compare(left=ast.Call(args=args, keywords=[]) as call, ops=[ast.NotEq()],
+                                 comparators=[ast.Constant(value=value)]),
+                body=[ast.Raise(exc=ast.Call(func=ast.Name(id="AssertionError"), args=[], keywords=[]),
+                                cause=None) as failure], orelse=[],
+            ) as branch]:
+                pass
+            case _:
+                continue
+        if (branch.lineno != call.lineno or branch.test.end_lineno != branch.lineno
+                or failure.lineno <= branch.lineno or failure.lineno != failure.end_lineno
+                or len(lines[branch.lineno - 1]) >= 200 or not _branch_literal(value)
+                or not 1 <= len(args) <= 4
+                or not all(isinstance(a, ast.Constant) and _branch_literal(a.value) for a in args)):
+            continue
+        match call.func:
+            case ast.Name(id=name):
+                alias = None
+            case ast.Attribute(value=ast.Name(id=alias), attr=name):
+                pass
+            case _:
+                continue
+        yield branch.lineno, RaisedCheck(test.lineno, name, alias, tuple(a.value for a in args), value, failure.lineno)
+
+
+def _bound_function(scope, name, frame):
+    binding = scope.get(name)
+    return (type(binding) is FunctionType and binding.__code__ is frame.f_code
+            and binding.__globals__ is frame.f_globals and frame.f_globals.get(name) is binding)
+
+
+class RaisedComparison:
+    """Bind a single return to the branch and the actual pytest outcome in that frame."""
+
+    error = AssertionError  # Save the built-in before importing the test module.
+
+    def __init__(self, check, code):
+        self.check = check
+        self.code = code
+        self.value = check.value
+        self.frame = self.caller = self.result = None
+        self.valid = True
+
+    def _binding(self, caller, frame):
+        scope = caller.f_globals
+        if not _bound_function(scope, self.code.co_name, caller):
+            return False
+        if self.check.module:
+            module = scope.get(self.check.module)
+            if type(module) is not ModuleType:
+                return False
+            scope = vars(module)
+        code = frame.f_code
+        args = self.check.arguments
+        if (not _bound_function(scope, self.check.name, frame)
+                or code.co_argcount != len(args) or code.co_kwonlyargcount or code.co_flags & 0x0C):
+            return False
+        local = frame.f_locals
+        return all(type(local.get(k)) is type(v) and local[k] == v
+                   for k, v in zip(code.co_varnames[:len(args)], args, strict=True))
+
+    def capture(self, frame, event, arg):
+        if not self.valid:
+            return
+        if frame is self.frame and event == "return":
+            self.result = arg if _branch_literal(arg) else None
+        if event == "call" and frame.f_back and frame.f_back.f_code is self.code:
+            if self.frame is not None or not self._binding(frame.f_back, frame):
+                self.valid = False
+                return
+            self.caller, self.frame = frame.f_back, frame
+
+    def confirmed(self, report, error, line):
+        if (not self.valid or self.result is None or hasattr(report, "wasxfail")
+                or self.caller.f_globals.get("AssertionError", self.caller.f_builtins.get("AssertionError")) is not self.error):
+            return False
+        if report.passed:
+            return self.result == self.value
+        if (report.failed and self.result != self.value and error and error.type is self.error and error.traceback):
+            last = error.traceback[-1]
+            return last.frame.raw is self.caller and last.lineno + 1 == self.check.raise_line
+        return False
+
+
 class DictionaryLoop(NamedTuple):
     key: str
     module: str | None
@@ -1265,7 +1371,8 @@ class SavedExpected(NamedTuple):
 
 
 def saved_expected_checks(module, lines):
-    """TestCase methods checking one local literal or a bounded literal dictionary."""
+    """Fallback comparisons for an isolated replay, including explicit assertion raises."""
+    yield from _raised_checks(module, lines)
     for method in testcase_methods(module):
         args = method.args
         if (not 2 <= len(method.body) <= 9 or args.posonlyargs or args.kwonlyargs or args.defaults
@@ -1369,9 +1476,7 @@ class SavedComparison:
                 if type(module) is not ModuleType:
                     return False
                 scope = vars(module)
-        binding = scope.get(check.name)
-        return (type(binding) is FunctionType and binding.__code__ is code
-                and binding.__globals__ is frame.f_globals and frame.f_globals.get(check.name) is binding)
+        return _bound_function(scope, check.name, frame)
 
 
     def capture(self, frame, event, arg):
