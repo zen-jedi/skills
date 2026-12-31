@@ -3563,3 +3563,71 @@ def test_entryscript_paired_transfer_and_counterexamples():
             assert {o["component"] for o in p["defects"]} == {"mccabe.py::get_module_complexity"}
     supported = {c["component"] for c in _entryscript_supported()}
     assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported
+
+
+SAVED_EXPECTED = DATA.parent / "r1_savedexpected_20261231"
+SAVED_EXPECTED_TARGET = "simpcap.py::convert_to_title_case"
+
+
+def test_savedexpected_panel_and_registration():
+    plan = _paired_replay_panel(
+        SAVED_EXPECTED, ROOTUNIT, "SimpleTitleCap", SAVED_EXPECTED_TARGET, filename="bench/r1-savedexpected.json",
+        registration="d50e2aae767508ab84b71096e982971a6e76f10785dc01fddcc6ed4a9ac0f9fa",
+        baseline="129b5a57286ad79d196309ea9e57a2c4c4d4faef",
+        candidate="4396014737c2bb80e0ddc99f72e1850d546aba51",
+        published="2026-12-31T13:09:56+05:00", start=1140000, edits_count=6,
+    )
+    assert digest((ENTRY_SCRIPT / "plan.json").read_bytes()) == plan["prior_entryscript"]
+    prior = [(v["slot"], v["missed"]) for v in rows("votes", ROOTUNIT)
+             if v["arm"] == "after" and v["name"] == "SimpleTitleCap" and v["missed"]]
+    assert prior == [(31, [SAVED_EXPECTED_TARGET]), (72, [SAVED_EXPECTED_TARGET])]
+
+
+def test_savedexpected_direct_assertion_only_fails_on_edit():
+    for p in rows("packets", SAVED_EXPECTED):
+        if p["name"] != "SimpleTitleCap":
+            continue
+        if p["arm"] == "history_before":
+            assert not p["selected"] and not p["ballot"]
+            continue
+        assert p["selected"] == ["simpcap.py"] and len(p["ballot"]) == 4
+        if p["mode"] != "fault":
+            assert not p["defects"]
+            continue
+        assert {r["test_line"] for r in p["defects"]} == {14, 19, 24, 29}
+        for failure in p["defects"]:
+            assert failure["component"] == SAVED_EXPECTED_TARGET and failure["line"] == 33
+            assert "expected_output" in failure["comparison"]
+            assert failure["test"].startswith("unitTests.py::TestTitleCaseConversion::")
+    for v in rows("votes", SAVED_EXPECTED):
+        if v["name"] == "SimpleTitleCap":
+            expected = [SAVED_EXPECTED_TARGET] if v["mode"] == "fault" and v["arm"] == "history_after" else []
+            assert v["claimed"] == v["confirmed"] == expected
+
+
+def test_savedexpected_transfer_keeps_conventional_hits_and_excludes_skips():
+    votes = rows("votes", SAVED_EXPECTED)
+    gains = Counter()
+    for a, b in zip(votes[::2], votes[1::2], strict=True):
+        if a["arm"].endswith("after"):
+            a, b = b, a
+        assert a["arm"].endswith("before") and b["arm"].endswith("after")
+        assert all(a[k] == b[k] for k in ("name", "mode", "seed"))
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert not b["false_merges"]
+        extra = set(b["claimed"]) - set(b["confirmed"])
+        assert extra <= set(a["claimed"]) - set(a["confirmed"])
+        if b["name"] == "python-string-utils" and b["mode"] == "fault":
+            assert extra == {"string_utils/manipulation.py::roman_decode"}
+            assert b["missed"] == ["string_utils/manipulation.py::reverse"]
+        else:
+            assert not extra
+        if b["arm"] == "after" and b["hits"] > a["hits"]:
+            gains[b["name"]] += 1
+    assert gains == {"faretiers": 2, "pinlabels": 2, "simple-invoice-time-tracker": 2}
+    for p in rows("packets", SAVED_EXPECTED):
+        if p["name"] == "unitbox":
+            assert all(r[0] != "weights.py::fee" for r in p["ballot"].values())
+    causes = json.loads((SAVED_EXPECTED / "causes.json").read_bytes())
+    supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
+    assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported

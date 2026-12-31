@@ -21,7 +21,7 @@ PROBE = LIB / "example_probe.py"
 FIELDS = (
     "status", "reason", "evidence", "documented_examples", "example_leads", "_pytest_setup",
     "public_functions", "example_owners", "assertion_lines", "direct_assertions", "runner_assertions",
-    "contract_hints", "package_exports", "callable_export", "script_lines",
+    "contract_hints", "package_exports", "callable_export", "script_lines", "saved_assertions",
 )
 
 # Cache schema of the static inventory. Generation 2 adds the review ballot
@@ -90,7 +90,7 @@ class Inventory:
         return edges
 
 
-def _probe(source, path, timeout, local, test=None, boundary=False, witness=False, *, script_names=()):
+def _probe(source, path, timeout, local, test=None, boundary=False, witness=False, *, script_names=(), saved_lines=()):
     result = _isolated(
         source,
         ["/usr/bin/python3", "-s", "-P", "-B", "/reviewer.py"],
@@ -108,6 +108,7 @@ def _probe(source, path, timeout, local, test=None, boundary=False, witness=Fals
             # verified concrete call witnesses; the released v5 default never does.
             "witness": witness,
             "script_names": script_names,
+            "saved_lines": saved_lines,
             "timeout": timeout,
             "deadline": time.monotonic() + timeout,
         },
@@ -154,8 +155,10 @@ def _probe(source, path, timeout, local, test=None, boundary=False, witness=Fals
     return output
 
 
-def _observe(source, path, timeout, findings, gaps, local, test=None, boundary=False, witness=False, *, script_names=()):
+def _observe(source, path, timeout, findings, gaps, local, test=None, boundary=False, witness=False, *, script_names=(), saved_lines=()):
     extra = {"script_names": script_names} if script_names else {}
+    if saved_lines:
+        extra["saved_lines"] = saved_lines
     first = _probe(source, path, timeout, local, test, boundary, witness, **extra)
     if "error" in first:
         gaps.append({"path": path, "reason": first["error"], "detail": first.get("detail")})
@@ -219,6 +222,14 @@ def _review_input(rows, gaps, leads):
     }
 
 
+def _unittest_shadowed(areas):
+    return any(("/" + a["path"]).endswith(("/unittest.py", "/unittest/__init__.py")) for a in areas)
+
+
+def _saved_lines(areas):
+    return {a["path"]: a["saved_assertions"] for a in areas if a.get("saved_assertions")}
+
+
 def _linked_tests(areas, edges, *, with_owners=False, standalone=False):
     """Index prospective pytest owners once. Only replay can confirm an assertion."""
     assertions = {a["path"]: set(a["assertion_lines"]) for a in areas if a.get("assertion_lines")}
@@ -226,9 +237,9 @@ def _linked_tests(areas, edges, *, with_owners=False, standalone=False):
     scripts = {a["path"]: set(a["script_lines"]) for a in areas if standalone and a.get("script_lines")}
     direct.update(scripts)
     runners = {}
-    if standalone and not any(
-        ("/" + a["path"]).endswith(("/unittest.py", "/unittest/__init__.py")) for a in areas
-    ):
+    saved = {}
+    if standalone and not _unittest_shadowed(areas):
+        saved = {path: set(lines) for path, lines in _saved_lines(areas).items()}
         runners = {a["path"]: set(a["runner_assertions"]) for a in areas if a.get("runner_assertions")}
         direct.update(runners)
     public = {
@@ -238,11 +249,13 @@ def _linked_tests(areas, edges, *, with_owners=False, standalone=False):
     exports = {a["path"]: a["package_exports"] for a in areas if a.get("package_exports")}
     callables = {a["path"]: a["callable_export"] for a in areas if a.get("callable_export")}
     linked = {}
+    additional = {}
     for edge in edges:
         test = edge["path"]
         if edge["kind"] != "calls":
             continue
-        literal = edge["line"] in direct.get(test, ())
+        local = edge["line"] in saved.get(test, ())
+        literal = local or edge["line"] in direct.get(test, ())
         if not literal and edge["line"] not in assertions.get(test, ()):
             continue
         path, separator, api = edge["target"].partition("::")
@@ -260,7 +273,8 @@ def _linked_tests(areas, edges, *, with_owners=False, standalone=False):
         owner = edge["source"].rsplit("::", 1)[-1]
         named = owner == f"test_{api}" or owner.startswith(f"test_{api}_")
         if named or (literal and (owner.startswith("test") or test in scripts)):
-            linked.setdefault(path, {}).setdefault(test, set()).add(api)
+            pairs = additional if local else linked
+            pairs.setdefault(path, {}).setdefault(test, set()).add(api)
     # Prefer additional owners beyond those already exercised in documentation.
     scores, fallback = {}, {}
     for area in areas:
@@ -270,6 +284,11 @@ def _linked_tests(areas, edges, *, with_owners=False, standalone=False):
             for test, names in linked[path].items():
                 target = fallback if test in runners or test in scripts else scores
                 target.setdefault(path, {})[test] = (len(names - docs), len(names))
+        # New leads cannot buy a higher primary rank or a larger observation budget.
+        for test, names in additional.get(path, {}).items():
+            linked.setdefault(path, {}).setdefault(test, set()).update(names)
+            if test not in scores.get(path, {}):
+                fallback.setdefault(path, {}).setdefault(test, (0, 0))
     return (scores, linked, fallback) if with_owners else scores
 
 
@@ -302,10 +321,12 @@ def _script_args(path, test, scripts, names, gaps):
     return {"script_names": sorted(names)}
 
 
-def _observe_extra(source, path, test, names, timeout, findings, gaps, *, scripts=()):
+def _observe_extra(source, path, test, names, timeout, findings, gaps, *, scripts=(), saved_lines=()):
     """Only new owners witnessed by this test can extend the primary evidence."""
     rows = []
     extra = _script_args(path, test, scripts, names, gaps)
+    if saved_lines:
+        extra["saved_lines"] = saved_lines
     _observe(source, path, timeout, rows, gaps, True, test, boundary=True, witness=True, **extra)
     confirmed = set()
     for row in rows:
@@ -577,7 +598,10 @@ def discover(args):
     )
 
     scripts = {}
+    saved = {}
     if extended_pairing and not (partial or reference):
+        if not _unittest_shadowed(areas):
+            saved = _saved_lines(areas)
         scripts = {a["path"]: len(a["assertion_lines"]) for a in areas if a.get("script_lines")}
 
     def breadth(area):
@@ -643,6 +667,8 @@ def discover(args):
             path = area["path"]
             if path not in fallback or eligible(area):
                 return 0
+            if all(score == (0, 0) for score in fallback[path].values()):
+                return 3
             return 2 if all(test in scripts for test in fallback[path]) else 1
 
         areas.sort(key=fallback_priority)
@@ -707,12 +733,14 @@ def discover(args):
                         paths = candidates(path) if extended_pairing else all_paths
                         test = _paired_test(path, paths, linked.get(path))
                         if test is None and path in fallback:
-                            runners = {t: score for t, score in fallback[path].items() if t not in scripts}
+                            runners = {t: score for t, score in fallback[path].items() if t not in scripts and score[1]}
                             test = _paired_test(path, (), runners or fallback[path])
                     else:
                         test = None
                     primary[path] = test
                     extra = _script_args(path, test, scripts, owners_by_test.get(path, {}).get(test), gaps)
+                    if test in saved:
+                        extra["saved_lines"] = saved[test]
                     # The released default passes the paired-tests flag as the
                     # boundary flag, exactly as before; the extended profile
                     # additionally requests verified concrete call witnesses.
@@ -730,7 +758,8 @@ def discover(args):
                     )
             if extended_pairing and not reference and not partial and not problem:
                 for path, test, names in _extra_pairs(primary, owners_by_test, args.budget - len(planned), gaps, scripts):
-                    _observe_extra(source, path, test, names, args.timeout, findings, gaps, scripts=scripts)
+                    _observe_extra(source, path, test, names, args.timeout, findings, gaps, scripts=scripts,
+                                   saved_lines=saved.get(test, ()))
             if partial and not problem:
                 # A missing test tree is never a passing suite. In particular
                 # do not infer a defect from an opaque repr or exception.

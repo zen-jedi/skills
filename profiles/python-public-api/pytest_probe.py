@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path("/snapshot")
 
 
-def _test_rows(path, target, boundary=False, witness=False):
+def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
     """Observe the paired test module with the distribution's optional pytest, in the snapshot namespace."""
     import ast
     import math
@@ -333,6 +333,16 @@ def _test_rows(path, target, boundary=False, witness=False):
     checks, aliases, identities, dense = direct_checks(test_tree) if test_tree else ({}, {}, {}, False)
     exported = contracts["callable_export"](tree, path.stem) if test_tree else None
     results = contracts["ResultTrace"](path, target, definitions, test_tree) if test_tree else None
+    saved = {}
+    if test_tree and saved_lines:
+        # Capture the standard comparator before loading the snapshot.
+        from unittest import TestCase
+
+        equal = TestCase.assertEqual.__code__
+        allowed = set(saved_lines)
+        for line, check in contracts["saved_expected_checks"](test_tree, source_lines):
+            if line in allowed and check.name in definitions and not definitions[check.name].decorator_list:
+                saved[check.method] = line, check
     field_lines = set()
     if results:
         field_lines.update(results.checks, results.iterations, results.tables, results.durations)
@@ -351,6 +361,7 @@ def _test_rows(path, target, boundary=False, witness=False):
             self.owners = {}
             groups = {}
             extra = []
+            late = []
             for item in items:
                 name = (getattr(item, "originalname", None) or item.name).removeprefix("test_")
                 options = [k for k in definitions if name == k or name.startswith(k + "_")]
@@ -361,20 +372,23 @@ def _test_rows(path, target, boundary=False, witness=False):
                     owner = max(options, key=len)
                     self.owners[item.nodeid] = owner
                     groups.setdefault(owner, []).append(item)
-                elif checks or field_lines:
+                elif checks or field_lines or saved:
                     code = getattr(getattr(item, "obj", None), "__code__", None)
                     if code and code.co_filename == str(target) and any(
                         line in checks or line in field_lines for _, _, line in code.co_lines()
                     ):
                         self.owners[item.nodeid] = None
                         extra.append(item)
+                    elif code and code.co_filename == str(target) and code.co_firstlineno in saved:
+                        self.owners[item.nodeid] = None
+                        late.append(item)
             # Existing owners keep their slots, including on the released profile.
             items[:] = ([
                 group[i]
                 for i in range(max(map(len, groups.values()), default=0))
                 for group in groups.values()
                 if i < len(group)
-            ] + extra)[:test_limit]
+            ] + extra + late)[:test_limit]
 
         @pytest.hookimpl(hookwrapper=True)
         def pytest_runtest_call(self, item):
@@ -397,7 +411,26 @@ def _test_rows(path, target, boundary=False, witness=False):
             callspec = getattr(item, "callspec", None)
             self.params = frozenset(getattr(callspec, "params", ()) or ())
 
+            self.saved_line = None
+            if saved:
+                code = getattr(getattr(item, "obj", None), "__code__", None)
+                if code and code.co_filename == str(target) and code.co_firstlineno in saved:
+                    self.saved_line, spec = saved[code.co_firstlineno]
+                    self.comparison = contracts["SavedComparison"](spec, code, TestCase, equal)
+
             def trace(frame, event, arg):
+                if self.saved_line is not None:
+                    trace_saved = self.comparison
+                    trace_saved.capture(frame, event, arg)
+                    if event == "call" and frame is trace_saved.frame:
+                        line, spec = self.saved_line, trace_saved.check
+                        if (frame.f_code.co_filename == str(path) and frame.f_code.co_qualname == spec.name
+                                and frame.f_code.co_firstlineno == definitions[spec.name].lineno
+                                and frame.f_back.f_lineno == line):
+                            args = _witness_args(frame, spec.name, source_lines[line - 1].strip(), {spec.local})
+                            if args:
+                                self.witnesses[line] = args[0], _return_literal(spec.value)
+                    return
                 if field_lines and frame.f_code.co_filename == results.path:
                     results.capture(frame, event, arg)
                 elif field_lines and event == "call" and frame.f_code is results.equal_code:
@@ -528,6 +561,22 @@ def _test_rows(path, target, boundary=False, witness=False):
             if call.when != "call":
                 return
             report = outcome.get_result()
+            if self.saved_line is not None:
+                line = self.saved_line
+                comparison = self.comparison
+                if self.witnesses.get(line) and comparison.confirmed(report, call.excinfo, line):
+                    name = comparison.check.name
+                    self.returns[line] = _return_literal(comparison.result)
+                    statement = source_lines[line - 1].strip()
+                    row = dict(name=name, line=definitions[name].lineno, test=item.nodeid, test_line=line,
+                               expression=statement, expected=statement, source="test", edges=[],
+                               observed="assertion passed" if report.passed else "returned " + self.returns[line],
+                               status="guarded" if report.passed else "defect")
+                    if report.failed:
+                        row["unittest_failure"] = True
+                    self.attach_witness(row, line)
+                    print(json.dumps({"examples": [row]}), file=stream, flush=True)
+                return
             if witness and call.excinfo and call.excinfo.type is AssertionError and call.excinfo.traceback:
                 last = call.excinfo.traceback[-1]
                 if str(last.path) == str(target) and not hasattr(report, "wasxfail"):
@@ -786,6 +835,7 @@ if __name__ == "__main__":
                 ROOT / request["test"],
                 request.get("boundary", False),
                 request.get("witness", False),
+                request.get("saved_lines", ()),
             )
         )
     )
