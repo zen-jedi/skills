@@ -2,6 +2,7 @@
 
 import ast
 import contextlib
+import doctest
 import importlib
 import inspect
 import io
@@ -514,6 +515,141 @@ def _order_links(rows, contracts):
     return links
 
 
+def _sequence_function(row, modules):
+    """Bind a first doctest (optionally after one import) to the original definition."""
+    path = row["path"]
+    if path not in modules:
+        modules[path] = _load(path)
+    module, tree = modules[path]
+    name = row["name"].rsplit(".", 1)[-1]
+    fn = vars(module)[name]
+    node, = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name]
+    if (type(fn) is not FunctionType or node.decorator_list or fn.__name__ != name
+            or fn.__code__.co_filename != str(ROOT / path) or node.lineno != fn.__code__.co_firstlineno):
+        raise ValueError
+    examples = doctest.DocTestParser().get_examples(ast.get_docstring(node, clean=False))
+    for index, example in enumerate(examples[:2]):
+        if (node.body[0].lineno + example.lineno == row["line"]
+                and example.source.strip() == row["expression"] and example.want.strip() == row["expected"]
+                and not example.options):
+            return module, fn, examples[0].source if index else None
+    raise ValueError
+
+
+def _sequence_repr(value, depth=0):
+    """Reject opaque or abbreviated displays. Never evaluate a displayed object."""
+    if depth > 8:
+        raise ValueError
+    if type(value) is tuple or type(value).__bases__ == (tuple,):
+        if type(value) is not tuple and (not hasattr(type(value), "_fields")
+                                         or type(value).__repr__.__module__ != "collections"):
+            raise ValueError
+        if len(value) > 8:
+            raise ValueError
+        for part in value:
+            _sequence_repr(part, depth + 1)
+    else:
+        _scalar(value)
+    text = repr(value)
+    if len(text) > 320:
+        raise ValueError
+    return text
+
+
+def _sequence_trial(producer, consumer, arg, parent, child):
+    """Restore only the order specified by the independent producer example."""
+    def run(reorder):
+        seq = producer(arg)
+        items = list(itertools.islice(seq, 9))
+        if not 2 <= len(items) <= 8 or repr(items) != parent["observed"]:
+            raise ValueError
+        by_text = {_sequence_repr(x): x for x in items}
+        if len(by_text) != len(items):
+            raise ValueError
+        if reorder:
+            expected = parent["expected"]
+            node = ast.parse(expected, mode="eval").body
+            if not isinstance(node, ast.List) or len(node.elts) != len(items):
+                raise ValueError
+            keys = [ast.get_source_segment(expected, el) for el in node.elts]
+            if set(keys) != by_text.keys():
+                raise ValueError
+            items = [by_text[k] for k in keys]
+            if repr(items) != expected:
+                raise ValueError
+        # Keep the concrete sequence type even for the unchanged control.
+        if type(seq) is type(iter([])):
+            items = iter(items)
+        elif type(seq) is type(reversed([])):
+            items = reversed(items[::-1])
+        elif type(seq) is not list:
+            raise ValueError
+        return _sequence_repr(consumer(items))
+
+    return (_sequence_repr(consumer(producer(arg))) == child["observed"]
+            and run(False) == child["observed"] and run(True) == child["expected"]
+            and _sequence_repr(consumer(producer(arg))) == child["observed"])
+
+
+def _sequence_links(rows, modules):
+    """Resolve a direct list observation and a nested use of the exact same call."""
+    def signature(expr):
+        if len(expr) > 320:
+            raise ValueError
+        inner = ast.parse(expr.strip(), mode="eval").body
+        if not isinstance(inner, ast.Call) or not isinstance(inner.func, ast.Name) or inner.keywords:
+            raise ValueError
+        arg, = inner.args
+        return inner.func.id, _scalar(ast.literal_eval(arg))
+
+    parents = {}
+    for i, row in enumerate(rows):
+        expr = row.get("expression", "")
+        if not row.get("test") and expr.startswith("list(") and expr.endswith(")"):
+            try:
+                fn, value = signature(expr[5:-1])
+                parents.setdefault((fn, repr(value)), []).append(i)
+            except (ValueError, TypeError, SyntaxError, RecursionError):
+                continue
+    if not parents:
+        return []
+    links = []
+    for i, child in enumerate(rows):
+        if child["status"] != "defect" or child.get("test"):
+            continue
+        name = child["name"].rsplit(".", 1)[-1]
+        expr = child.get("expression", "")
+        call = expr[len(name) + 1:-1]
+        if expr != f"{name}({call})":
+            continue
+        try:
+            fn, value = signature(call)
+            j, = parents.get((fn, repr(value)), ())
+            parent = rows[j]
+            if i == j or parent["status"] != "defect" or parent["expression"] != f"list({call})":
+                continue
+            origin, producer, setup = _sequence_function(parent, modules)
+            scope, consumer, prefix = _sequence_function(child, modules)
+            if (producer is consumer or fn != producer.__name__ or setup
+                    or "list" in vars(origin) or name == fn):
+                continue
+            if prefix:
+                statement, = ast.parse(prefix).body
+                if (not isinstance(statement, ast.ImportFrom) or statement.level
+                        or statement.module != origin.__name__ or len(statement.names) != 1
+                        or statement.names[0].name != fn or statement.names[0].asname):
+                    continue
+            elif vars(scope).get(fn) is not producer:
+                continue
+            if _sequence_trial(producer, consumer, value, parent, child):
+                links.append([i, j, dict(method="sequence-order", call=call, observed=parent["observed"],
+                                         substitute=parent["expected"], caller_before=child["observed"],
+                                         caller_after=child["expected"])])
+        except Exception:
+            continue
+    return links
+
+
 def intervene(rows):
     modules, contracts, candidates, text_candidates = {}, {}, [], []
     for index, row in enumerate(rows):
@@ -556,6 +692,7 @@ def intervene(rows):
         except Exception:
             continue
     links.extend(_order_links(rows, contracts))
+    links.extend(_sequence_links(rows, modules))
     return links
 
 

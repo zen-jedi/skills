@@ -1,5 +1,6 @@
 """Recount the preregistered replay comparison without Git, live services or subject code."""
 
+import ast
 import hashlib
 import json
 from collections import Counter
@@ -343,7 +344,19 @@ def _unit_votes(packet, vote):
     for proof in packet["interventions"]:
         child, parent = proof["symptom"], proof["cause"]
         assert proof["replays"] == 2
-        assert proof["control_call"] != proof["call"] and proof["control_before"] != proof["control_after"]
+        if proof["method"] == "sequence-order":
+            left, right = [ast.parse(proof[k], mode="eval").body for k in ("observed", "substitute")]
+            assert isinstance(left, ast.List) and isinstance(right, ast.List)
+            actual, wanted = [[ast.dump(item) for item in node.elts] for node in (left, right)]
+            assert 2 <= len(actual) <= 8 and len(actual) == len(set(actual))
+            assert actual != wanted and sorted(actual) == sorted(wanted)
+            assert proof["caller_before"] != proof["caller_after"] and ballot[child][0] != ballot[parent][0]
+            for key, expr in [(parent, "list"), (child, ballot[child][0].split("::")[-1])]:
+                defect = packet["defects"][int(key[1:]) - 1]
+                assert defect["behavior"].startswith(f"{expr}({proof['call']}) | expected ")
+                assert [defect["component"], defect["line"]] == ballot[key][:2]
+        else:
+            assert proof["control_call"] != proof["call"] and proof["control_before"] != proof["control_after"]
         assert ballot[child][2] == ballot[parent][2] == "defect"
         if proof["method"] == "inverse-order":
             observed, substitute = proof["observed"], proof["substitute"]
@@ -351,12 +364,12 @@ def _unit_votes(packet, vote):
             assert proof["caller_before"].count(observed) == 1
             assert proof["caller_before"].replace(observed, substitute) == proof["caller_after"]
             assert ballot[child][0] != ballot[parent][0]
-        else:
+        elif proof["method"] != "sequence-order":
             assert proof["method"] == "text-subclass"
             assert proof["observed"] == proof["caller_before"] != proof["caller_after"] == proof["substitute"]
         if {child, parent} <= selected:
             selected.remove(child)
-            if proof["method"] == "inverse-order":
+            if proof["method"] in {"inverse-order", "sequence-order"}:
                 component, line, status = ballot[child]
                 defect = packet["defects"][int(child[1:]) - 1]
                 assert [defect["component"], defect["line"]] == [component, line]
@@ -3326,5 +3339,76 @@ def test_pair_coverage_transfer_preserves_hits_and_excludes_skipped_checks():
         if p["name"] == "ci-tests":
             assert not p["selected"] and not p["defects"]
     causes = json.loads((COVERAGE / "causes.json").read_bytes())
+    supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
+    assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported
+
+
+COMPOSITION = DATA.parent / "r1_composition_20261231"
+COMPOSED_CALLS = {
+    "romnomnom": ("src/romnomnom/lexer.py::lex", "src/romnomnom/parser.py::parse"),
+    "deckruns": ("lanes.py::draws", "ranker.py::tally"),
+}
+
+
+def test_sequence_order_panel_and_registration():
+    producer, consumer = COMPOSED_CALLS["romnomnom"]
+    plan = _paired_replay_panel(
+        COMPOSITION, ORDERTRACE, "romnomnom", producer, filename="bench/r1-composition.json",
+        registration="fa99e555fd7993957e0e290aeea6133307f6562ec1bc8bf249cb3ab4d95914d8",
+        baseline="4003edf39d81a031bff7f17e7252ddaa35758183",
+        candidate="c2eda384de810038bdf6dfbd26a833b193532bd8",
+        published="2026-12-31T08:38:56+05:00", start=1110000, edits_count=7,
+    )
+    assert digest((COVERAGE / "plan.json").read_bytes()) == plan["prior_coverage"]
+    assert plan["prior_extras"] == [consumer]
+    prior = [v for v in rows("votes", ORDERTRACE)
+             if v["arm"] == "after" and v["name"] == "romnomnom" and v["mode"] == "fault"]
+    assert [v["slot"] for v in prior] == [22, 53]
+    assert all(v["confirmed"] == [producer] and set(v["claimed"]) == {producer, consumer} for v in prior)
+
+
+def test_sequence_order_links_both_replayed_examples_and_keeps_the_cause():
+    packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", COMPOSITION)}
+    for v in rows("votes", COMPOSITION):
+        p = packets[v["arm"], v["name"], v["mode"]]
+        if v["mode"] != "fault" or v["name"] not in COMPOSED_CALLS:
+            assert not p["interventions"] and not v["symptoms"]
+            continue
+        cause, consumer = COMPOSED_CALLS[v["name"]]
+        assert v["confirmed"] == [cause]
+        if v["arm"].endswith("before"):
+            assert set(v["claimed"]) == {cause, consumer} and not v["symptoms"] and not p["interventions"]
+            continue
+        assert v["claimed"] == [cause]
+        symptom, = v["symptoms"]
+        link, = p["interventions"]
+        assert symptom["evidence"] == link and symptom["component"] == consumer
+        assert symptom["cause_component"] == cause
+        assert link["method"] == "sequence-order" and link["replays"] == 2
+        assert p["ballot"][link["cause"]][0] == cause and p["ballot"][link["symptom"]][0] == consumer
+        for component, before, after in [(cause, "observed", "substitute"), (consumer, "caller_before", "caller_after")]:
+            defect, = [d for d in p["defects"] if d["component"] == component]
+            assert f"expected {link[after]!r} | observed {link[before]!r}" in defect["behavior"]
+
+
+def test_sequence_order_keeps_independent_edits_and_ambiguous_orders_visible():
+    votes = rows("votes", COMPOSITION)
+    for a, b in zip(votes[::2], votes[1::2], strict=True):
+        if a["arm"].endswith("after"):
+            a, b = b, a
+        assert a["arm"].endswith("before") and b["arm"].endswith("after")
+        assert all(a[k] == b[k] for k in ("name", "mode", "seed"))
+        assert set(a["confirmed"]) <= set(b["confirmed"]) and not b["false_merges"]
+        assert set(b["claimed"]) - set(b["confirmed"]) <= set(a["claimed"]) - set(a["confirmed"])
+        if b["mode"] != "fault":
+            assert not a["claimed"] and not b["claimed"]
+        elif b["name"] == "dualstamps":
+            assert set(b["confirmed"]) == {"strips.py::count", "strips.py::roll"}
+        elif b["name"] == "repeatrack":
+            assert b["confirmed"] == ["wires.py::weave"]
+            assert b["claimed"] == a["claimed"] == ["wires.py::render", "wires.py::weave"]
+        elif b["name"] in {"rom", "python-base45"}:
+            assert a["hits"] == b["hits"] == 0 and a["missed"] == b["missed"]
+    causes = json.loads((COMPOSITION / "causes.json").read_bytes())
     supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
     assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported
