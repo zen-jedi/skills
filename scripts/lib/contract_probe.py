@@ -626,7 +626,21 @@ def _measure(fn, args, kind):
     return actual == expected, expected, actual
 
 
-def _table(test, bindings):
+def _numeric_literal(node):
+    """Return a bounded builtin number, excluding booleans and computed cells."""
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        atom = node.operand
+    else:
+        atom = node
+    if not isinstance(atom, ast.Constant):
+        return None
+    value = atom.value
+    if type(value) is int and value.bit_length() <= 400 or type(value) is float and math.isfinite(value):
+        return ast.literal_eval(node)
+    return None
+
+
+def _table(test, bindings, *, numerical=False):
     """Recognize a literal two-column table and an exact, side-effect-free assertion body."""
     params = _parameters(test)
     if len(params) != 2 or test.args.defaults or len(test.decorator_list) != 1 or not test.name.startswith("test_"):
@@ -681,17 +695,28 @@ def _table(test, bindings):
     if not isinstance(call, ast.Call) or ast.unparse(call) != f"{ast.unparse(call.func)}({x})":
         return
     name = bindings.get(ast.unparse(call.func))
-    if name and all(
-        isinstance(row, (ast.List, ast.Tuple))
-        and len(row.elts) == 2
-        and all(isinstance(e, ast.Constant) and type(e.value) is str and len(e.value) <= 100 for e in row.elts)
-        for row in rows.elts
-    ):
-        for row in rows.elts:
-            yield name, unpack, row.lineno, row.elts[0].value, row.elts[1].value
+    if not name or (numerical and unpack):
+        return
+    cases = []
+    for row in rows.elts:
+        if not isinstance(row, (ast.List, ast.Tuple)) or len(row.elts) != 2:
+            return
+        raw, expected = row.elts
+        if not isinstance(raw, ast.Constant) or type(raw.value) is not str or len(raw.value) > 100:
+            return
+        if numerical:
+            value = _numeric_literal(expected)
+            if value is None:
+                return
+        elif isinstance(expected, ast.Constant) and type(expected.value) is str and len(expected.value) <= 100:
+            value = expected.value
+        else:
+            return
+        cases.append((name, unpack, row.lineno, raw.value, value))
+    yield from cases
 
 
-def direct_tables(tree):
+def direct_tables(tree, *, with_rows=False):
     """Locate exact single-call assertions backed by bounded literal pytest rows."""
     for test in tree.body:
         if not isinstance(test, ast.FunctionDef) or not test.decorator_list or len(test.body) != 1:
@@ -706,8 +731,16 @@ def direct_tables(tree):
                 isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)):
             continue
         symbol = ast.unparse(call.func)
-        if next(_table(test, {symbol: symbol}), None):
-            yield call, _parameters(test)
+        bindings = {symbol: symbol}
+        numeric = None
+        if not next(_table(test, bindings), None):
+            # Numeric expectations require real pytest execution. The offline
+            # string-table fallback never infers a finding from these rows.
+            numeric = frozenset((x, repr(y)) for *_, x, y in _table(test, bindings, numerical=True))
+            if not numeric or len({raw for raw, _ in numeric}) != len(numeric):
+                continue
+        params = _parameters(test)
+        yield (call, params, numeric) if with_rows else (call, params)
 
 
 def _calendar_argument(node, constructors, values):
