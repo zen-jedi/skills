@@ -479,6 +479,10 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
             if spec.call in allowed and spec.name in definitions and not definitions[spec.name].decorator_list:
                 text[spec.method] = spec
         for line, check in contracts["item_checks"](test_tree, source_lines):
+            if check.identity:
+                if line in allowed and check.name in definitions and not definitions[check.name].decorator_list:
+                    unowned[check.method] = line, check
+                continue
             if (line in allowed and check.name in definitions
                     and (check.parameter or check.predicate or check.local or definitions[check.name].decorator_list)):
                 unowned[check.method] = line, check
@@ -524,6 +528,8 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
                     ):
                         self.owners[item.nodeid] = None
                         extra.append(item)
+                        # A spare boolean comparison also needs the actual parameter
+                        # bindings and both outcomes, including a passing identity.
                         # A decorator hides the real call from the direct frame check.
                         # Preserve this item's slot and trace that specific wrapper.
                         hint = unowned.get(code.co_firstlineno)
@@ -776,8 +782,8 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
                                expression=statement, expected=statement, source="test", edges=[],
                                observed="assertion passed" if report.passed else "returned " + self.returns[line],
                                status="guarded" if report.passed else "defect")
-                    if self.by_item and comparison.check.parameter:
-                        row["parameter_check"] = True
+                    if self.by_item and (comparison.check.parameter or comparison.check.identity):
+                        row["boolean_check" if comparison.check.identity else "parameter_check"] = True
                         row["expression"] = f"pytest {item.nodeid[:180]} line {line}: {statement}"
                         if report.failed:
                             row["observed"] += f" (expected {comparison.value!r})"

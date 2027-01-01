@@ -376,10 +376,12 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
     predicates = []
     parameters = []
     strings = []
+    booleans = []
     implicated = {(r["path"], r["name"].split(".")[-1]) for r in rows
                   if r["status"] == "defect" and not (extended and any(r.get(k) for k in (
-                      "predicate_check", "parameter_check", "rstrip_check")))}
+                      "predicate_check", "parameter_check", "rstrip_check", "boolean_check")))}
     rows.sort(key=lambda r: (
+        extended and bool(r.get("boolean_check")),
         extended and bool(r.get("rstrip_check")),
         extended and bool(r.get("parameter_check")),
         extended and bool(r.get("predicate_check")),
@@ -406,7 +408,8 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
             extended and (
                 r.get("preservation_sha")
                 or (r.get("source") == "test" and r.get("test")
-                    and (r.get("witness") or r.get("callable_export") is True or r.get("rstrip_check") is True))
+                    and (r.get("witness") or r.get("callable_export") is True or r.get("rstrip_check") is True
+                         or r.get("boolean_check") is True))
             )
         ):
             continue
@@ -493,6 +496,11 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
             option["behavior"] += " | preservation reference " + r["preservation_sha"]
         if extended:
             ballot_sources[id(option)] = observations[id(r)]
+            if r.get("boolean_check"):
+                option["comparison"] = f"{r['expression']} twice. Observed {r['observed']}. Cause unresolved."
+                option["boolean_check"] = True
+                booleans.append(option)
+                continue
             if r.get("rstrip_check"):
                 option["comparison"] = f"{r['expression']} twice. Test requires {r['expected']}. Observed {r['observed']}."
                 option["rstrip_check"] = True
@@ -525,13 +533,21 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
         passing = [o for o in deferred if o["status"] == "guarded"]
         controls.extend(_control_selection(passing, passing, [], [], True)[:28 - len(controls)])
     selected = defects[:16] + controls
-    if strings:
-        # Preserve existing P IDs and intervention links. A test mismatch alone
-        # cannot say whether the function or the expected file changed.
-        options.extend(strings)
-        selected.extend(_defect_selection([o for o in strings if o["status"] == "defect"], 16 - len(defects)))
-        passing = [o for o in strings if o["status"] == "guarded"]
-        selected.extend(_control_selection(passing, passing, [], [], True)[:28 - len(controls)])
+    # Append each spare family after all prior P IDs. A replayed discrepancy
+    # alone cannot establish whether the code or the test expectation changed.
+    defect_slots = 16 - len(defects)
+    control_slots = 28 - len(controls)
+    for extra in (strings, booleans):
+        if not extra:
+            continue
+        options.extend(extra)
+        failures = _defect_selection([o for o in extra if o["status"] == "defect"], defect_slots)
+        passing = [o for o in extra if o["status"] == "guarded"]
+        guarded = _control_selection(passing, passing, [], [], True)[:control_slots]
+        selected.extend(failures)
+        selected.extend(guarded)
+        defect_slots -= len(failures)
+        control_slots -= len(guarded)
 
     missing_callers = 0
 
@@ -699,7 +715,7 @@ def ballots(packet):
     for i, entry in enumerate(packet["relations"]):
         rows[f"R{i + 1}"] = entry
     # Last-resort P rows do not renumber independent W votes.
-    deferred = sum(o.get("rstrip_check") is True for o in packet["options"])
+    deferred = sum(o.get("rstrip_check") is True or o.get("boolean_check") is True for o in packet["options"])
     for t in packet["topics"]:
         for expression, observed in t["samples"]:
             key = f"W{len(rows) + 1 - deferred}"
