@@ -50,10 +50,10 @@ def test_cpio_still_checks_its_own_options_and_the_destination(repo, line):
     assert reason and expected in reason and "Next:" in reason
 
 
-def test_stop_lane_still_blocks_cpio_writes(repo):
+def test_tampered_scope_still_blocks_cpio_writes(repo):
     command = "cd src && TAR_OPTIONS=-P cpio -i --no-absolute-filenames < archive.cpio"
-    reason = check(repo, command, {**SCOPE, "lane": "stop_for_human"})
-    assert reason and "stop_for_human" in reason and "Next:" in reason
+    reason = check(repo, command, {**SCOPE, "tampered": ".lcb/scope.json is missing"})
+    assert reason and "removed or replaced" in reason and "Next:" in reason
 
 
 @pytest.mark.parametrize("tar", ["tar", "bsdtar", "gtar"])

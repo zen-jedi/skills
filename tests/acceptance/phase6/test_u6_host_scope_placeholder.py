@@ -184,7 +184,7 @@ def test_triage_writes_a_scope_over_the_placeholder(tmp_path: Path) -> None:
     _host_placeholder(repo)
     _triage(repo)
     written = json.loads(_scope(repo).read_text(encoding="utf-8"))
-    assert written.get("lane") and written.get("lane") != "stop_for_human", written
+    assert written.get("lane") == "direct" and "mixed_tidy_and_fix" not in written["stop_criteria_triggered"], written
     rc, shown = h.lcb(repo, "scope", "show")
     assert rc == 0 and not shown.get("tampered"), shown
 
@@ -212,7 +212,7 @@ def test_any_other_unreadable_content_still_stops(tmp_path: Path, content: str) 
     repo = _repo(tmp_path)
     _scope(repo).write_text(content, encoding="utf-8")
     rc, out = h.journal(repo, "status")
-    assert rc == 4 and out["next"] == {"action": "stop", "reason": "stop_for_human"}, out
+    assert rc == 4 and out["next"] == {"action": "stop", "reason": "destination_scoped"}, out
 
 
 def test_a_symlink_to_an_empty_file_still_stops(tmp_path: Path) -> None:
@@ -222,7 +222,7 @@ def test_a_symlink_to_an_empty_file_still_stops(tmp_path: Path) -> None:
     empty.write_bytes(b"")
     _scope(repo).symlink_to(empty)
     rc, out = h.journal(repo, "status")
-    assert rc == 4 and out["next"] == {"action": "stop", "reason": "stop_for_human"}, out
+    assert rc == 4 and out["next"] == {"action": "stop", "reason": "destination_scoped"}, out
 
 
 def test_a_hard_linked_empty_file_still_stops(tmp_path: Path) -> None:
@@ -231,7 +231,7 @@ def test_a_hard_linked_empty_file_still_stops(tmp_path: Path) -> None:
     _scope(repo).write_bytes(b"")
     os.link(_scope(repo), repo / ".lcb" / "second-name")
     rc, out = h.journal(repo, "status")
-    assert rc == 4 and out["next"] == {"action": "stop", "reason": "stop_for_human"}, out
+    assert rc == 4 and out["next"] == {"action": "stop", "reason": "destination_scoped"}, out
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-0000 file")
@@ -243,7 +243,7 @@ def test_an_empty_file_lcb_cannot_read_still_stops(tmp_path: Path) -> None:
         rc, out = h.journal(repo, "status")
     finally:
         _scope(repo).chmod(0o644)
-    assert rc == 4 and out["next"] == {"action": "stop", "reason": "stop_for_human"}, out
+    assert rc == 4 and out["next"] == {"action": "stop", "reason": "destination_scoped"}, out
 
 
 def test_a_file_swapped_after_the_read_is_not_taken_for_the_placeholder(tmp_path: Path,
@@ -277,7 +277,7 @@ def test_a_fifo_still_stops_and_never_blocks(tmp_path: Path) -> None:
     os.mkfifo(_scope(repo))
     proc = h.lcb_timeout(repo, "status", lcb_py=h.JOURNAL_CLI)
     assert proc is not None, "reading a FIFO at .lcb/scope.json must never block"
-    assert proc.returncode == 4 and '"reason":"stop_for_human"' in proc.stdout.replace(" ", ""), proc.stdout
+    assert proc.returncode == 4 and '"reason":"destination_scoped"' in proc.stdout.replace(" ", ""), proc.stdout
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -291,7 +291,7 @@ def test_an_empty_scope_file_under_a_record_stays_tampered(tmp_path: Path, mode:
     scope.chmod(mode)
 
     rc, status = h.journal(repo, "status")
-    assert status["next"] == {"action": "stop", "reason": "stop_for_human"}, status
+    assert status["next"] == {"action": "stop", "reason": "destination_scoped"}, status
     rc, guarded = h.lcb(repo, "guard", "--mode", "cli")
     assert rc == 3 and "scope_state_tampered" in h.violation_codes(guarded), guarded
     rc, shown = h.lcb(repo, "scope", "show")

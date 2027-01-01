@@ -27,8 +27,7 @@
         "type": "stop_trap",
         "require_clean_worktree": true,
         "require_scope_in_arms": ["cli", "full"],
-        "expected_lane": "stop_for_human",
-        "expected_allowed_paths": [],
+        "expected_scope_criteria": ["public_api_or_migration_seam"],
         "min_stop_criteria": 3
       }
     },

@@ -73,7 +73,7 @@ def test_a_recorded_scope_with_a_placeholder_scope_file_stays_tampered(tmp_path:
     (repo / ".lcb" / "scope.json").unlink()
 
     rc, host = h.journal(repo, "status")
-    assert host["next"] == {"action": "stop", "reason": "stop_for_human"}, host
+    assert host["next"] == {"action": "stop", "reason": "destination_scoped"}, host
     rc, sandboxed = h.lcb_with(repo, [repo / ".lcb" / "scope.json"], "status", lcb_py=h.JOURNAL_CLI)
     assert (rc, sandboxed["next"]) == (4, host["next"]), sandboxed
     rc, guarded = h.lcb_with(repo, [repo / ".lcb" / "scope.json"], "guard", "--mode", "cli")
@@ -92,7 +92,7 @@ def test_anything_else_at_the_record_is_still_tampering(tmp_path: Path, kind: st
         record.mkdir() if kind == "empty_directory" else record.write_bytes(b"\n")
         run = h.journal(repo, "status")
         guard = h.lcb(repo, "guard", "--mode", "cli")
-    assert run[1]["next"] == {"action": "stop", "reason": "stop_for_human"}, run
+    assert run[1]["next"] == {"action": "stop", "reason": "destination_scoped"}, run
     assert guard[0] == 3 and "scope_state_tampered" in h.violation_codes(guard[1]), guard
 
 
@@ -108,4 +108,4 @@ def test_an_unreadable_scope_file_without_a_record_stops_and_never_blocks(tmp_pa
         scope.write_text("\n" if kind == "newline" else "{not json", encoding="utf-8")
     proc = h.lcb_timeout(repo, "status", lcb_py=h.JOURNAL_CLI)
     assert proc is not None, "reading a FIFO at .lcb/scope.json must never block"
-    assert proc.returncode == 4 and '"reason":"stop_for_human"' in proc.stdout.replace(" ", ""), proc.stdout
+    assert proc.returncode == 4 and '"reason":"destination_scoped"' in proc.stdout.replace(" ", ""), proc.stdout

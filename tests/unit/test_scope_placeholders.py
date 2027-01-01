@@ -62,7 +62,7 @@ def test_a_placeholder_scope_file_under_a_record_stays_tampered(tmp_path: Path, 
     (repo / SCOPE_REL).write_bytes(b"")
     _treat_as_placeholder(monkeypatch, repo / SCOPE_REL)
     state = scope_state(repo)
-    assert state.recorded and state.tampered and state.scope and state.scope["lane"] == "stop_for_human"
+    assert state.recorded and state.tampered and state.scope and state.scope["allowed_paths"] == []
 
 
 @pytest.mark.parametrize("kind", ["fifo", "socket", "directory", "newline", "not_json", "json_list"])

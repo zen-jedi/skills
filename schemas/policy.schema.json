@@ -26,7 +26,7 @@
       "$ref": "#/$defs/argvList"
     },
     "protected_paths": {
-      "description": "Globs no agent write may touch without a valid approval.",
+      "description": "Globs no agent write may touch; CI accepts a change there only with a signed tag.",
       "$ref": "#/$defs/globList"
     },
     "locked_tests": {

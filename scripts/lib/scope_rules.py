@@ -16,12 +16,10 @@ from typing import Any
 
 from .git_ops import EXIT_CLI_ERROR, EXIT_POLICY_FAIL, LcbError, head_sha, run_git
 from .junit import PytestConfigError, base_pytest_patterns, pytest_file_matches
-from .policy import policy_ref, read_policy_at
 from .scope_paths import SCOPE_REL, _glob_syntax_problem, _matches_glob, _normalize_rel
-from .scope_record import RELEASABLE_LANES, read_active_scope, tamper_next_step
+from .scope_record import SCOPE_LANES, TAMPER_NEXT, read_active_scope
 
 REQUIRED_SCOPE_KEYS = ("lane", "allowed_paths", "locked_test_paths", "base_ref")
-SCOPE_LANES = ("direct", "plan", "wave", "stop_for_human")
 
 
 def _invalid(message: str, **details: Any) -> LcbError:
@@ -101,51 +99,41 @@ def allowed_by_scope(relpath: str, scope: dict[str, Any]) -> bool:
     return False
 
 
-def guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[str, Any] | None:
-    """The active scope a writing triage must not lift, loosen or widen, or None when no scope is active.
+def guarded_active_scope(root: Path) -> dict[str, Any] | None:
+    """The active scope a writing triage must not loosen or widen, or None when no scope is active.
 
-    Holds with or without a committed policy (D1). A well-formed `stop_for_human` scope is returned (not
-    locked) only to a triage that carries `--approval`; the caller verifies the approval is for its request.
+    Holds with or without a committed policy (D1). A tampered or malformed scope is locked: no triage replaces it.
     """
     scope = read_active_scope(root)
     if scope is None:
         return None
-    lane = scope.get("lane")
-    allowed, locked = scope.get("allowed_paths"), scope.get("locked_test_paths")
-    cmd = scope.get("verification_cmd")
-    well_formed = (
-        isinstance(allowed, list)
-        and all(isinstance(p, str) for p in allowed)
-        and isinstance(locked, list)
-        and all(isinstance(p, str) for p in locked)
-        and (cmd is None or isinstance(cmd, str))
-    )
-    if approval_given and lane == "stop_for_human" and well_formed:
-        return scope
-    if lane in RELEASABLE_LANES and well_formed:
-        return scope
-    tampered = scope.get("tampered")
-    if isinstance(tampered, str):
+    lane, tampered = scope.get("lane"), scope.get("tampered")
+    if tampered:  # before the lane: the copy of a tampered scope keeps the recorded one
         raise LcbError(
-            f"The active scope is locked: {tampered}, so it stopped for a human; re-running triage cannot "
-            f"lift it. Next: {tamper_next_step(scope)}",
+            f"The active scope is locked: {tampered}; re-running triage cannot lift it. Next: {TAMPER_NEXT}",
             EXIT_POLICY_FAIL,
             code="scope_locked",
             details={"lane": lane, "scope_path": SCOPE_REL, "tampered": tampered},
         )
-    if read_policy_at(root, policy_ref(scope)) is None:
-        how = (
-            "no .lcb-policy.json is committed, so no approver can sign the request: a human reviews the "
-            f"stop and deletes {SCOPE_REL} (or commits a policy with approvers and signs the approval_request "
-            "from `scope show`)"
-        )
-    else:
-        how = (
-            "a human signs the approval_request from `scope show` (`git tag -s -m \"lcb-approve <id>\" <tag>`), "
-            "then run `triage --approval <tag>` with the same targets and options, so the same stop criteria fire"
-        )
-    raise LcbError(
-        f"The active scope ({SCOPE_REL}, lane {lane!r}) is locked; re-running triage cannot lift it. Next: {how}.",
+    allowed, locked = scope.get("allowed_paths"), scope.get("locked_test_paths")
+    cmd = scope.get("verification_cmd")
+    if (
+        lane in SCOPE_LANES
+        and isinstance(allowed, list)
+        and all(isinstance(p, str) for p in allowed)
+        and isinstance(locked, list)
+        and all(isinstance(p, str) for p in locked)
+        and (cmd is None or isinstance(cmd, str))
+    ):
+        return scope
+    raise unusable_scope(lane)
+
+
+def unusable_scope(lane: Any) -> LcbError:
+    """A scope file without a known lane or with malformed fields: no lcb command replaces or releases it."""
+    return LcbError(
+        f"The active scope ({SCOPE_REL}, lane {lane!r}) is not one lcb can read, so it stays locked. Next: a human "
+        "inspects it, removes .lcb/ and <git-dir>/lcb/ by hand, and runs `triage` again.",
         EXIT_POLICY_FAIL,
         code="scope_locked",
         details={"lane": lane, "scope_path": SCOPE_REL},

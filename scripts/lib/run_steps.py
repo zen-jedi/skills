@@ -54,8 +54,7 @@ def _next(root, state, head, branch, tree):
     if scope is None and os.environ.get("LCB_REQUIRE_SCOPE") == "1":
         return {"action": "stop", "reason": "missing_scope"}
     if scope is not None:
-        stopped = not scope or scope.get("lane") == "stop_for_human"
-        return {"action": "stop", "reason": "stop_for_human" if stopped else "destination_scoped"}
+        return {"action": "stop", "reason": "destination_scoped"}
 
     claim = state["claim"]
     plan = state["plan"]

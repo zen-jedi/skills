@@ -35,8 +35,7 @@
       "enum": [
         "direct",
         "plan",
-        "wave",
-        "stop_for_human"
+        "wave"
       ]
     },
     "door_kind": {
@@ -127,44 +126,6 @@
     },
     "dry_run": {
       "type": "boolean"
-    },
-    "approval_request": {
-      "type": "object",
-      "required": [
-        "id",
-        "message"
-      ],
-      "properties": {
-        "id": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{16,}$"
-        },
-        "message": {
-          "type": "string",
-          "pattern": "^lcb-approve [0-9a-f]{16,}$"
-        }
-      },
-      "description": "Present when lane is stop_for_human: a policy approver signs an annotated tag whose first message line is `message`. The id binds base_ref, the sorted targets and the sorted stop_criteria_triggered."
-    },
-    "approval": {
-      "type": "object",
-      "required": [
-        "tag",
-        "id",
-        "tag_object"
-      ],
-      "description": "The verified --approval tag that lifted stop_for_human.",
-      "properties": {
-        "tag": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "tag_object": {
-          "type": "string"
-        }
-      }
     }
   },
   "additionalProperties": true

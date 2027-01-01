@@ -5,7 +5,7 @@ Closes FOLLOWUPS lines 215 (tracked-then-ignored `.lcb/`), 218 (legacy re-triage
 (`docs/FOLLOWUPS.md` line 240).
 
 Planted negative controls (each asserts the exact exit code and `code`): a second `triage` against a
-`stop_for_human` scope, a loosening and a widening re-triage, a `conftest.py` that skips one of two locked tests
+scope lcb cannot read, a loosening and a widening re-triage, a `conftest.py` that skips one of two locked tests
 in CI, a hand-edited `lane`, and `scope lock-tests` onto a commit that edited a locked test. Positive regression
 controls (pass before and after the unit): a scope-less policy-less repository, a clean CI change (executed count
 pinned), a re-triage with unchanged options, `lock-tests` over unchanged locked files, and twelve of the thirteen
@@ -80,18 +80,18 @@ def _triage_locked(repo: Path, *extra: str) -> dict:
 # --- D1: the active-scope lock holds without .lcb-policy.json ---------------------------------------------
 
 
-def test_retriage_cannot_lift_stop_for_human_without_policy(tmp_path: Path) -> None:
+def test_retriage_cannot_lift_an_unreadable_scope_without_policy(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    lcb(repo, "triage", "--targets", "migrations/001.sql", rc=4)
+    _triage_locked(repo)
+    write(repo, ".lcb/scope.json", json.dumps({**_scope(repo), "lane": "none"}) + "\n")
     before = (repo / ".lcb" / "scope.json").read_bytes()
-    assert _scope(repo)["lane"] == "stop_for_human"
 
     rc, out = lcb(repo, "triage", "--targets", "src/app.py", "--allowed-paths", "src/**")
     assert (rc, out.get("code")) == (3, "scope_locked"), out
-    assert out["details"]["lane"] == "stop_for_human", out
+    assert out["details"]["lane"] == "none", out
     assert (repo / ".lcb" / "scope.json").read_bytes() == before, "a refused re-triage must not rewrite the scope"
     rc_g, out_g = lcb(repo, "guard")
-    assert rc_g != 0 and "stop_for_human" in _violations(out_g) | {out_g.get("code")}, out_g
+    assert rc_g != 0 and "invalid_scope" in _violations(out_g) | {out_g.get("code")}, out_g
 
 
 @pytest.mark.parametrize(

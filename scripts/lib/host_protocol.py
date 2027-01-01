@@ -36,9 +36,9 @@ _NEXT_PAYLOAD = (
     "tool call JSON on stdin (see adapters/README.md), then retry the tool call."
 )
 _NEXT_BROKEN_STATE = (
-    "run `lcb.py scope show` and `lcb.py guard` to see the error, then ask a human: a broken .lcb/scope.json "
-    "is released with `lcb.py scope release --approval <tag>`, and a broken .lcb-policy.json or base_ref is "
-    "fixed by a human in a reviewed commit."
+    "run `lcb.py scope show` and `lcb.py guard` to see the error, then ask a human: they inspect a broken "
+    ".lcb/scope.json and remove .lcb/ and <git-dir>/lcb/ by hand, and fix a broken .lcb-policy.json or base_ref "
+    "in a reviewed commit."
 )
 _NEXT_GENERIC = (
     "run `lcb.py guard` to see the active scope's checks; keep the call within the scope, or record what you "
@@ -405,7 +405,6 @@ def _pretool_output(mode: str) -> tuple[Callable[[], dict[str, Any]], Callable[[
 
 # What resolves each stop-hook violation, by code.
 _STOP_NEXT = {
-    "stop_for_human": "ask a human to review the stop (`lcb.py scope show` shows the approval_request)",
     "out_of_scope": "revert files outside allowed_paths, or run `lcb.py scope release` and `triage --allowed-paths ...` "
     "with them listed",
     "locked_test_modified": "restore locked tests (`git checkout <locked base> -- <path>`) and fix the code instead",
@@ -439,7 +438,7 @@ def _hook_failure_release(mode: str, raw: str) -> dict[str, Any] | None:
     stop: `{"decision": "allow"}` for `hook-stop` and `hook-opencode-stop`, `{}` for the ZCode/Codex
     modes (their handler answers an empty object, which those harnesses read as "proceed").
     `hook-claude-stop` and `hook-gemini-stop` never release: their handlers keep blocking a repeated
-    stop (Claude releases only for a missing repository, an unchanged tree or a human-only violation,
+    stop (Claude releases only for a missing repository, an unchanged tree or a tampered scope alone,
     none of which a pre-handler refusal is). A payload that does not parse as a JSON object keeps the
     failure answer. Pretool modes are not stop modes.
     """

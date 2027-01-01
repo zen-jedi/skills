@@ -3,64 +3,8 @@
 from __future__ import annotations
 
 import json
-import subprocess
-from pathlib import Path
 
 from conftest import init_git_repo, run_lcb  # noqa: F401  (fixture)
-
-# --- FOLLOWUPS 2026-12-01 P0.U6: the approval hint for a stop whose base_ref is not HEAD ------------------------
-
-
-def test_approval_hint_for_a_non_head_based_stop_names_scope_release(tmp_path: Path, run_lcb) -> None:  # noqa: F811
-    """A stopped scope created with `--base-ref X` (X not HEAD) cannot be lifted by `triage --approval`: the
-    message must tell the human to release it with `scope release --approval` and sign a fresh request at
-    HEAD, not to "omit --base-ref" (which would then fail the stopped-scope request check)."""
-    repo = init_git_repo(
-        tmp_path / "repo",
-        files={
-            "src/app.py": "def run():\n    return 1\n",
-            ".lcb-policy.json": json.dumps(
-                {"schema_version": "1.0", "verify_commands": [["python3", "-m", "pytest", "-q"]],
-                 "ci_commands": [["python3", "-m", "pytest", "-q"]], "protected_paths": [],
-                 "locked_tests": [], "approvers": []},
-            ) + "\n",
-        },
-    )
-    # A second commit gives a base_ref that is not HEAD.
-    (repo / "src" / "app.py").write_text("def run():\n    return 2\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@example.invalid",
-                    "commit", "-q", "-m", "second"], check=True, capture_output=True)
-    # A stop_for_human scope based on the older commit (base_ref = HEAD~1).
-    stopped = run_lcb("--repo", str(repo), "triage", "--targets", "src/app.py", "--base-ref", "HEAD~1",
-                      "--verification-cmd", "python3 -m pytest -q", "--allowed-paths", "src/**", "--pre-pmf")
-    assert stopped.returncode == 4, stopped.stdout + stopped.stderr
-    scope = json.loads((repo / ".lcb" / "scope.json").read_text(encoding="utf-8"))
-    current = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True,
-                             check=True).stdout.strip()
-    assert scope["lane"] == "stop_for_human" and scope["base_ref"] != current, scope
-    # The stop output itself must say a triage approval cannot lift this stop (the "Next:" work of the
-    # FOLLOWUPS line): the human releases it with `scope release --approval` and signs a fresh request at HEAD.
-    steps = " ".join(json.loads(stopped.stdout)["next_steps"])
-    assert "scope release --approval" in steps, steps
-    assert "cannot lift it" in steps, steps
-    # Lifting it with an approval must fail with the release hint whatever --base-ref the call passes: the
-    # decision depends on the stopped scope's own base_ref, not on this call's --base-ref. Repeating the
-    # same non-HEAD --base-ref hits the HEAD check; omitting --base-ref (the old hint) would hit the
-    # stopped-scope request check, whose message ("run `triage --targets ...`") can never work either,
-    # because the request id binds the stop's own base_ref.
-    for extra in (["--base-ref", "HEAD~1"], []):
-        res = run_lcb("--repo", str(repo), "triage", "--targets", "src/app.py", *extra,
-                      "--verification-cmd", "python3 -m pytest -q", "--allowed-paths", "src/**",
-                      "--approval", "some-tag")
-        assert res.returncode == 3, (extra, res.stdout + res.stderr)
-        out = json.loads(res.stdout)
-        assert out["code"] == "approval_invalid", (extra, out)
-        reason = out["details"]["reason"]
-        assert "scope release --approval" in reason, (extra, reason)
-        assert "omit --base-ref" not in reason, (extra, reason)
-        assert "targets the stop recorded" not in reason, (extra, reason)
-
 
 # --- FOLLOWUPS 2026-12-02 P1.U2: the guard_result schema's mode enum must cover every guard --mode choice ------
 

@@ -25,11 +25,12 @@ TAMPER_COMMANDS = [
 ]
 
 
-def _scoped(tmp_path: Path, lane: str) -> Path:
+def _scoped(tmp_path: Path, state: str = "intact") -> Path:
     repo = h.make_repo(tmp_path, with_policy=h.policy())
-    target, want = ("migrations/001.sql", 4) if lane == "stop" else ("src/app.py", 0)
-    rc, out = h.lcb(repo, "triage", "--targets", target, "--verification-cmd", h.PYTEST_CMD)
-    assert rc == want, out
+    rc, out = h.lcb(repo, "triage", "--targets", "src/app.py", "--verification-cmd", h.PYTEST_CMD)
+    assert rc == 0, out
+    if state == "tampered":
+        h.write(repo, ".lcb/scope.json", json.dumps({**h.read_scope(repo), "allowed_paths": ["**"]}) + "\n")
     return repo
 
 
@@ -39,17 +40,17 @@ def _stop_hook(repo: Path) -> dict:
     return out
 
 
-@pytest.mark.parametrize("lane", ["stop", "plan"])
+@pytest.mark.parametrize("state", ["tampered", "intact"])
 @pytest.mark.parametrize("cmd", TAMPER_COMMANDS)
-def test_shell_cannot_remove_or_replace_scope_state(tmp_path: Path, cmd: str, lane: str) -> None:
-    repo = _scoped(tmp_path, lane)
+def test_shell_cannot_remove_or_replace_scope_state(tmp_path: Path, cmd: str, state: str) -> None:
+    repo = _scoped(tmp_path, state)
     decision, reason = h.bash_hook(repo, cmd)
     assert decision == "deny", (cmd, reason)
 
 
 @pytest.mark.parametrize("how", ["file", "directory"])
 def test_missing_scope_file_keeps_the_lock(tmp_path: Path, how: str) -> None:
-    repo = _scoped(tmp_path, "stop")
+    repo = _scoped(tmp_path)
     git_dir = Path(h.git(repo, "rev-parse", "--absolute-git-dir").stdout.strip())
     assert (git_dir / "lcb").is_dir(), "triage must record the active scope under <git-dir>/lcb/"
 
@@ -87,7 +88,7 @@ def test_repo_without_policy_is_unchanged(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("state_file", ["prove_receipt.json"])
 def test_lcb_never_writes_its_state_through_a_symlink(tmp_path: Path, state_file: str) -> None:
-    repo = _scoped(tmp_path, "plan")
+    repo = _scoped(tmp_path)
     protected = repo / "migrations" / "001.sql"
     before = protected.read_bytes()
     link = repo / ".lcb" / state_file

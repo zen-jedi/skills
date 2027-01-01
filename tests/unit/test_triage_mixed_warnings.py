@@ -1,9 +1,8 @@
-"""Explanations are display-only. A stop still binds the same scope and approval."""
+"""Explanations are display-only. The criterion changes neither the lane nor the rest of the scope."""
 
 import json
 
 from conftest import git_run
-from lib.approval import scope_request_id
 
 MIXED = "mixed_tidy_and_fix"
 
@@ -24,13 +23,11 @@ def triage(repo, run_lcb, *, mixed=False, dirty=False):
         "mixed" if mixed else "fix",
     )
     data = json.loads(result.stdout)
-    stop = mixed or dirty
-    assert result.returncode == data["exit_code"] == (4 if stop else 0)
-    assert data["stop_criteria_triggered"].count(MIXED) == int(stop)
+    fired = mixed or dirty
+    assert result.returncode == data["exit_code"] == 0
+    assert data["stop_criteria_triggered"].count(MIXED) == int(fired)
     assert data["scope"]["stop_criteria_triggered"] == data["stop_criteria_triggered"]
-    assert data["lane"] == data["scope"]["lane"] == ("stop_for_human" if stop else "direct")
-    if stop:
-        assert data["approval_request"]["id"] == scope_request_id(data["scope"])
+    assert data["lane"] == data["scope"]["lane"] == "direct"
     notices = [w for w in data["warnings"] if MIXED in w]
     assert len(notices) == int(mixed) + int(dirty)
     assert sum("--intent mixed" in w for w in notices) == int(mixed)
@@ -39,7 +36,7 @@ def triage(repo, run_lcb, *, mixed=False, dirty=False):
 
 
 def decision(data):
-    return {k: v for k, v in data["scope"].items() if k != "created_at"}, data.get("approval_request")
+    return {k: v for k, v in data["scope"].items() if k != "created_at"}
 
 
 def test_clean_explicit_dirty_both_and_restored(temp_repo, run_lcb):
@@ -58,7 +55,6 @@ def test_clean_explicit_dirty_both_and_restored(temp_repo, run_lcb):
     assert explicit["stop_criteria_triggered"] == ["non_hotspot", MIXED]
     assert dirty["stop_criteria_triggered"] == [MIXED]
     assert decision(dirty) == decision(both)
-    assert explicit["approval_request"]["id"] != dirty["approval_request"]["id"]
     for name in ("z.log", "a.log"):
         (temp_repo / name).unlink()
     restored, _ = triage(temp_repo, run_lcb)

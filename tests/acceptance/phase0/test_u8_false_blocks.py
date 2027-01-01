@@ -58,10 +58,8 @@ def test_every_deny_says_what_to_do_next(tmp_path: Path) -> None:
         write_hook(repo, "migrations/001.sql"),
         bash_hook(repo, "git commit --no-verify -m x"),
     ]
-    stop_repo = make_repo(tmp_path / "stop", with_policy=policy())
-    rc, _ = lcb(stop_repo, "triage", "--targets", "migrations/001.sql", "--verification-cmd", PYTEST_CMD)
-    assert rc == 4
-    denies.append(write_hook(stop_repo, "src/app.py"))
+    (repo / ".lcb" / "scope.json").unlink()  # tampered: now every write is refused
+    denies.append(write_hook(repo, "src/app.py"))
     for decision, reason in denies:
         assert decision == "deny", reason
         assert "Next:" in reason, f"deny without guidance: {reason!r}"

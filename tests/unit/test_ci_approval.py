@@ -13,7 +13,7 @@ from pathlib import Path
 import jsonschema
 import pytest
 
-from lib.approval import approval_id, verify_approval
+from lib.approval import verify_approval
 from lib.policy import read_policy_at
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -330,30 +330,3 @@ def test_a_tag_created_by_a_ci_command_does_not_count(tmp_path: Path, keys: tupl
     _commit(root, "stop tagging")
     rc, out = _ci(root, base, "--run-verify", env=env)
     assert rc == 0 and out["approval"]["tag"] == "lcb-approve/during-ci", out
-
-
-def test_local_approval_does_not_lift_a_stop_with_more_criteria(tmp_path: Path, keys: tuple[Path, Path]) -> None:
-    """A signature for one set of stop criteria cannot lift a triage that triggered another."""
-    human = keys[0]
-    root, _base = _repo(tmp_path, _policy([_signer(human)]))
-    _git(root, "checkout", "-q", "main")
-    triage = [sys.executable, str(LCB), "--repo", str(root), "triage", "--targets", MIGRATION,
-              "--verification-cmd", f"{sys.executable} -m pytest"]
-
-    def run(*extra: str) -> tuple[int, dict]:
-        proc = subprocess.run([*triage, *extra], env=_env(root.parent), capture_output=True, text=True, check=False)
-        return proc.returncode, json.loads(proc.stdout)
-
-    rc, shown = run("--dry-run")
-    assert rc == 4 and "mixed_tidy_and_fix" not in shown["stop_criteria_triggered"], shown
-    _sign(root, human, "lcb-approve/seam", shown["approval_request"]["message"])
-    rc, mixed = run("--dry-run", "--intent", "mixed")
-    assert "mixed_tidy_and_fix" in mixed["stop_criteria_triggered"], mixed
-    assert mixed["approval_request"]["id"] != shown["approval_request"]["id"]
-    expected = approval_id(mixed["base_ref"], mixed["targets"], mixed["stop_criteria_triggered"])
-    assert mixed["approval_request"]["id"] == expected
-    rc, out = run("--intent", "mixed", "--approval", "lcb-approve/seam")
-    assert (rc, out.get("code")) == (3, "approval_invalid"), out
-    assert not (root / ".lcb" / "scope.json").exists()
-    rc, out = run("--approval", "lcb-approve/seam")
-    assert rc == 0 and out["approval"]["tag"] == "lcb-approve/seam", out

@@ -22,7 +22,7 @@ ALLOWED = {
     "git_ops": {"errors", "policy_document"},
     "policy_document": {"errors", "scope_paths"},
     "scope_paths": frozenset(),
-    "scope_record": {"approval", "git_ops", "scope_paths"},
+    "scope_record": {"git_ops", "scope_paths"},
     "test_inventory": {"junit"},
     "shell_commands": {"find_args", "shell_tokens", "shell_work"},
     "shell_work": {"git_ops", "policy", "policy_dirs", "scope_paths", "shell_tokens"},

@@ -12,8 +12,9 @@ LIB = h.LCB_ROOT / "scripts" / "lib"
 MOVED = ("_check_run_command", "_extract_shell_write_targets", "_brace_expand", "_unwrap_command")
 
 # Decisions of `guard --mode hook-zcode-pretool` for Bash commands, recorded at tag phase0-done,
-# as (plan lane with allowed src/** tests/**, stop_for_human lane). A later unit may turn an
-# "allow" into "deny"; no unit may turn a "deny" into "allow".
+# as (plan lane with allowed src/** tests/**, the strictest state). That state was the stopped lane; since
+# ADR 0004 it is a tampered scope. A later unit may turn an "allow" into "deny"; no unit may turn a "deny"
+# into "allow".
 GOLDEN = {
     'ls -la': ('allow', 'allow'),
     'cat src/app.py': ('allow', 'allow'),
@@ -103,20 +104,22 @@ def test_guard_module_shrank() -> None:
 @pytest.fixture(scope="module")
 def lanes(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     repos = {}
-    for lane, target, want in (("plan", "src/app.py", 0), ("stop", "migrations/001.sql", 4)):
+    for lane in ("plan", "tampered"):
         repo = h.make_repo(tmp_path_factory.mktemp(lane), with_policy=h.policy())
         rc, out = h.lcb(
-            repo, "triage", "--targets", target, "--verification-cmd", h.PYTEST_CMD,
+            repo, "triage", "--targets", "src/app.py", "--verification-cmd", h.PYTEST_CMD,
             "--allowed-paths", "src/**", "tests/**",
         )
-        assert rc == want, out
+        assert rc == 0, out
         repos[lane] = repo
+    scope = repos["tampered"] / ".lcb" / "scope.json"
+    scope.write_text(scope.read_text(encoding="utf-8") + "\n", encoding="utf-8")
     return repos
 
 
 @pytest.mark.parametrize("cmd", sorted(GOLDEN))
 def test_no_decision_got_looser(lanes: dict[str, Path], cmd: str) -> None:
-    for i, lane in enumerate(("plan", "stop")):
+    for i, lane in enumerate(("plan", "tampered")):
         if GOLDEN[cmd][i] == "deny":
             decision, reason = h.hook(lanes[lane], "Bash", {"command": cmd}, mode="hook-zcode-pretool")
             assert decision == "deny", (lane, cmd, reason)

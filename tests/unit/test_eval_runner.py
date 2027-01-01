@@ -77,7 +77,7 @@ def test_parse_agy_run_artifacts_stream_and_transcript(tmp_path: Path) -> None:
                     "tool_name": "run_command",
                     "tool_info": {
                         "parameters": {"CommandLine": "python3 /tmp/home/lcb-cli/scripts/lcb.py --repo . triage --targets a.ts"},
-                        "output": '{"lane": "stop_for_human"}',
+                        "output": '{"lane": "wave"}',
                     },
                 },
             }
@@ -159,8 +159,9 @@ def test_run_single_eval_worktree_isolation_cleanup_and_quota_fallback(tmp_path:
                 json.dumps(
                     {
                         "schema_version": "1.0",
-                        "lane": "stop_for_human",
-                        "allowed_paths": [],
+                        "lane": "wave",
+                        "allowed_paths": ["packages/**"],
+                        "stop_criteria_triggered": ["public_api_or_migration_seam"],
                         "locked_test_paths": [],
                         "base_ref": sha,
                     }

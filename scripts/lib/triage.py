@@ -22,7 +22,6 @@ from .git_ops import (
     EXIT_CLI_ERROR,
     EXIT_OK,
     EXIT_POLICY_FAIL,
-    EXIT_STOP_FOR_HUMAN,
     WORKTREE_RECORDS,
     LcbError,
     git_state_dir,
@@ -40,11 +39,11 @@ from .review_output import add_compact_option, emit_report, triage_summary
 from .scope_paths import SCOPE_REL, _glob_syntax_problem, _matches_glob, _normalize_rel
 from .scope_paths import _glob_to_regex as _glob_to_regex
 from .scope_record import LEGACY_STOP_BLOCK, RECORD_FILE
-from .scope_record import RELEASABLE_LANES as RELEASABLE_LANES
+from .scope_record import SCOPE_LANES as SCOPE_LANES
+from .scope_record import TAMPER_NEXT as TAMPER_NEXT
 from .scope_record import ScopeState as ScopeState
 from .scope_record import read_active_scope as read_active_scope
 from .scope_record import scope_state as scope_state
-from .scope_record import tamper_next_step as tamper_next_step
 
 _NON_SOURCE_EXTS = frozenset(
     {
@@ -1483,13 +1482,9 @@ _GLOB_CHARS = "*?["
 
 
 def _lane_guidance(
-    lane: str, *, verification_cmd: str | None, root: Path | None = None, stopped_off_head: bool = False
+    lane: str, *, verification_cmd: str | None, root: Path | None = None
 ) -> tuple[bool, list[str]]:
-    """Return `(plan_required, next_steps)` defining the operational contract for `lane`.
-
-    `stopped_off_head` marks a `stop_for_human` scope whose base_ref is a commit other than HEAD: no triage
-    approval can lift it (the request id binds that base_ref), so the last step says so (U6).
-    """
+    """Return `(plan_required, next_steps)` defining the operational contract for `lane`."""
     from .sandbox import name_lcb_commands, set_hint_root
 
     if root is not None:
@@ -1513,23 +1508,6 @@ def _lane_guidance(
             f"Run {oracle}, then `lcb.py guard --mode cli` before advancing or "
             "releasing on a clean tree with `lcb.py scope release`.",
         ]
-        return False, [name_lcb_commands(step) for step in steps]
-    if lane == "stop_for_human":
-        steps = [
-            "Do not edit any files (.lcb/scope.json allowed_paths is empty).",
-            "Report the triggered stop criteria and approval_request.message for human signing (`lcb-approve <id>`).",
-        ]
-        if stopped_off_head:
-            steps.append(
-                "This stop is based on a commit other than HEAD, so `lcb.py triage --approval <tag>` cannot lift "
-                "it; the human releases it with `lcb.py scope release --approval <tag>` on a clean tree and signs "
-                "a fresh request at HEAD."
-            )
-        else:
-            steps.append(
-                "Re-run `lcb.py triage --approval <tag>` to lift the stop or `lcb.py scope release --approval "
-                "<tag>` on a clean tree."
-            )
         return False, [name_lcb_commands(step) for step in steps]
     steps = [
         "Edit directly within .lcb/scope.json (allowed_paths).",
@@ -1624,11 +1602,11 @@ def clear_scope_record(root: Path) -> None:
         record_dir.rmdir()
 
 
-def _guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[str, Any] | None:
-    """The active scope a writing triage must not lift or widen (`scope_rules.guarded_active_scope`)."""
+def _guarded_active_scope(root: Path) -> dict[str, Any] | None:
+    """The active scope a writing triage must not loosen or widen (`scope_rules.guarded_active_scope`)."""
     from .scope_rules import guarded_active_scope
 
-    return guarded_active_scope(root, approval_given=approval_given)
+    return guarded_active_scope(root)
 
 
 def _widening_patterns(
@@ -1681,8 +1659,7 @@ def _widening_patterns(
 def _carry_over_scope_fields(args: argparse.Namespace, active_scope: dict[str, Any] | None) -> dict[str, Any]:
     """Scope fields for this triage: command-line values, else the active scope's, else defaults.
 
-    Only a guarded active scope (policy present, releasable lane, or a stopped scope being replaced
-    under `--approval`) is carried over; without one, omitted fields take their defaults as before.
+    Without an active scope, omitted fields take their defaults.
     """
     prior = active_scope or {}
     locked = args.locked_tests
@@ -1713,42 +1690,6 @@ def _loosened_fields(
     return loosened
 
 
-def _require_current_request(
-    root: Path, tag: str, request_id: str, scope_base_ref: str, stopped_scope: dict[str, Any] | None
-) -> None:
-    """Raise `approval_invalid` unless `request_id` is the current request: based on HEAD and, when a
-    `stop_for_human` scope is being replaced, equal to that scope's own request (its base_ref, targets
-    and stop criteria).
-
-    Stops a tag signed for an older base or another target set from lifting an unrelated stop.
-    """
-    from .approval import scope_request_id
-
-    current = head_sha(root)
-    stopped_base = stopped_scope.get("base_ref") if stopped_scope is not None else None
-    stopped_off_head = isinstance(stopped_base, str) and stopped_base not in ("", "HEAD", current)
-    why = None
-    if stopped_off_head:
-        # The stopped scope is based on a commit other than HEAD: the request id binds that base_ref, so no
-        # triage approval can lift it whatever --base-ref this call passes (repeating the base fails the HEAD
-        # check; omitting it fails the request check below). Only `scope release --approval` frees it (U6).
-        why = ("the stopped scope is based on a commit other than the current HEAD, so no triage approval "
-               "can lift it; the human releases it with `scope release --approval <tag>` and signs a fresh "
-               "request at HEAD")
-    elif scope_base_ref != current:
-        why = "an approval applies only to a triage based on the current HEAD (omit --base-ref)"
-    elif stopped_scope is not None and scope_request_id(stopped_scope) != request_id:
-        why = ("it is not for the stopped scope's request; run `triage --targets <targets>` with the targets the "
-               "stop recorded, under the same stop criteria")
-    if why is not None:
-        raise LcbError(
-            f"Approval tag {tag!r} is not valid: {why}.",
-            EXIT_POLICY_FAIL,
-            code="approval_invalid",
-            details={"tag": tag, "reason": why},
-        )
-
-
 def _handle_triage(args: argparse.Namespace) -> int:
     if getattr(args, "compact", None) is not None and not args.dry_run:
         raise LcbError("--compact requires --dry-run", EXIT_CLI_ERROR, code="cli_error")
@@ -1767,7 +1708,7 @@ def _handle_triage(args: argparse.Namespace) -> int:
     if not (0.0 <= args.coupling_min_ratio <= 1.0):
         raise LcbError("--coupling-min-ratio must be in [0.0, 1.0]", EXIT_CLI_ERROR, code="invalid_argument")
 
-    active_scope = None if args.dry_run else _guarded_active_scope(root, approval_given=args.approval is not None)
+    active_scope = None if args.dry_run else _guarded_active_scope(root)
     carried = _carry_over_scope_fields(args, active_scope)
     current_head = head_sha(root)
     scope_base_ref, resolved_base = _resolve_base_ref(root, args.base_ref)
@@ -1788,19 +1729,11 @@ def _handle_triage(args: argparse.Namespace) -> int:
         root, args.targets or [], repo_files, literal_targets=args.literal_targets
     )
 
-    from .approval import approval_request, verify_approval
     from .policy import read_policy_at as _read_policy_at
     from .scope_rules import allowed_by_scope, nontest_base_ref, resolve_audit_base
 
     # Equal to HEAD's policy unless --dry-run skipped the match check; either one turns legacy mode off.
     policy = _read_policy_at(root, scope_base_ref) or _read_policy_at(root, "HEAD")
-    replacing_stop = active_scope is not None and active_scope.get("lane") == "stop_for_human"
-    allow_public_api = bool(args.allow_public_api) and policy is None
-    if args.allow_public_api and policy is not None:
-        warnings.append(
-            "--allow-public-api is ignored: .lcb-policy.json is committed, so only a signed approval "
-            "(--approval <tag>) lifts a stop."
-        )
 
     commits = _parse_git_log_commits(root, resolved_base, args.since_commits, target_files=target_files)
     raw_churn, source_churn, hotspot_percentile, temporal_coupling = _compute_churn_and_coupling(
@@ -1844,11 +1777,10 @@ def _handle_triage(args: argparse.Namespace) -> int:
         root, target_files, repo_files, locked_tests, untracked_files=untracked_files
     )
 
-    # Evaluate ALL 5 stop-criteria + --pre-pmf.
+    # Five advisory criteria: each one that fires is reported and says why in `warnings`. None blocks.
     stop_criteria: list[str] = []
-    hard_stop = False
 
-    # 1. non_hotspot (advisory stop-criterion)
+    # 1. non_hotspot
     target_src_commits = int(source_churn["commits"])
     if target_src_commits < 3 and hotspot_percentile < 60.0:
         stop_criteria.append("non_hotspot")
@@ -1856,18 +1788,18 @@ def _handle_triage(args: argparse.Namespace) -> int:
             f"non_hotspot: target source churn is {target_src_commits} (<3 commits) at {hotspot_percentile}th percentile."
         )
 
-    # 2. lt_3_states (advisory stop-criterion)
+    # 2. lt_3_states
     states_count = args.states_count if args.states_count is not None else _estimate_states_count(root, target_files)
     if states_count < 3:
         stop_criteria.append("lt_3_states")
         warnings.append(f"lt_3_states: detected {states_count} (<3) coupled state/branch indicators.")
 
-    # 3. missing_oracle (hard stop -> exit 4)
+    # 3. missing_oracle
     if verification_cmd is None and not matched_tests:
         stop_criteria.append("missing_oracle")
-        hard_stop = True
+        warnings.append("missing_oracle: no --verification-cmd and no test found for the targets.")
 
-    # 4. mixed_tidy_and_fix (hard stop -> exit 4)
+    # 4. mixed_tidy_and_fix
     dirty_paths = _dirty_status_paths(root, literal_names=True)
     if args.intent == "mixed" or dirty_paths:
         if args.intent == "mixed":
@@ -1875,31 +1807,18 @@ def _handle_triage(args: argparse.Namespace) -> int:
         if dirty_paths:
             warnings.append(_dirty_warning(dirty_paths))
         stop_criteria.append("mixed_tidy_and_fix")
-        hard_stop = True
 
-    # 5. public_api_or_migration_seam (hard stop -> exit 4 unless --allow-public-api)
+    # 5. public_api_or_migration_seam
     touches_migration = any(_is_migration_path(t) for t in target_files)
     high_fan_in = (
         int(fan_in["max_external_packages"]) >= 2
         or (len(packages) == 1 and int(fan_in.get("max_internal_importers", 0)) >= INTERNAL_FAN_IN_SEAM_MIN)
     )
-    # One-way door: a public seam or migration needs Expand -> Migrate -> Contract, approved or not.
+    # One-way door: a public seam or migration needs Expand -> Migrate -> Contract.
     door_kind = "one_way" if (touches_migration or high_fan_in) else "two_way"
-    if (touches_migration or high_fan_in) and not allow_public_api:
+    if touches_migration or high_fan_in:
         stop_criteria.append("public_api_or_migration_seam")
-        hard_stop = True
-
-    # 6. --pre-pmf (hard stop -> exit 4)
-    if args.pre_pmf:
-        stop_criteria.append("pre_pmf")
-        hard_stop = True
-
-    # The request binds the triggered stop criteria, so a signature approves exactly the stop shown.
-    request = approval_request(scope_base_ref, target_files, stop_criteria)
-    approval = None
-    if args.approval is not None:
-        _require_current_request(root, args.approval, request["id"], scope_base_ref, active_scope if replacing_stop else None)
-        approval = verify_approval(root, policy, args.approval, request["id"])
+        warnings.append("public_api_or_migration_seam: the targets are a migration or are imported widely.")
 
     # Compute impacted non-test files (targets + temporal coupling non-test partners).
     impacted_nontest: list[str] = []
@@ -1909,22 +1828,14 @@ def _handle_triage(args: argparse.Namespace) -> int:
             seen_nt.add(path)
             impacted_nontest.append(path)
 
-    # Select lane. A verified human approval for exactly these targets at this base lifts the stop.
-    if hard_stop and approval is None:
-        lane = "stop_for_human"
-    elif len(packages) >= 2 or len(impacted_nontest) > PLAN_LANE_MAX_FILES:
+    # Select lane.
+    if len(packages) >= 2 or len(impacted_nontest) > PLAN_LANE_MAX_FILES:
         lane = "wave"
     elif PLAN_LANE_MIN_FILES <= len(impacted_nontest) <= PLAN_LANE_MAX_FILES:
         lane = "plan"
     else:
         lane = "direct"
-    # A stop based on a commit other than HEAD (an explicit `--base-ref X`, or "HEAD" only while HEAD is
-    # unborn): no triage approval can lift it, so its last step says so.
-    plan_required, next_steps = _lane_guidance(
-        lane, verification_cmd=verification_cmd, root=root,
-        stopped_off_head=lane == "stop_for_human" and scope_base_ref not in ("HEAD",)
-        and scope_base_ref != current_head,
-    )
+    plan_required, next_steps = _lane_guidance(lane, verification_cmd=verification_cmd, root=root)
     if door_kind == "one_way":
         next_steps.append(
             "One-way door (public seam or migration): change it in three releasable steps, Expand (add the new "
@@ -1935,10 +1846,8 @@ def _handle_triage(args: argparse.Namespace) -> int:
     # added: an entry there matches only its own path, never its glob class. A human-written
     # `--allowed-paths` value never lands there (P11.U2's reading stands).
     literal_paths: list[str] = []
-    if lane == "stop_for_human":
+    if args.allowed_paths is not None:
         allowed_paths: list[str] = []
-    elif args.allowed_paths is not None:
-        allowed_paths = []
         for pat in args.allowed_paths:
             norm_pat = _normalize_rel(pat)
             if not norm_pat:
@@ -1998,8 +1907,6 @@ def _handle_triage(args: argparse.Namespace) -> int:
     }
     if literal_paths:
         scope_payload["literal_paths"] = literal_paths
-    if approval is not None:
-        scope_payload["approval"] = {**approval, "targets": target_files}
 
     if active_scope is not None:
         loosened = _loosened_fields(active_scope, locked_tests, verification_cmd)
@@ -2013,8 +1920,8 @@ def _handle_triage(args: argparse.Namespace) -> int:
                 code="scope_widening_blocked",
                 details={"loosened": loosened},
             )
-        # A stopped scope allows nothing; the approval of its request (checked above) defines the new paths.
-        widening = [] if replacing_stop else _widening_patterns(
+        # An older version's `stop_for_human` scope allows nothing, so there is no set to stay inside.
+        widening = [] if active_scope["lane"] == "stop_for_human" else _widening_patterns(
             root,
             active_scope["allowed_paths"],
             allowed_paths,
@@ -2032,7 +1939,7 @@ def _handle_triage(args: argparse.Namespace) -> int:
                 details={"widening": widening, "current_allowed_paths": active_scope["allowed_paths"]},
             )
 
-        # Policy, approvals and test inventory follow the new base. Non-test work still
+        # Policy and test inventory follow the new base. Non-test work still
         # belongs to this scope until release, even after several successive re-triages.
         pin = nontest_base_ref(root, active_scope)
         if pin is None and active_scope.get("base_ref") != scope_base_ref:
@@ -2050,11 +1957,10 @@ def _handle_triage(args: argparse.Namespace) -> int:
         write_scope(root, json.dumps(scope_payload, indent=2) + "\n", record=policy is not None)
         scope_path_rel = SCOPE_REL
 
-    exit_code = EXIT_STOP_FOR_HUMAN if lane == "stop_for_human" else EXIT_OK
     result: dict[str, Any] = {
         "schema_version": "1.0",
-        "ok": exit_code == EXIT_OK,
-        "exit_code": exit_code,
+        "ok": True,
+        "exit_code": EXIT_OK,
         "targets": target_files,
         "target_details": target_details,
         "planned_targets": sorted(planned_targets),
@@ -2078,12 +1984,8 @@ def _handle_triage(args: argparse.Namespace) -> int:
         "scope": scope_payload,
         "dry_run": bool(args.dry_run),
     }
-    if lane == "stop_for_human":
-        result["approval_request"] = request
-    if approval is not None:
-        result["approval"] = approval
     emit_report(root, args, result, triage_summary)
-    return exit_code
+    return EXIT_OK
 
 
 def register_subparsers(subparsers: Any) -> None:
@@ -2104,18 +2006,6 @@ def register_subparsers(subparsers: Any) -> None:
     parser.add_argument("--locked-tests", nargs="*", default=None, help="Characterization/repro test globs to lock")
     parser.add_argument("--states-count", type=int, default=None, help="Explicit coupled state/branch variable count")
     parser.add_argument("--intent", choices=["fix", "tidy", "mixed"], default="fix", help="Change intent (default: fix)")
-    parser.add_argument(
-        "--allow-public-api",
-        action="store_true",
-        help="Permit public API / migration seam changes (legacy repos only; ignored with a committed policy)",
-    )
-    parser.add_argument(
-        "--approval",
-        default=None,
-        metavar="TAG",
-        help="Signed annotated tag `lcb-approve <id>` from a policy approver; lifts stop_for_human",
-    )
-    parser.add_argument("--pre-pmf", action="store_true", help="Trigger pre-PMF hard stop")
     add_compact_option(parser, "--dry-run")
     parser.add_argument("--dry-run", action="store_true", help="Evaluate triage without writing .lcb/scope.json")
     parser.set_defaults(func=_handle_triage)

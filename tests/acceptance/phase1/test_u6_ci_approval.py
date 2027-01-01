@@ -81,12 +81,3 @@ def test_approval_waives_only_approvable_violations(setup: tuple[Path, str, Path
     assert rc == 3, out
     codes = h.violation_codes(out)
     assert "locked_test_modified" in codes and not codes & APPROVAL_CODES, out
-
-
-def test_local_approval_id_binds_stop_criteria(tmp_path: Path) -> None:
-    repo = h.make_repo(tmp_path, with_policy=h.policy())
-    _rc, with_oracle = h.lcb(repo, "triage", "--targets", "migrations/001.sql", "--verification-cmd",
-                             h.PYTEST_CMD, "--dry-run")
-    _rc, without = h.lcb(repo, "triage", "--targets", "migrations/001.sql", "--dry-run")
-    assert set(with_oracle["stop_criteria_triggered"]) != set(without["stop_criteria_triggered"])
-    assert with_oracle["approval_request"]["id"] != without["approval_request"]["id"]

@@ -15,7 +15,7 @@ from referencing import Registry, Resource
 
 from conftest import SCHEMAS_DIR, git_run, init_git_repo
 from lib import triage as triage_module
-from lib.git_ops import EXIT_CLI_ERROR, EXIT_OK, EXIT_POLICY_FAIL, EXIT_STOP_FOR_HUMAN
+from lib.git_ops import EXIT_CLI_ERROR, EXIT_OK, EXIT_POLICY_FAIL
 from lib.triage import (
     _analyze_packages_and_imports,
     _glob_to_regex,
@@ -201,38 +201,24 @@ def test_triage_raw_vs_source_churn_hotspot_and_temporal_coupling(tmp_path: Path
     assert "lt_3_states" in cold_json["stop_criteria_triggered"]
 
 
-def test_triage_stop_criteria_missing_oracle_mixed_dirty_pre_pmf(tmp_path: Path, run_lcb) -> None:
+def test_triage_criteria_warn_and_never_block(tmp_path: Path, run_lcb) -> None:
     repo = init_git_repo(
         tmp_path / "stops",
         files={"src/app.py": "def run(x):\n    return x\n"},
     )
 
-    # 1. missing_oracle (no --verification-cmd and no matching test file) -> exit 4 + empty allowed_paths.
+    # 1. missing_oracle (no --verification-cmd and no matching test file).
     no_oracle = run_lcb("--repo", str(repo), "triage", "--targets", "src/app.py")
-    assert no_oracle.returncode == EXIT_STOP_FOR_HUMAN
+    assert no_oracle.returncode == EXIT_OK
     no_oracle_json = json.loads(no_oracle.stdout)
     _validate_triage_and_scope(no_oracle_json)
-    assert no_oracle_json["lane"] == "stop_for_human"
+    assert no_oracle_json["lane"] == "direct" and no_oracle_json["ok"] is True
     assert "missing_oracle" in no_oracle_json["stop_criteria_triggered"]
-    assert no_oracle_json["scope"]["allowed_paths"] == []
-    assert json.loads((repo / ".lcb" / "scope.json").read_text(encoding="utf-8"))["allowed_paths"] == []
+    assert sum(w.startswith("missing_oracle:") for w in no_oracle_json["warnings"]) == 1
+    assert no_oracle_json["scope"]["allowed_paths"] == ["src/app.py"]
+    assert json.loads((repo / ".lcb" / "scope.json").read_text(encoding="utf-8"))["allowed_paths"] == ["src/app.py"]
 
-    # 2. --pre-pmf -> exit 4.
-    pre_pmf = run_lcb(
-        "--repo",
-        str(repo),
-        "triage",
-        "--targets",
-        "src/app.py",
-        "--verification-cmd",
-        "pytest",
-        "--pre-pmf",
-        "--dry-run",
-    )
-    assert pre_pmf.returncode == EXIT_STOP_FOR_HUMAN
-    assert "pre_pmf" in json.loads(pre_pmf.stdout)["stop_criteria_triggered"]
-
-    # 3. --intent mixed -> exit 4.
+    # 2. --intent mixed.
     mixed_intent = run_lcb(
         "--repo",
         str(repo),
@@ -245,11 +231,11 @@ def test_triage_stop_criteria_missing_oracle_mixed_dirty_pre_pmf(tmp_path: Path,
         "mixed",
         "--dry-run",
     )
-    assert mixed_intent.returncode == EXIT_STOP_FOR_HUMAN
+    assert mixed_intent.returncode == EXIT_OK
     assert "mixed_tidy_and_fix" in json.loads(mixed_intent.stdout)["stop_criteria_triggered"]
 
     (repo / ".lcb" / "scope.json").unlink()  # D1 (P11.U1): a human ends the active scope before the next task
-    # 4. Dirty .lcb/ alone does NOT trigger mixed_tidy_and_fix, whereas dirty src/ DOES.
+    # 3. Dirty .lcb/ alone does NOT trigger mixed_tidy_and_fix, whereas dirty src/ DOES.
     clean_with_lcb = run_lcb(
         "--repo",
         str(repo),
@@ -277,7 +263,7 @@ def test_triage_stop_criteria_missing_oracle_mixed_dirty_pre_pmf(tmp_path: Path,
         "pytest",
         "--dry-run",
     )
-    assert dirty_res.returncode == EXIT_STOP_FOR_HUMAN
+    assert dirty_res.returncode == EXIT_OK
     assert "mixed_tidy_and_fix" in json.loads(dirty_res.stdout)["stop_criteria_triggered"]
 
 
@@ -303,7 +289,7 @@ def test_triage_public_api_fan_in_and_migration_seams(tmp_path: Path, run_lcb) -
         },
     )
 
-    # 1. TS entrypoint with 2 external packages -> exit 4 unless --allow-public-api.
+    # 1. TS entrypoint with 2 external packages.
     ts_stop = run_lcb(
         "--repo",
         str(repo),
@@ -314,26 +300,15 @@ def test_triage_public_api_fan_in_and_migration_seams(tmp_path: Path, run_lcb) -
         "vitest run",
         "--dry-run",
     )
-    assert ts_stop.returncode == EXIT_STOP_FOR_HUMAN
+    assert ts_stop.returncode == EXIT_OK
     ts_json = json.loads(ts_stop.stdout)
     assert "public_api_or_migration_seam" in ts_json["stop_criteria_triggered"]
+    assert sum(w.startswith("public_api_or_migration_seam:") for w in ts_json["warnings"]) == 1
+    assert ts_json["door_kind"] == "one_way" and any("Expand" in step for step in ts_json["next_steps"])
     assert ts_json["entrypoint_fan_in"]["max_external_packages"] == 2
     assert len(ts_json["cross_package_imports"]) >= 3
 
-    ts_allow = run_lcb(
-        "--repo",
-        str(repo),
-        "triage",
-        "--targets",
-        "packages/core/src/index.ts",
-        "--verification-cmd",
-        "vitest run",
-        "--allow-public-api",
-        "--dry-run",
-    )
-    assert ts_allow.returncode == EXIT_OK
-
-    # 2. Internal helper (0 external package importers) -> exit 0.
+    # 2. Internal helper (0 external package importers).
     internal_ok = run_lcb(
         "--repo",
         str(repo),
@@ -347,7 +322,7 @@ def test_triage_public_api_fan_in_and_migration_seams(tmp_path: Path, run_lcb) -
     assert internal_ok.returncode == EXIT_OK
     assert "public_api_or_migration_seam" not in json.loads(internal_ok.stdout)["stop_criteria_triggered"]
 
-    # 3. Python package entrypoint with 2 external packages -> exit 4.
+    # 3. Python package entrypoint with 2 external packages.
     py_stop = run_lcb(
         "--repo",
         str(repo),
@@ -358,10 +333,10 @@ def test_triage_public_api_fan_in_and_migration_seams(tmp_path: Path, run_lcb) -
         "pytest",
         "--dry-run",
     )
-    assert py_stop.returncode == EXIT_STOP_FOR_HUMAN
+    assert py_stop.returncode == EXIT_OK
     assert "public_api_or_migration_seam" in json.loads(py_stop.stdout)["stop_criteria_triggered"]
 
-    # 4. Migration SQL file -> exit 4 unless --allow-public-api.
+    # 4. Migration SQL file.
     sql_stop = run_lcb(
         "--repo",
         str(repo),
@@ -372,13 +347,13 @@ def test_triage_public_api_fan_in_and_migration_seams(tmp_path: Path, run_lcb) -
         "pytest",
         "--dry-run",
     )
-    assert sql_stop.returncode == EXIT_STOP_FOR_HUMAN
+    assert sql_stop.returncode == EXIT_OK
     assert "public_api_or_migration_seam" in json.loads(sql_stop.stdout)["stop_criteria_triggered"]
 
 
 def test_triage_unborn_repo_invalid_ref_and_path_escape(unborn_repo: Path, temp_repo: Path, tmp_path: Path, run_lcb) -> None:
     (unborn_repo / "app.py").write_text("def x():\n    return 1\n", encoding="utf-8")
-    # Unborn repo with untracked file -> mixed_tidy_and_fix (exit 4), does not crash on git log.
+    # Unborn repo with untracked file -> mixed_tidy_and_fix, does not crash on git log.
     unborn_res = run_lcb(
         "--repo",
         str(unborn_repo),
@@ -389,7 +364,7 @@ def test_triage_unborn_repo_invalid_ref_and_path_escape(unborn_repo: Path, temp_
         "pytest",
         "--dry-run",
     )
-    assert unborn_res.returncode == EXIT_STOP_FOR_HUMAN
+    assert unborn_res.returncode == EXIT_OK
     assert json.loads(unborn_res.stdout)["base_ref"] == "HEAD"
 
     # Invalid --base-ref -> exit 2.
@@ -468,7 +443,6 @@ def test_triage_planned_nonexistent_targets_and_safety(tmp_path: Path, run_lcb) 
         "packages/core/session/src/store.ts",
         "--verification-cmd",
         "vitest run",
-        "--allow-public-api",
         "--dry-run",
     )
     assert mixed_res.returncode == EXIT_OK
@@ -539,7 +513,7 @@ def test_triage_fast_fan_in_relative_and_untracked_importers(tmp_path: Path, run
         files[f"packages/noise{idx}/src/main.ts"] = f"export const n{idx} = {idx};\n"
     repo = init_git_repo(tmp_path / "fast_fanin", files=files)
 
-    # Entrypoint has 2 tracked external importers (bare + relative) -> exit 4.
+    # Entrypoint has 2 tracked external importers (bare + relative).
     ep_res = run_lcb(
         "--repo",
         str(repo),
@@ -550,7 +524,7 @@ def test_triage_fast_fan_in_relative_and_untracked_importers(tmp_path: Path, run
         "vitest run",
         "--dry-run",
     )
-    assert ep_res.returncode == EXIT_STOP_FOR_HUMAN
+    assert ep_res.returncode == EXIT_OK
     ep_json = json.loads(ep_res.stdout)
     assert ep_json["entrypoint_fan_in"]["max_external_packages"] == 3
     assert ep_json["entrypoint_fan_in"]["external_packages"] == ["packages/c1", "packages/c2", "packages/c3"]
@@ -743,7 +717,7 @@ def test_internal_fan_in_counts_distinct_non_test_importers(tmp_path: Path, run_
     assert ("public_api_or_migration_seam" in out["stop_criteria_triggered"]) is seam, out
     assert out["door_kind"] == ("one_way" if seam else "two_way"), out
     if seam:
-        assert res.returncode == EXIT_STOP_FOR_HUMAN
+        assert res.returncode == EXIT_OK
         entry = fan_in["per_target"]["app/core.py"]
         assert entry["internal_importers"] == [f"app/m{i}.py" for i in range(importers)], entry
         assert entry["internal_importer_count"] == importers and entry["is_entrypoint"] is True, entry
@@ -784,7 +758,7 @@ def test_triage_counts_untracked_same_package_importers(tmp_path: Path, run_lcb,
         (repo / rel).write_text(full[rel], encoding="utf-8")
     target = "app/core.py" if lang == "py" else "src/core.ts"
     res = run_lcb("--repo", str(repo), "triage", "--targets", target, "--verification-cmd", "true", "--dry-run")
-    assert res.returncode == EXIT_STOP_FOR_HUMAN, res.stdout + res.stderr
+    assert res.returncode == EXIT_OK, res.stdout + res.stderr
     out = json.loads(res.stdout)
     _validate_triage_and_scope(out)
     fan_in = out["entrypoint_fan_in"]

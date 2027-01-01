@@ -36,40 +36,8 @@ _OTHER_SIG_BEGINS = ("-----BEGIN PGP SIGNATURE-----", "-----BEGIN PGP MESSAGE---
 _GIT_ENV_KEEP = ("GIT_TRACE", "GIT_CEILING_DIRECTORIES")
 
 
-def approval_id(base_ref: str, targets: Iterable[str], stop_criteria: Iterable[str], *, tampered: bool = False) -> str:
-    """Request id: the scope's base_ref, its sorted, de-duplicated targets and the sorted stop criteria
-    it triggered, so a signature approves exactly the stop the human was shown. `tampered` marks the
-    release of a tampered scope, so a tag signed for the original stop cannot release it."""
-    payload: list[Any] = [base_ref, sorted({_normalize_rel(t) for t in targets}), sorted(set(stop_criteria))]
-    if tampered:
-        payload.append("tampered")
-    data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(b"lcb-approval-v2\0" + data).hexdigest()
-
-
-def approval_request(base_ref: str, targets: Iterable[str], stop_criteria: Iterable[str]) -> dict[str, str]:
-    return request_for_id(approval_id(base_ref, targets, stop_criteria))
-
-
 def request_for_id(req_id: str) -> dict[str, str]:
     return {"id": req_id, "message": f"{APPROVAL_PREFIX} {req_id}"}
-
-
-def _str_list(value: Any) -> list[str] | None:
-    return value if isinstance(value, list) and all(isinstance(v, str) for v in value) else None
-
-
-def scope_request_id(scope: dict[str, Any]) -> str:
-    """The id of the request that created `scope` (base_ref, targets, stop criteria); "" when unknown.
-
-    A scope without `stop_criteria_triggered` (written before the field existed) counts as none. A tampered
-    scope gets its own id (the `tampered` marker), so releasing it always takes a fresh signature.
-    """
-    base, targets = scope.get("base_ref"), _str_list(scope.get("targets"))
-    criteria = _str_list(scope.get("stop_criteria_triggered", []))
-    if not isinstance(base, str) or targets is None or criteria is None:
-        return ""
-    return approval_id(base, targets, criteria, tampered=bool(scope.get("tampered")))
 
 
 def ci_approval_id(base_sha: str, entries: dict[str, str]) -> str:
@@ -173,7 +141,7 @@ def _invalid(tag: str, why: str, expected_id: str) -> LcbError:
     return LcbError(
         f"Approval tag {tag!r} is not valid: {why}. Next: a human listed in the policy's approvers runs "
         f"`git tag -s -m \"{APPROVAL_PREFIX} {expected_id}\" <tag>` with an SSH signing key "
-        "(gpg.format=ssh), then pass --approval <tag>.",
+        "(gpg.format=ssh).",
         EXIT_POLICY_FAIL,
         code="approval_invalid",
         details={"tag": tag, "reason": why, "expected_message": f"{APPROVAL_PREFIX} {expected_id}"},
@@ -260,7 +228,7 @@ def verify_approval(root: Path, policy: dict[str, Any] | None, tag: str, expecte
     if policy is None:
         raise _invalid(tag, "no committed .lcb-policy.json, so there are no approvers", expected_id)
     if not expected_id:
-        raise _invalid(tag, "the scope records no approval request (base_ref, targets, stop criteria)", expected_id)
+        raise _invalid(tag, "there is no approval request to check it against", expected_id)
     sha = _tag_object(root, tag, expected_id)
     raw = run_git(root, ["cat-file", "tag", sha], binary_output=True)
     if raw.returncode != 0:
@@ -273,27 +241,3 @@ def verify_approval(root: Path, policy: dict[str, Any] | None, tag: str, expecte
             raise _invalid(tag, "expected a verified SSH fingerprint", expected_id)
         record["signer_fingerprint"] = fingerprint
     return record
-
-
-def approved_targets(root: Path, scope: dict[str, Any] | None, policy: dict[str, Any] | None) -> frozenset[str]:
-    """Targets the scope's recorded approval covers, re-verified now; empty when absent or no longer valid.
-
-    The signed id binds the scope's base_ref, targets and stop criteria, so editing any of them in
-    scope.json voids it, and deleting or moving the tag revokes it.
-    """
-    record = scope.get("approval") if isinstance(scope, dict) else None
-    if policy is None or not isinstance(record, dict) or not isinstance(scope, dict):
-        return frozenset()
-    tag, targets = record.get("tag"), record.get("targets")
-    if not isinstance(tag, str) or not isinstance(targets, list) or targets != scope.get("targets"):
-        return frozenset()
-    if not targets or not all(isinstance(t, str) and t for t in targets):
-        return frozenset()
-    request_id = scope_request_id(scope)
-    if not request_id:
-        return frozenset()
-    try:
-        verify_approval(root, policy, tag, request_id)
-    except LcbError:
-        return frozenset()
-    return frozenset(_normalize_rel(t) for t in targets)

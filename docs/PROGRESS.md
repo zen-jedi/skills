@@ -7,14 +7,14 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P0.U1 Pin dev tooling, ruff config, repo CI
 - [x] P0.U2 Work with `.lcb/` ignored by git
 - [x] P0.U3 Policy file read from git
-- [x] P0.U4 Triage cannot widen or lift an active scope
+- [x] P0.U4 Triage cannot widen or lift an active scope (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P0.U9 Re-triage and lock-tests cannot loosen other scope fields (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P0.U5 Oracle comes from policy and must execute tests (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P0.U10 Count executed tests from a JUnit report (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
-- [x] P0.U6 Human approval replaces `--allow-public-api`
+- [x] P0.U6 Human approval replaces `--allow-public-api` (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P0.U7 CI mode enforces the policy (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P0.U8 No false blocks; every deny says what to do next (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
-- [x] P0.U11 Scope state survives deletion and replacement
+- [x] P0.U11 Scope state survives deletion and replacement (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 
 ## Phase 1 (docs/specs/phase-1.md)
 
@@ -23,7 +23,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P1.U3 Sandbox profile for Claude Code (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P1.U4 verify runs only freshly compiled bytecode (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P1.U5 uv run wrappers and base test patterns
-- [x] P1.U6 Signed approval in CI; approval ids bind stop criteria
+- [x] P1.U6 Signed approval in CI; approval ids bind stop criteria (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P1.U7 Fail closed on a bad hook environment; docs
 
 ## Phase 2 (docs/specs/phase-2.md)
@@ -94,7 +94,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 ## Phase 10 (docs/specs/phase-10.md)
 
 - [x] P10.U1 Deterministic doc-drift sensor, `scripts/lib/README.md` no-growth budget, and CI ratchet parity
-- [x] P10.U2 Specify `Lane: Plan` in `triage` and `lcb-triage-gate`
+- [x] P10.U2 Specify `Lane: Plan` in `triage` and `lcb-triage-gate` (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P10.U3 Phase 9 CLI, approval, seed, and release hardening
 - [x] P10.U4 `weakened_tests.py` precision and pure-AST assumption footprint (`#print axioms`) (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P10.U5 Operationalize `goldfish` and driver-agnostic Statement Alignment verification (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))

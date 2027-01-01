@@ -111,12 +111,12 @@ def test_directory_search_is_ambiguous(decide, monkeypatch):
     assert decide('cd src && echo ok > "$PWD/a.py"')
 
 
-def test_a_stop_still_applies(decide, monkeypatch):
+def test_a_tampered_scope_still_refuses(decide, monkeypatch):
     load = guard._load_hook_scope_and_policy
 
     def restricted(*args):
         scope, policy, check = load(*args)
-        return {**scope, "lane": "stop_for_human"}, policy, check
+        return {**scope, "tampered": "the file is gone"}, policy, check
 
     monkeypatch.setattr(guard, "_load_hook_scope_and_policy", restricted)
-    assert "stop_for_human" in decide('echo ok > "$PWD/src/a.py"')
+    assert "scope state was removed or replaced (the file is gone)" in decide('echo ok > "$PWD/src/a.py"')

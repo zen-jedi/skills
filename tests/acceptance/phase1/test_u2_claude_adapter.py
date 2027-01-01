@@ -145,8 +145,9 @@ def test_bundled_hooks_enforce_the_policy(bundle: Path, tmp_path: Path) -> None:
 
 def test_claude_stop_lets_a_repeat_through_when_only_a_human_can_help(tmp_path: Path) -> None:
     repo = h.make_repo(tmp_path, with_policy=h.policy())
-    rc, out = h.lcb(repo, "triage", "--targets", "migrations/001.sql", "--verification-cmd", h.PYTEST_CMD)
-    assert rc == 4, out
+    rc, out = h.lcb(repo, "triage", "--targets", "src/app.py", "--verification-cmd", h.PYTEST_CMD)
+    assert rc == 0, out
+    (repo / ".lcb" / "scope.json").unlink()
     first = _claude(repo, "hook-claude-stop", {"cwd": str(repo), "stop_hook_active": False})
     assert first.get("decision") == "block", first
     assert "human" in str(first.get("reason", "")).lower(), first

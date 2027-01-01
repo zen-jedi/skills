@@ -14,7 +14,7 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
 - `scripts`: [`./scripts/README.md`](./scripts/README.md) — Top-level CLI dispatcher ([`scripts/lcb.py`](scripts/lcb.py), `[scripts/lcb.py:main]`) and [Python 3 standard-library modules](./scripts/lib/README.md) for Git operations, triage, guard decisions, grounding and packaging.
 - `adapters`: [`./adapters/README.md`](./adapters/README.md) — Host integrations for `antigravity`, `claude`, `codex`, `gemini`, `opencode` and `zcode`, plus `git-hooks` and `github-actions`. The [Pi extension](SUPPORT.md#pausing-pi) handles pause and resume separately.
 - `skills/lcb-spec-plan`: [`./skills/lcb-spec-plan/SKILL.md`](./skills/lcb-spec-plan/SKILL.md) — Pre-code TBD interview, door marking, and wave slicing.
-- `skills/lcb-triage-gate`: [`./skills/lcb-triage-gate/SKILL.md`](./skills/lcb-triage-gate/SKILL.md) — Blast-radius triage & hard stop-criteria gate before reads/edits.
+- `skills/lcb-triage-gate`: [`./skills/lcb-triage-gate/SKILL.md`](./skills/lcb-triage-gate/SKILL.md) — Blast-radius triage before reads/edits.
 - `skills/lcb-greenfield-build`: [`./skills/lcb-greenfield-build/SKILL.md`](./skills/lcb-greenfield-build/SKILL.md) — Records CLI from an approved spec, checked with `project init/check/accept`.
 - `skills/lcb-characterize-refactor`: [`./skills/lcb-characterize-refactor/SKILL.md`](./skills/lcb-characterize-refactor/SKILL.md) — Pre-refactor characterization pins, test locking, waves.
 - `skills/lcb-state-audit`: [`./skills/lcb-state-audit/SKILL.md`](./skills/lcb-state-audit/SKILL.md) — Replay-verified `[file:line]` multi-handler state audit & fast repro.
@@ -24,7 +24,7 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
 ## Global Invariants
 
 - **Stdlib-only & zero-fork discipline:** `[scripts/lib/pack.py:_validate_scripts_stdlib_only]` restricts `scripts/**/*.py` to Python stdlib plus internal `lib`/`scripts` imports; `[scripts/lib/pack.py:_validate_adapters_single_source]` forbids `SKILL.md` forks or copied 12-word skill prose anywhere under `adapters/`. `adapters/opencode` adds zero npm dependencies and exposes only `[adapters/opencode/index.mjs:lcbOpenCodePlugin]`.
-- **Containment & scope locks:** Target paths must resolve inside the repository root via `[scripts/lib/git_ops.py:realpath_in_repo]`; `[scripts/lib/triage.py:_handle_triage]` routes hard stop-criteria (`missing_oracle`, `mixed_tidy_and_fix`, `public_api_or_migration_seam`, `pre_pmf`) to `stop_for_human` (exit `4`); `[scripts/lib/guard.py:_evaluate_guard]` and `[scripts/lib/guard.py:_check_proposed_write]` refuse files outside the scope, protect locked baseline tests and `.lcb/` state.
+- **Containment & scope locks:** Target paths must resolve inside the repository root via `[scripts/lib/git_ops.py:realpath_in_repo]`; `[scripts/lib/triage.py:_handle_triage]` reports stop criteria (`missing_oracle`, `mixed_tidy_and_fix`, `public_api_or_migration_seam`) as warnings and never blocks on them; `[scripts/lib/guard.py:_evaluate_guard]` and `[scripts/lib/guard.py:_check_proposed_write]` refuse files outside the scope, protect locked baseline tests and `.lcb/` state.
 - **Fail-closed hooks with narrow external memory exception:** Git hooks (`pre-commit`, `pre-push`) and host tool and stop hooks (`hook-pretool`, `hook-stop`, `hook-claude-*`, `hook-codex-*`, `hook-gemini-*`, `hook-opencode-*`, `hook-zcode-*`) allow when `.lcb/scope.json` is absent, fail closed when active on writes they recognize (reading a shell command is a hint, not a boundary: `docs/adr/0001-shell-writes.md`), and allow external harness memory writes only for structured file edit/patch tools via `[scripts/lib/guard.py:_is_allowed_external_write]` (never in `[scripts/lib/shell_guard.py:_check_run_command]`).
 - **Deterministic verification & packaging:** `[scripts/lib/pack.py:handle_pack]` enforces strict validation, refuses target overwrites, gates unverified targets behind `--allow-unverified`, and checks output skill SHA-256 parity.
 
@@ -64,7 +64,7 @@ All `7` canonical skills (`<= 450` words strict; byte budgets and SHA-256 digest
 | Skill | Purpose |
 |---|---|
 | [`lcb-spec-plan`](skills/lcb-spec-plan/SKILL.md) | Before code: one-question TBD interview, `two_way`/`one_way` doors, waves |
-| [`lcb-triage-gate`](skills/lcb-triage-gate/SKILL.md) | Blast-radius triage & hard stop-criteria gate before reads/edits |
+| [`lcb-triage-gate`](skills/lcb-triage-gate/SKILL.md) | Blast-radius triage before reads/edits |
 | [`lcb-greenfield-build`](skills/lcb-greenfield-build/SKILL.md) | Records CLI from an approved spec with `project init/check/accept`; [no measured gain](docs/adr/0002-build-skill.md) for other new code |
 | [`lcb-characterize-refactor`](skills/lcb-characterize-refactor/SKILL.md) | Pre-refactor characterization pins, test locking, mutant-backed `prove-test`, waves |
 | [`lcb-state-audit`](skills/lcb-state-audit/SKILL.md) | Replay-verified `[file:line]` multi-handler state audit & fast repro proven with `prove-test` |
@@ -134,7 +134,7 @@ Each summary includes the absolute path, byte count and SHA-256 in `full_json`. 
 Both `--compact` commands stream the full report to disk and compute SHA-256 as they write. Each write is at most 64 KiB. The report data stays in memory, and the JSON encoder can hold a single long string at a time. It never builds a second string containing the entire document.
 
 - `ground-summary-v1` reports occurrence counts, files scanned, reasons for skips and examples. Combine `--assumptions` with citations, diff, link or TypeScript checks. A failing check still returns 3 and saves the full report. A rejected `--review-sha` publishes nothing.
-- `triage-summary-v1` reports the lane, stop criteria, warnings, impact counts and next action. A human stop retains the approval request and exit 4. Only `--dry-run` accepts this option. No scope is installed. The proposed scope, its timestamp, all tests and all next steps remain in the file.
+- `triage-summary-v1` reports the lane, stop criteria, warnings, impact counts and next action. Only `--dry-run` accepts this option. No scope is installed. The proposed scope, its timestamp, all tests and all next steps remain in the file.
 
 ### Compare project specifications
 
@@ -226,7 +226,7 @@ existing package and test-file rules.
 | `1` | Unexpected internal or I/O error |
 | `2` | CLI usage, missing config, or schema/JSON error |
 | `3` | Policy / verification / grounding gate failure |
-| `4` | Stop-criteria triggered (`stop_for_human`) |
+| `4` | A human has to act (`scope_state_tampered`) or a run waits |
 | `5` | Required external binary missing (`prove-test` runner or `tsc` with `--require-tsc`) or project-check infrastructure error (`observer_pin_mismatch`) |
 
 ### Upgrading an installation

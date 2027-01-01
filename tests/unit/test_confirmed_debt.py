@@ -14,7 +14,7 @@ DIRECT = {
     "lane": "direct", "locked_test_paths": [], "allowed_paths": ["src/**"],
     "tampered": None,
 }
-STOPPED = {**DIRECT, "lane": "stop_for_human"}
+TAMPERED = {**DIRECT, "allowed_paths": [], "tampered": ".lcb/scope.json is missing"}
 POLICY = {"schema_version": "1.0", "protected_paths": ["migrations/**"], "verify_commands": [["true"]],
           "ci_commands": [["true"]], "locked_tests": [], "approvers": []}
 
@@ -36,8 +36,8 @@ def check(repo, line, scope, policy=None):
     "ls 2>/dev/null", "cat src/a.py >/dev/null", "ls &>/dev/null", "ls >/dev/stderr",
     "git log --oneline 2>/dev/null | head -3", "grep -r x src 2>/dev/null || true",
 ])
-def test_stopped_scope_allows_readers_that_discard_output(repo, line):
-    assert check(repo, line, STOPPED) is None
+def test_tampered_scope_allows_readers_that_discard_output(repo, line):
+    assert check(repo, line, TAMPERED) is None
 
 
 @pytest.mark.parametrize("line", [
@@ -45,8 +45,8 @@ def test_stopped_scope_allows_readers_that_discard_output(repo, line):
     "ls >/dev/null/../../src/z", "ls >/dev/nul", "sed -i s/a/b/ src/a.py 2>/dev/null",
     "bash -c 'rm src/a.py' 2>/dev/null", "tee src/a.py >/dev/null",
 ])
-def test_stopped_scope_still_refuses_writes_beside_a_null_redirect(repo, line):
-    assert "Next:" in (check(repo, line, STOPPED) or "")
+def test_tampered_scope_still_refuses_writes_beside_a_null_redirect(repo, line):
+    assert "Next:" in (check(repo, line, TAMPERED) or "")
 
 
 def test_unknown_directory_allows_a_reader_that_discards_output(repo):

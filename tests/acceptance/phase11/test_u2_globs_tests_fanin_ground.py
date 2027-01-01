@@ -238,11 +238,12 @@ def _fan_in_repo(tmp_path: Path, lang: str, importers: int, *, as_tests: bool = 
 @pytest.mark.parametrize("lang", ["py", "ts"])
 def test_single_package_internal_fan_in_raises_seam_and_one_way_door(tmp_path: Path, lang: str) -> None:
     repo, target = _fan_in_repo(tmp_path, lang, 6)
-    _rc, out = lcb(repo, "triage", "--targets", target, "--verification-cmd", VERIFY, "--dry-run", rc=4,
+    _rc, out = lcb(repo, "triage", "--targets", target, "--verification-cmd", VERIFY, "--dry-run", rc=0,
                    home=_home(tmp_path))
     assert out["packages"] == ["."], out
     assert "public_api_or_migration_seam" in out["stop_criteria_triggered"], out
-    assert out["lane"] == "stop_for_human" and out["door_kind"] == "one_way", out
+    assert any(w.startswith("public_api_or_migration_seam") for w in out["warnings"]), out
+    assert out["lane"] == "direct" and out["door_kind"] == "one_way", out
     fan_in = out["entrypoint_fan_in"]
     assert fan_in["max_external_packages"] == 0 and fan_in["max_internal_importers"] == 6, fan_in
     assert fan_in["per_target"][target]["internal_importer_count"] == 6, fan_in
@@ -251,14 +252,6 @@ def test_single_package_internal_fan_in_raises_seam_and_one_way_door(tmp_path: P
     schema = json.loads((ROOT / "schemas" / "triage_result.schema.json").read_text(encoding="utf-8"))
     assert schema["properties"]["door_kind"]["enum"] == ["two_way", "one_way"], schema["properties"].get("door_kind")
     _validator("triage_result.schema.json").validate(out)
-
-
-def test_allow_public_api_lifts_the_stop_but_keeps_one_way_door(tmp_path: Path) -> None:
-    repo, target = _fan_in_repo(tmp_path, "py", 6)
-    _rc, out = lcb(repo, "triage", "--targets", target, "--verification-cmd", VERIFY, "--allow-public-api",
-                   "--dry-run", rc=0, home=_home(tmp_path))
-    assert "public_api_or_migration_seam" not in out["stop_criteria_triggered"], out
-    assert out["door_kind"] == "one_way", out
 
 
 @pytest.mark.parametrize(("importers", "as_tests"), [(4, False), (6, True)], ids=["below_threshold", "tests_only"])
@@ -277,7 +270,7 @@ def test_door_kind_two_way_below_threshold_and_one_way_for_migrations(tmp_path: 
     write(repo, "migrations/001_init.sql", "create table t (id int);\n")
     commit(repo, "migration")
     _rc, mig = lcb(repo, "triage", "--targets", "migrations/001_init.sql", "--verification-cmd", VERIFY,
-                   "--dry-run", rc=4, home=_home(tmp_path))
+                   "--dry-run", rc=0, home=_home(tmp_path))
     assert "public_api_or_migration_seam" in mig["stop_criteria_triggered"] and mig["door_kind"] == "one_way", mig
 
 
@@ -432,4 +425,4 @@ def test_new_ground_links_module_is_flat_and_stdlib_only() -> None:
 
 
 def test_this_file_collects_expected_count(tmp_path: Path) -> None:
-    assert collected(Path(__file__), tmp_path / "home") == 45
+    assert collected(Path(__file__), tmp_path / "home") == 44
