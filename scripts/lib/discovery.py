@@ -22,7 +22,7 @@ FIELDS = (
     "status", "reason", "evidence", "documented_examples", "example_leads", "_pytest_setup",
     "public_functions", "example_owners", "assertion_lines", "direct_assertions", "runner_assertions",
     "contract_hints", "package_exports", "callable_export", "script_lines", "saved_assertions", "item_assertions",
-    "parameter_assertions", "text_calls", "boolean_assertions",
+    "parameter_assertions", "text_calls", "boolean_assertions", "boolean_defaults", "switch_inputs",
 )
 
 # Cache schema of the static inventory. Generation 2 adds the review ballot
@@ -201,11 +201,12 @@ def _observe(source, path, timeout, findings, gaps, local, test=None, boundary=F
 
 def _review_input(rows, gaps, leads):
     """Deliver whole replay observations, reserving space for controls on implicated APIs."""
-    failed = {(r["path"], r["name"]) for r in rows if r["status"] == "defect"}
+    failed = {(r["path"], r["name"]) for r in rows if r["status"] == "defect" and not r.get("switch_check")}
     seen = set()
     selected = []
     for r in sorted(rows, key=lambda r: (
-        bool(r.get("boolean_check")), bool(r.get("rstrip_check")), r["status"] != "defect", (r["path"], r["name"]) not in failed,
+        bool(r.get("switch_check")), bool(r.get("boolean_check")), bool(r.get("rstrip_check")),
+        r["status"] != "defect", (r["path"], r["name"]) not in failed,
     )):
         key = (r["path"], r["name"], r["status"])
         if key in seen:
@@ -339,6 +340,57 @@ def _extra_pairs(primary, owners, remaining, gaps, scripts=()):
         remaining -= 1
         covered[path].update(fresh)
         yield path, test, fresh
+
+
+def _switch_pair(primary, owners, areas, used, scripts):
+    """Offer one unused suite for a different mode of an already paired API."""
+    offers = []
+    for path, first in primary.items():
+        defaults = areas[path].get("boolean_defaults", {})
+        if not defaults or first not in areas or first in scripts:
+            continue
+        exercised = {(name, key, value) for name, key, value, *_ in areas[first].get("switch_inputs", ())}
+        linked = owners.get(path, {})
+        for test, names in linked.items():
+            if (path, test) in used or test in scripts:
+                continue
+            common = names.intersection(linked.get(first, ()))
+            inputs = {}
+            for name, key, value, signature, line, entry in areas[test].get("switch_inputs", ()):
+                default = defaults.get(name, {}).get(key)
+                if (name not in common or default is None or value is default
+                        or (name, key, value) in exercised):
+                    continue
+                distinct, entries = inputs.setdefault((name, key), (set(), {}))
+                distinct.add(signature)
+                if entry:
+                    entries.setdefault(signature, line)
+            for (name, key), (distinct, entries) in inputs.items():
+                if len(entries) >= 2:
+                    offers.append((-len(distinct), -len(entries), path, test, name, key, set(entries.values())))
+    if offers:
+        _, _, path, test, name, _, lines = min(offers)
+        return path, test, name, lines
+
+
+def _observe_switch(source, pair, timeout, findings, gaps, saved):
+    path, test, name, lines = pair
+    rows = []
+    extra = {"saved_lines": saved[test]} if test in saved else {}
+    _observe(source, path, timeout, rows, gaps, True, test, boundary=True, witness=True, **extra)
+    confirmed = False
+    for row in rows:
+        if (row.get("source") != "test" or row["name"] != name or row.get("test_line") not in lines
+                or (row.get("test") or "").partition("::")[0] != test):
+            continue
+        if row["status"] == "guarded" or (
+            row["status"] == "defect" and row.get("unittest_failure") is True
+            and row.get("expected_literal") and row.get("return_literal")
+        ):
+            findings.append(dict(row, switch_check=True))
+            confirmed = True
+    if not confirmed:
+        gaps.append({"path": path, "name": name, "reason": "paired_owner_unverified"})
 
 
 def _script_args(path, test, scripts, names, gaps):
@@ -532,7 +584,7 @@ def _interventions(source, findings, timeout, gaps):
         # Spare comparisons establish only a disagreement.
         # Keep them outside the bounded batch so earlier evidence cannot be displaced.
         if (row["status"] in ("defect", "guarded") and not row.get("contract_probe")
-            and not row.get("rstrip_check") and not row.get("boolean_check"))
+            and not row.get("rstrip_check") and not row.get("boolean_check") and not row.get("switch_check"))
     ]
     # Do not drop a conflicting oracle just to fit the batch.
     if len(cases) > 64:
@@ -814,8 +866,10 @@ def discover(args):
                     )
             if extended_pairing and not reference and not partial and not problem:
                 remaining = args.budget - len(planned)
+                used = set(primary.items())
                 for path, test, names in _extra_pairs(primary, owners_by_test, remaining, gaps, scripts):
                     remaining -= 1
+                    used.add((path, test))
                     _observe_extra(source, path, test, names, args.timeout, findings, gaps, scripts=scripts,
                                    saved_lines=saved.get(test, ()))
                 for path in spare[:remaining]:
@@ -828,6 +882,10 @@ def discover(args):
                         lines = [*lines, *test_areas[test][field]]
                     _observe_extra(source, path, test, pairs[test], args.timeout, findings, gaps,
                                    saved_lines=lines, require=required)
+                if remaining > len(spare) and not _unittest_shadowed(areas):
+                    pair = _switch_pair(primary, owners_by_test, test_areas, used, scripts)
+                    if pair:
+                        _observe_switch(source, pair, args.timeout, findings, gaps, saved)
             if partial and not problem:
                 # A missing test tree is never a passing suite. In particular
                 # do not infer a defect from an opaque repr or exception.
