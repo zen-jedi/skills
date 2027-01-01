@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from p0_helpers import PYTEST_CMD, bash_hook, lcb, make_repo, policy, read_scope, write
@@ -9,17 +10,23 @@ from p0_helpers import PYTEST_CMD, bash_hook, lcb, make_repo, policy, read_scope
 SCOPE = Path(".lcb") / "scope.json"
 
 
-def test_stop_for_human_cannot_be_lifted_by_retriage(tmp_path: Path) -> None:
+def _tampered(tmp_path: Path) -> Path:
+    """A scope whose file was replaced by a wider one after triage."""
     repo = make_repo(tmp_path, with_policy=policy())
-    rc, out = lcb(repo, "triage", "--targets", "migrations/001.sql", "--verification-cmd", PYTEST_CMD)
-    assert rc == 4, out
+    rc, out = lcb(repo, "triage", "--targets", "src/app.py", "--verification-cmd", PYTEST_CMD)
+    assert rc == 0, out
+    write(repo, str(SCOPE), json.dumps({**read_scope(repo), "allowed_paths": ["**"]}) + "\n")
+    return repo
+
+
+def test_a_tampered_scope_cannot_be_lifted_by_retriage(tmp_path: Path) -> None:
+    repo = _tampered(tmp_path)
     before = (repo / SCOPE).read_bytes()
 
     rc, out = lcb(
         repo,
         "triage",
         "--targets", "migrations/001.sql", "src/app.py",
-        "--allow-public-api",
         "--verification-cmd", PYTEST_CMD,
         "--allowed-paths", "**",
     )
@@ -45,13 +52,11 @@ def test_retriage_cannot_widen_allowed_paths(tmp_path: Path) -> None:
     assert read_scope(repo)["allowed_paths"] == ["src/app.py"]
 
 
-def test_release_requires_approval_in_stop_lane(tmp_path: Path) -> None:
-    repo = make_repo(tmp_path, with_policy=policy())
-    rc, _ = lcb(repo, "triage", "--targets", "migrations/001.sql", "--verification-cmd", PYTEST_CMD)
-    assert rc == 4
+def test_a_tampered_scope_cannot_be_released(tmp_path: Path) -> None:
+    repo = _tampered(tmp_path)
     rc, out = lcb(repo, "scope", "release")
     assert rc in (3, 4), out
-    assert out.get("code") == "approval_required", out
+    assert out.get("code") == "scope_state_tampered", out
     assert (repo / SCOPE).exists()
 
 

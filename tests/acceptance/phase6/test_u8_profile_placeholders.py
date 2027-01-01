@@ -134,12 +134,13 @@ def test_run_goes_on_over_an_empty_policy_file(tmp_path: Path, mode: int) -> Non
 
 
 def test_triage_takes_its_lane_and_leaves_the_empty_policy_file_alone(tmp_path: Path) -> None:
-    """The live triage went to `stop_for_human` on `mixed_tidy_and_fix`."""
+    """The live triage reported `mixed_tidy_and_fix`, as if the empty file were an edit."""
     repo = _repo(tmp_path, run=False, with_policy=False)
     path = _policy_placeholder(repo)
     inode = path.stat().st_ino
     rc, out = _triage(repo)
     assert rc == 0 and out.get("lane") == "direct", out
+    assert "mixed_tidy_and_fix" not in out["stop_criteria_triggered"], out
     assert (repo / ".lcb" / "scope.json").stat().st_size > 0
     assert _same_file(path, inode)
 

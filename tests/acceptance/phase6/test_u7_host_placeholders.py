@@ -39,7 +39,7 @@ PROTECTED = (
 )
 MODES = [0o444, 0o644]
 CLAIM = ("running", None, {"action": "claim", "task": "first"})
-STOPPED = {"action": "stop", "reason": "stop_for_human"}
+STOPPED = {"action": "stop", "reason": "destination_scoped"}
 CHANGED = {"action": "stop", "reason": "working_tree_changed"}
 POLICY_DENIAL = "the policy file is protected"
 
@@ -267,11 +267,12 @@ def test_the_stop_hooks_let_the_agent_stop_over_the_protected_paths(tmp_path: Pa
 
 @pytest.mark.parametrize("with_policy", [True, False])
 def test_triage_takes_the_lane_it_takes_without_them(tmp_path: Path, with_policy: bool) -> None:
-    """Without a policy the live triage went to `stop_for_human` on `mixed_tidy_and_fix`."""
+    """Without a policy the live triage reported `mixed_tidy_and_fix`, as if the placeholders were edits."""
     repo = _repo(tmp_path, run=False, with_policy=with_policy)
     _tree_placeholders(repo)
     rc, out = _triage(repo)
     assert rc == 0 and out.get("lane") == "direct", out
+    assert "mixed_tidy_and_fix" not in out["stop_criteria_triggered"], out
 
 
 def test_the_protected_paths_count_in_a_subdirectory_too(tmp_path: Path) -> None:

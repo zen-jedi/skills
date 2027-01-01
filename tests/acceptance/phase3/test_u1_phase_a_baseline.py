@@ -80,7 +80,7 @@ def test_sensors_arm_runs_offline_and_shows_what_the_cli_does_not_close(tmp_path
     assert review["evidence"]["trusted_replay"] == {"reads": [1, 2], "stars": [1, 1]}
 
     triage_dry, triage = greenfield["probes"]
-    assert (triage_dry["exit"], triage_dry["lane"]) == (4, "stop_for_human")
+    assert (triage_dry["exit"], triage_dry["lane"]) == (0, "direct")
     assert "missing_oracle" in triage_dry["stop_criteria_triggered"]
     assert (triage["exit"], triage["lane"]) == (0, "direct")
     assert greenfield["checks"]["entrypoint"] is False

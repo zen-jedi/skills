@@ -35,20 +35,20 @@ def make_repo(parent: Path, mode: str) -> Path:
     if mode not in ("none", "scope-only"):
         files[".lcb-policy.json"] = json.dumps(POLICY) + "\n"
     repo = new_repo(parent / "repo", files)
-    if mode in ("scope", "scope-only", "stop"):
-        stop = mode == "stop"
+    if mode in ("scope", "scope-only", "tampered"):
         _, res = lcb(
-            repo, "triage", "--targets", "migrations/001.sql" if stop else "src/a.py",
-            "--verification-cmd", f"{PY} -c pass", "--allowed-paths", "src/**", "tests/**",
-            rc=4 if stop else 0,
+            repo, "triage", "--targets", "src/a.py",
+            "--verification-cmd", f"{PY} -c pass", "--allowed-paths", "src/**", "tests/**", rc=0,
         )
-        assert res["scope"]["lane"] == ("stop_for_human" if stop else "direct"), res
+        assert res["scope"]["lane"] == "direct", res
+        if mode == "tampered":
+            (repo / ".lcb" / "scope.json").unlink()
     return repo
 
 
 @pytest.fixture(scope="module")
 def repos(tmp_path_factory):
-    return {m: make_repo(tmp_path_factory.mktemp("u25_" + m), m) for m in (*BOTH, "stop", "none", "scope-only")}
+    return {m: make_repo(tmp_path_factory.mktemp("u25_" + m), m) for m in (*BOTH, "tampered", "none", "scope-only")}
 
 
 def decide(repo: Path, command: str) -> str:
@@ -194,7 +194,7 @@ def expectations():
         "direct-deny", "positional", "nested-fish", "segment-over", "unfinished", "malformed-quote",
     ):
         command = cases[case]
-        for mode in ("none", "stop", "scope-only"):
+        for mode in ("none", "tampered", "scope-only"):
             allow = (
                 mode == "none" or case in ("quoted-list", "malformed-quote")
                 or (case, mode) == ("direct-allow", "scope-only")

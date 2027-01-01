@@ -31,20 +31,22 @@ ACTIVE = ("policy", "scope", "both", "plan", "wave")
 def repos(tmp_path_factory):
     result = {}
     paths = ["src/app.py", "src/extra.py", "src/another.py", "src/last.py"]
-    for mode in (*ACTIVE, "stop", "none"):
+    for mode in (*ACTIVE, "tampered", "none"):
         files = dict.fromkeys(paths, "pass\n")
         files.update({".gitignore": ".lcb/\n", "migrations/001.sql": "select 1;\n"})
         if mode not in ("scope", "none"):
             files[".lcb-policy.json"] = json.dumps(POLICY)
         repo = new_repo(tmp_path_factory.mktemp("u18_" + mode) / "repo", files)
         if mode not in ("policy", "none"):
-            lane = {"plan": "plan", "wave": "wave", "stop": "stop_for_human"}.get(mode, "direct")
+            lane = {"plan": "plan", "wave": "wave"}.get(mode, "direct")
             targets = paths[:{"plan": 2, "wave": 4}.get(mode, 1)]
             _, reply = lcb(
-                repo, "triage", "--targets", *(["migrations/001.sql"] if mode == "stop" else targets),
-                "--allowed-paths", "src/**", "--verification-cmd", f"{PY} -c pass", rc=4 if mode == "stop" else 0,
+                repo, "triage", "--targets", *targets,
+                "--allowed-paths", "src/**", "--verification-cmd", f"{PY} -c pass", rc=0,
             )
             assert reply["scope"]["lane"] == lane, reply
+            if mode == "tampered":
+                (repo / ".lcb" / "scope.json").unlink()
         result[mode] = repo
     return result
 
@@ -88,16 +90,16 @@ def test_direct_paths_and_double_quotes(repos, binary, option):
     assert answer == "allow", (command, reason)
 
 
-@pytest.mark.parametrize("mode", (*ACTIVE, "stop", "none"))
+@pytest.mark.parametrize("mode", (*ACTIVE, "tampered", "none"))
 @pytest.mark.parametrize("option", OPTIONS)
 def test_separate_options_unchanged(repos, mode, option):
     _, separate = OPTIONS[option]
     assert decision(repos[mode], f"bash {separate} -c 'ls src'") == ("allow", "")
 
 
-@pytest.mark.parametrize("mode", ["none", "stop"])
+@pytest.mark.parametrize("mode", ["none", "tampered"])
 @pytest.mark.parametrize("option", OPTIONS)
-def test_unmanaged_and_stopped_do_not_change(repos, mode, option):
+def test_unmanaged_and_tampered_do_not_change(repos, mode, option):
     attached, _ = OPTIONS[option]
     command = f"bash {attached} -c 'ls src'"
     answer, reason = decision(repos[mode], command)

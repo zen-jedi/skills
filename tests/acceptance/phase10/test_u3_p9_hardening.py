@@ -718,7 +718,7 @@ sys.exit(lcb.main(sys.argv[1:]))
 # --- L188 & frozen-test gaps M5a / M8 -------------------------------------------------------------------
 
 
-def test_raw_cr_tag_first_line_refused_in_project_and_legacy_approval(u3_owner: _Owner, tmp_path: Path) -> None:
+def test_raw_cr_tag_first_line_refused_in_project_and_ci_approval(u3_owner: _Owner, tmp_path: Path) -> None:
     # Project approval (M5a): raw \r in first line refused even though git verify-tag accepts the signature.
     spec = _math_spec()
     u3_owner.write(spec)
@@ -730,7 +730,7 @@ def test_raw_cr_tag_first_line_refused_in_project_and_legacy_approval(u3_owner: 
     out = u3_owner.cli(u3_owner.authority, "spec-check", "--require-approval", rc=3)
     assert out["code"] == "approval_invalid"
 
-    # Legacy approval (L188): raw \r and surrounding whitespace refused; exact line accepted.
+    # CI approval (L188): raw \r and surrounding whitespace refused; exact line accepted.
     repo = _new_repo(tmp_path / "legacy")
     policy = {
         "schema_version": "1.0",
@@ -744,42 +744,32 @@ def test_raw_cr_tag_first_line_refused_in_project_and_legacy_approval(u3_owner: 
     (repo / "migrations").mkdir()
     (repo / "migrations/001.sql").write_text("select 1;\n", encoding="utf-8")
     _commit(repo, "Initial")
-    stopped = _invoke(
-        u3_owner.bin, repo, "triage", "--targets", "migrations/001.sql", "--verification-cmd", "pytest", rc=4
-    )
-    msg = stopped["approval_request"]["message"]
+    (repo / "migrations/001.sql").write_text("select 2;\n", encoding="utf-8")
+    _commit(repo, "Change a protected file")
+    ci = ("guard", "--mode", "ci", "--base-ref", "HEAD~1")
+    msg = _invoke(u3_owner.bin, repo, *ci, rc=3)["approval_request"]["message"]
     signing = ["-c", "gpg.format=ssh", "-c", f"user.signingkey={u3_owner.key}"]
     for bad_tag, bad_msg in [("lcb-approve/cr", msg + "\r\n"), ("lcb-approve/pad", " " + msg + "\n")]:
         _git(repo, *signing, "tag", "-s", "--cleanup=verbatim", "-m", bad_msg, bad_tag)
-        rejected = _invoke(
-            u3_owner.bin, repo, "triage", "--targets", "migrations/001.sql", "--verification-cmd", "pytest",
-            "--approval", bad_tag, rc=3,
-        )
-        assert rejected["code"] == "approval_invalid"
+        rejected = _invoke(u3_owner.bin, repo, *ci, rc=3)
+        assert "approval" not in rejected and bad_tag in json.dumps(rejected["approval_rejected"]), rejected
+        assert "protected_path_modified" in {v["code"] for v in rejected["violations"]}, rejected
     _git(repo, *signing, "tag", "-s", "-m", msg, "lcb-approve/exact")
-    ok = _invoke(
-        u3_owner.bin, repo, "triage", "--targets", "migrations/001.sql", "--verification-cmd", "pytest",
-        "--approval", "lcb-approve/exact", rc=0,
-    )
-    assert ok["scope"]["approval"]["tag"] == "lcb-approve/exact"
+    assert _invoke(u3_owner.bin, repo, *ci, rc=0)["approval"]["tag"] == "lcb-approve/exact"
 
-    # Active scope loses protected-path approval if its tag has a leading space (`approved_targets` re-verifies),
-    # and regains approval once re-signed with exact first line via default `cleanup=strip`.
+    # Every run verifies the tag again: a leading space voids it, re-signing the exact first line via default
+    # `cleanup=strip` restores it. No tag opens the protected path to a local write.
     hook_payload = json.dumps({"tool_name": "Edit", "tool_input": {"file_path": str(repo / "migrations/001.sql")}, "cwd": str(repo)})
     _git(repo, *signing, "tag", "-s", "-f", "--cleanup=verbatim", "-m", " " + msg + "\n", "lcb-approve/exact")
+    assert "approval" not in _invoke(u3_owner.bin, repo, *ci, rc=3)
+    _git(repo, *signing, "tag", "-s", "-f", "-m", msg, "lcb-approve/exact")
+    assert _invoke(u3_owner.bin, repo, *ci, rc=0)["approval"]["tag"] == "lcb-approve/exact"
     denied_hook = subprocess.run(
         [sys.executable, str(u3_owner.bin), "--repo", str(repo), "guard", "--mode", "hook-claude-pretool"],
         input=hook_payload, capture_output=True, text=True, timeout=30, check=True,
         env={k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR"},
     )
     assert json.loads(denied_hook.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
-    _git(repo, *signing, "tag", "-s", "-f", "-m", msg, "lcb-approve/exact")
-    allowed_hook = subprocess.run(
-        [sys.executable, str(u3_owner.bin), "--repo", str(repo), "guard", "--mode", "hook-claude-pretool"],
-        input=hook_payload, capture_output=True, text=True, timeout=30, check=True,
-        env={k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR"},
-    )
-    assert json.loads(allowed_hook.stdout) == {}
 
 
 def test_run_sample_rejects_simultaneous_error_and_exit_and_strips_extra(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -261,7 +261,7 @@ def test_wave_lane_four_files_and_multi_package_contract(tmp_path: Path, targets
     assert any(c == "scope release" for c in cmds), cmds
 
 
-def test_stop_for_human_overrides_plan_lane_and_clears_plan_required(tmp_path: Path) -> None:
+def test_triggered_criteria_warn_and_keep_the_plan_lane(tmp_path: Path) -> None:
     repo, _ = _init_repo(tmp_path, _base_files())
     rc, out = _run_lcb(
         repo,
@@ -271,22 +271,21 @@ def test_stop_for_human_overrides_plan_lane_and_clears_plan_required(tmp_path: P
         "packages/a/src/a2.py",
         "--verification-cmd",
         "python3 -m unittest",
-        "--pre-pmf",
+        "--intent",
+        "mixed",
         home=tmp_path / "home",
     )
-    assert rc == 4, out
+    assert rc == 0 and out["ok"] is True, out
     _validate_payload(out)
-    assert out["lane"] == "stop_for_human"
-    assert out["plan_required"] is False
-    assert out["scope"]["allowed_paths"] == []
+    assert "mixed_tidy_and_fix" in out["stop_criteria_triggered"], out
+    assert any("mixed" in w for w in out["warnings"]), out
+    assert out["lane"] == "plan"
+    assert out["plan_required"] is True
+    assert sorted(out["scope"]["allowed_paths"]) == ["packages/a/src/a1.py", "packages/a/src/a2.py"]
     steps = out.get("next_steps")
     assert isinstance(steps, list) and len(steps) >= 2
     cmds = _assert_prefixed_lcb_commands(steps, repo)
-    joined = " ".join(steps).lower()
-    assert "do not edit" in joined and "approval" in joined
-    assert "`lcb-approve <id>`" in " ".join(steps)
-    assert any(c.startswith("triage --approval") for c in cmds), cmds
-    assert any(c.startswith("scope release --approval") for c in cmds), cmds
+    assert any(c == "scope release" for c in cmds), cmds
 
 
 def test_plan_lane_scope_is_releasable_on_clean_tree_under_policy(tmp_path: Path) -> None:
@@ -353,7 +352,6 @@ def test_triage_gate_skill_defines_plan_lane_and_schemas_retain_plan(tmp_path: P
     assert "non_hotspot" in body and "Lane: Direct" in body
     assert "## Rationalization Red Flags" in body
     assert "Ask clarifying questions before running triage" in body
-    assert "Pass --allow-public-api to unblock exit 4" in body
 
     rc, out = _run_lcb(
         ROOT, "validate", "--strict", "--require-skills", "--builtin-collisions", home=tmp_path / "home"

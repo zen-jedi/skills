@@ -78,13 +78,13 @@ def test_state_commands_cannot_write_outside_lcb_dir(tmp_path: Path) -> None:
 def test_hints_name_the_running_lcb_exactly(tmp_path: Path) -> None:
     repo = h.make_repo(tmp_path, with_policy=h.policy())
     exact = f"python3 {h.LCB.resolve()} --repo {repo.resolve()}"
-    decision, reason = h.hook(repo, "Write", {"file_path": "migrations/001.sql", "content": "x"})
-    assert decision == "deny", reason
-    assert exact in reason, f"deny hint must name {exact!r}: {reason}"
-
     rc, out = h.lcb(repo, "triage", "--targets", "src/app.py", "--verification-cmd", h.PYTEST_CMD,
                     "--allowed-paths", "src/**", "tests/**")
     assert rc == 0, out
+    decision, reason = h.hook(repo, "Write", {"file_path": "README.md", "content": "x"})
+    assert decision == "deny", reason
+    assert exact in reason, f"deny hint must name {exact!r}: {reason}"
+
     h.write(repo, "README.md", "# out of scope\n")
     stop = h.stop_hook(repo)
     assert stop.get("decision") == "block", stop
