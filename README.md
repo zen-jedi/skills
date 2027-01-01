@@ -120,6 +120,21 @@ renamed while a document near the changed file still mentions them. It checks no
 those documents. Add `--check-links` to check their relative links, and use `--citations` for
 individual `file:line` or `file:symbol` references.
 
+### Limit shell writes to recorded directories
+
+In a standalone Linux checkout with a committed LCB policy, use an LCB installation outside the checkout.
+After `triage` records whole directories, opt in per command.
+
+```bash
+python3 scripts/lcb.py --repo /path/to/repo triage --targets src --verification-cmd pytest
+python3 scripts/lcb.py --repo /path/to/repo sandbox-exec -- sh -ec 'cd src && git status --porcelain'
+```
+
+Check `scope show` first. Every allowed entry must have the directory form `src/**`.
+One file entry refuses the whole command. The command runs in bwrap and returns its own status.
+Keep the existing hooks and finished-tree guard.
+See [requirements and limits](docs/operations/isolation-backend.md#scoped-commands).
+
 ### Save full ground and triage reports
 
 Use `--compact FILE` for a short JSON summary on stdout and the full UTF-8 report in a new file outside the checkout. Use an existing directory on a filesystem that supports hard links. The path is relative to the working directory. Existing files are never replaced.

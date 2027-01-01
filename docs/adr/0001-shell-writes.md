@@ -1,7 +1,7 @@
 # ADR 0001: a sandbox, not shell parsing, is the boundary for shell writes
 
 - **Date:** 2026-12-30
-- **Status:** decided, not implemented. The sandbox needs its own unit, and removing pinned behavior needs the owner.
+- **Status:** owner approved directory-only execution on 2027-01-01. Existing hooks and guard remain active.
 - **Evidence:** [plan](../../tests/scenarios/shell_effects/PLAN.md), published as `4e9aff2` before the run, and
   [counts](../../tests/scenarios/results/shell_effects_20261230/report.json).
 
@@ -43,20 +43,27 @@ By the table fixed in the plan: the parser is not a boundary (D1 fails), the san
 a good hint as it stands (D3 fails).
 
 1. **The boundary for shell writes is an operating system sandbox that knows the scope.** The repository is read-only
-   except `allowed_paths` and `.git`; protected paths, LCB state, the git config and hooks stay read-only.
-2. **Until it ships, and on hosts without it, the boundary is `guard` on the finished tree** (Stop hook and CI). It
+   except for the directories explicitly granted by `allowed_paths`. All Git metadata, protected paths and LCB state stay read-only.
+2. **Keep `guard` on the finished tree for every host** (Stop hook and CI). It
    reports a breach and does not undo it, so uncommitted work can still be lost.
 3. **The parser is frozen.** It gets no rule for a new way to write a file. Such reports are closed with a link here.
    Crashes and false refusals are still fixed.
-4. **Beside a working sandbox the parser refuses only what it knows:** a literal target outside the limits. It stops
-   refusing because it cannot tell.
+4. **Changing parser refusals remains deferred.** The proposed change would refuse only a known literal target outside the limits.
 
 **One deviation from the plan.** It said to shrink the parser to the small comparison parser. That one refused harmless
 logged commands as often (86 of 387), so point 4 replaces it. On the same data, keeping only the certain refusals leaves
 9 of 387, but the breaches refused fall from 227 to 140 of 345 generated and from 9 to 3 of 13 logged. This rule was
 found after seeing the results: confirm it on new commands, and do not apply it without the sandbox.
 
-## What the sandbox unit must solve
+## Approved directory contract
+
+Use [sandbox-exec](../operations/isolation-backend.md#scoped-commands) explicitly for each command.
+Recheck the recorded scope on every launch. Refuse single files, mixed scopes and protection conflicts before
+starting the child. Never open a parent on behalf of a file. The command leaves all Git metadata read-only.
+Automatic wrapping by individual hosts and any parser change remain separate decisions.
+The counts above describe the original prototype. [Directory checks](../../tests/unit/test_scoped_exec.py) exercise the shipped mode.
+
+## Constraints observed in the prototype
 
 - **A scope that names single files.** Binding one file broke 76 of 126 correct edits, because `sed -i` and most tools
   replace the file by renaming. 82 of 357 paths in logged `triage` commands were single files. Such a scope has to open
