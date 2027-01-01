@@ -172,7 +172,6 @@ def test_the_runner_group_dies_when_lcb_is_sigkilled(tmp_path: Path) -> None:
         _write(repo, "calc.py", FIXED)
         _write(repo, TEST, "import subprocess\nimport sys\nimport time\n\nfrom calc import add\n\n"
                            "def test_add():\n"
-                           "    assert add(1, 2) == 3\n"
                            f"    subprocess.Popen([sys.executable, '-c', \"import time; time.sleep(300); "
                            f"print('{marker}')\"] )\n"
                            f"    time.sleep(300)  # {marker} (keeps the runner in the run; the\n"
@@ -212,58 +211,43 @@ def test_the_runner_group_dies_when_lcb_is_sigkilled(tmp_path: Path) -> None:
 
 
 def test_a_normal_prove_test_run_still_produces_today_receipt(tmp_path: Path) -> None:
-    """The control: with the supervisor leading the run, an ordinary prove-test run still proves the
-    change and writes the same receipt -- verdict, reason, classifications, counts and exit code -- as
-    before debt-w13, and leaves no temporary files behind."""
+    """The control: with the supervisor leading the run, an ordinary prove-test run still writes an ordinary
+    receipt -- verdict, reason, counts and exit code -- and leaves no temporary files behind."""
     repo = _repo(tmp_path)
     _write(repo, "calc.py", FIXED)
     _write(repo, TEST, REGRESSION)
     code, out = _prove(repo, tmp_path, [TEST], [*PYTEST, TEST])
     receipt = _receipt(repo, out)
     assert (code, receipt["verdict"], receipt["reason"]) == (0, "PROVEN", None), receipt["base"]
-    assert receipt["candidate"]["classification"] == "passed"
-    assert receipt["base"]["classification"] == "assertion_failure"
-    assert receipt["candidate"]["tests_executed"] == 1
-    assert receipt["base"]["tests_executed"] == 1  # prove-test runs the named test only, on both sides
-    assert receipt["candidate"]["executed_per_test"] == {TEST: 1}
-    assert receipt["base"]["executed_per_test"] == {TEST: 1}
-    assert receipt["candidate"]["failures"] == receipt["candidate"]["errors"] == 0
-    assert receipt["base"]["failures"] == 1
+    assert receipt["base"]["tests_executed"] == 1  # the named test only
+    assert (receipt["base"]["failures"], receipt["base"]["errors"]) == (1, 0)
     assert receipt["base"]["failed_tests"] == [f"{TEST}::test_add"]
 
 
-def test_a_runner_killed_by_a_signal_keeps_mains_status_and_reason(tmp_path: Path) -> None:
-    """A runner that dies from a signal must be reported exactly as on main: the supervisor re-raises the
-    signal (SIGKILL cannot be re-armed, so it falls back to the conventional 128+sig only if the signal were
-    somehow blocked) and lcb sees the same negative exit code, `no_tests` classification, probe
-    `report_error`, empty tail and `candidate_no_tests` reason -- not exit 1 with a supervisor traceback,
-    which `_base_reason` would read as a test failure."""
+def test_a_runner_killed_by_a_signal_keeps_its_status(tmp_path: Path) -> None:
+    """A runner that dies from a signal must be reported as if lcb had started it directly: the supervisor
+    re-raises the signal (SIGKILL cannot be re-armed, so it falls back to the conventional 128+sig only if the
+    signal were somehow blocked) and lcb sees the same negative exit code, probe `report_error` and empty tail --
+    not exit 1 with a supervisor traceback."""
     for sig, name in ((signal.SIGKILL, "SIGKILL"), (signal.SIGTERM, "SIGTERM")):
         repo = _repo(tmp_path / name)
         _write(repo, "calc.py", FIXED)
-        _write(repo, TEST, "import os\nimport signal\n\nfrom calc import add\n\n"
-                           "def test_add():\n"
-                           "    assert add(1, 2) == 3\n"
-                           f"    os.kill(os.getpid(), signal.{name})\n")
+        _write(repo, TEST, f"import os\nimport signal\n\n\ndef test_add():\n    os.kill(os.getpid(), signal.{name})\n")
         code, out = _prove(repo, tmp_path / name, [TEST], [*PYTEST, TEST])
         receipt = _receipt(repo, out)
-        cand = receipt["candidate"]
-        assert code == 3, (name, code)  # exit EXIT_UNPROVEN, exactly as on main
-        assert cand["exit_code"] == -sig, (name, cand)  # main: -9 / -15, never 1 or 127
-        assert cand["classification"] == "no_tests", (name, cand)
-        assert cand["tests_executed"] == 0, (name, cand)
-        assert cand["report_error"] is not None and "probe" in cand["report_error"], (name, cand)
-        assert cand["output_tail"] == "", (name, cand)  # no supervisor traceback in the tail
-        assert "supervisor" not in cand["output_tail"], (name, cand)
-        assert receipt["base"]["classification"] == "assertion_failure", (name, receipt["base"])
-        assert (receipt["verdict"], receipt["reason"]) == ("UNPROVEN", "candidate_no_tests"), (name, receipt)
+        base = receipt["base"]
+        assert (code, receipt["verdict"], receipt["reason"]) == (0, "UNPROVEN", "test_not_executed"), (name, receipt)
+        assert base["exit_code"] == -sig, (name, base)  # never 1 or 127
+        assert base["tests_executed"] == 0, (name, base)
+        assert base["report_error"] is not None and "probe" in base["report_error"], (name, base)
+        assert base["output_tail"] == "", (name, base)  # no supervisor traceback in the tail
 
 
 def test_a_runner_that_cannot_be_started_refuses_like_main(tmp_path: Path) -> None:
     """A runner lcb resolves but cannot start (a `pytest` on PATH whose shebang names a deleted interpreter:
     `which` finds it, `execve` fails with ENOENT) must be refused exactly as on main: `missing_binary`,
     exit 5, no receipt -- the supervisor hands the errno back instead of exiting 127 and turning the run
-    into a `candidate_no_tests` receipt."""
+    into a `test_not_executed` receipt."""
     repo = _repo(tmp_path)
     _write(repo, "calc.py", FIXED)
     _write(repo, TEST, REGRESSION)
@@ -293,8 +277,8 @@ def test_the_runner_inherits_lcbs_ignored_sigterm(tmp_path: Path) -> None:
     disposition = tmp_path / "disposition"
     _write(repo, TEST, "import signal\n\nfrom calc import add\n\n"
                        "def test_add():\n"
-                       "    assert add(1, 2) == 3\n"
-                       f"    open({str(disposition)!r}, 'w').write(repr(signal.getsignal(signal.SIGTERM)))\n")
+                       f"    open({str(disposition)!r}, 'w').write(repr(signal.getsignal(signal.SIGTERM)))\n"
+                       "    assert add(1, 2) == 3\n")
     tmpdir = tmp_path / "tmpdir"
     tmpdir.mkdir(exist_ok=True)
     args = ["--repo", str(repo), "prove-test", "--test", TEST, "--", *PYTEST, TEST]
@@ -322,7 +306,7 @@ def test_without_pdeathsig_the_runner_is_the_direct_child(tmp_path: Path,
                                                           monkeypatch: pytest.MonkeyPatch) -> None:
     """The `_PDEATHSIG = False` path (no `prctl`, non-Linux): prove-test starts the runner directly, as
     before debt-w13 -- the runner is lcb's own child, not a supervisor's. An ordinary run still produces
-    today's receipt, byte for byte in the fields the control test pins."""
+    the receipt the control test pins."""
     import lib.prove_test as pt
 
     seen: list[list[str]] = []
@@ -345,12 +329,7 @@ def test_without_pdeathsig_the_runner_is_the_direct_child(tmp_path: Path,
     assert exit_code == 0
     receipt = json.loads((repo / ".lcb" / "prove_receipt.json").read_text(encoding="utf-8"))
     assert (receipt["verdict"], receipt["reason"]) == ("PROVEN", None), receipt["base"]
-    assert receipt["candidate"]["classification"] == "passed"
-    assert receipt["base"]["classification"] == "assertion_failure"
-    assert receipt["candidate"]["tests_executed"] == 1
     assert receipt["base"]["tests_executed"] == 1
-    assert receipt["candidate"]["executed_per_test"] == {TEST: 1}
-    assert receipt["base"]["executed_per_test"] == {TEST: 1}
     assert receipt["base"]["failures"] == 1
     # No supervisor anywhere: every process prove-test started is the runner itself (the pytest argv with
     # lcb's flags), started directly -- as on main -- never [python, -I, supervisor.py, ...].

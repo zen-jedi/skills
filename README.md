@@ -38,7 +38,7 @@ can narrow a problem while leaving the final decision open.
 |---|---|---|
 | `ground` | A path, line, symbol or link resolves in the inspected scope. Optional `--review-sha <full-commit-id>` checks Git cleanliness and HEAD before and after the scan. `--assumptions` identifies selected mocks, skips and patches. | The interpretation of a citation and behavior hidden by uninspected assumptions. |
 | `verify` and `guard` | The recorded command met its configured checks. The guard checks the current scope and applicable receipt bindings. | Whether the chosen tests cover the requirement. Wrapped commands can lack an empty-oracle check. |
-| `prove-test` | A fresh `PROVEN` receipt binds a passing candidate and an in-scope assertion failure on the base to the named tests. | Untested behavior, other snapshots and general correctness. |
+| `prove-test` | A fresh `PROVEN` receipt records that a named test file fails or errors on the base code. `base_passed` records that the named tests already pass there. | The cause of the failure, the result on the changed code, other snapshots and general correctness. |
 | `review` | A replay establishes only its reproduced findings on the pinned snapshot. | Gaps, unreplayed suggestions and undiscovered defects. Keep `unverified_extra` out of the verdict. |
 | `project accept` | `accepted` records completion of the required checks on the bound inputs. `partial` leaves acceptance open. | Whether the approved spec captures user intent. Read `epistemic_level` separately. A critic assertion leaves author identity unverified. |
 

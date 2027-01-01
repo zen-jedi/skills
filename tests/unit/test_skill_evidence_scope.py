@@ -154,7 +154,7 @@ def test_each_pin_must_detect_the_mutation_itself(tmp_path, run_lcb, supplied_re
         assert data["receipt_path"] == ".lcb/prove_receipt.json"
         saved = json.loads((repo / data["receipt_path"]).read_bytes())
         assert (saved["verdict"], saved["base_sha"]) == (verdict, mutant)
-        assert data["candidate"]["tests_executed"] == data["base"]["tests_executed"] == 1
+        assert data["base"]["tests_executed"] == 1
     assert git_run(repo, "rev-parse", "HEAD").stdout == head
     assert not git_run(repo, "status", "--porcelain", "--untracked-files=no").stdout
 
