@@ -45,25 +45,6 @@ calls it, in the disposable runner environment.
   `--update-pin`, which is never run by CI). The committed pin does not make the pull
   offline — it still needs the public registry; it fixes *which* bits are pulled. See
   the module docstring.
-- `deploy_identity_fixture.py` — provisions the disposable three-identity fixture for
-  CI's `Qualify F6 deployment identity` step: two throwaway system accounts (install
-  owner, authority owner) owning fixture paths only, distinct from the runner's executor
-  account, with the authority role committing the observer pins (matching, or the
-  known-wrong digest via `--wrong-pins`). Sequencing: the authority directory
-  itself is created provisioning-side (`sudo install -d`) directly owned by its
-  intended role, before that role writes to it, because after the packed
-  installation moves under the install-owner the executor must never again write
-  inside either protected zone (an executor-side `mkdir` there fails with
-  PermissionError on the hosted runner, and widening zone permissions is never
-  the fix). `--overlay` gives the install-owner both
-  protected zones — the same-account control (the pins are then also committed *as* the
-  install-owner, so the sharing is genuine). Least-privilege and runner-side only: no
-  existing account is modified (an unrelated pre-existing role of a fixture name is
-  refused; only this fixture's own least-privilege-shaped roles are reused between the
-  positive and overlay fixtures), nothing is granted outside the fixture directory, no
-  host configuration is touched, and no account is ever deleted — the ephemeral job VM's
-  own teardown removes the roles it created. The subject side is
-  `tests/deploy_identity_live_check.py`; provisioning and subject stay separate files.
 - `f12_browser_gh.py`, `f12_provision_chrome.py`, `f12_browser_node.py` — the F12
   `browser-static-v1` qualification run by `.github/workflows/f12-browser.yml` and its
   CI-only engine package provisioning step (`f12_browser_node.py` is the runner-side node
