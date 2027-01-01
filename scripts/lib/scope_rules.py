@@ -461,7 +461,7 @@ def resolve_audit_base(root: Path, ref: str | None, *, explicit: bool = False) -
     """Return `(diff_spec, audit_sha)` for the base a guard run compares against.
 
     `diff_spec` is the git range the committed diff and the path checks use; `audit_sha` is the immutable
-    commit the weakened-test audit compares to, or `None` when there is no committed history to compare
+    commit whose tree the locked-link check reads, or `None` when there is no committed history to compare
     (an unborn repository). A plain ref resolves to its commit and diffs `sha..HEAD`. An explicit
     `--base-ref HEAD` (`explicit`) is that: the commit HEAD names now, however far the history has grown.
     A scope-stored literal `HEAD` is different: `triage` writes `HEAD` only before the first commit
@@ -471,9 +471,8 @@ def resolve_audit_base(root: Path, ref: str | None, *, explicit: bool = False) -
     its explicit antecedent `A` (the audit base and the left side of the diff); `A...B` uses the merge base
     of `A` and `B` when `git merge-base --all` names exactly one, and is refused when it names none or
     several (no silent pick among bases). The right endpoint of a range is immutable history: the changed
-    paths come from it, while each mode still vouches for its own snapshot copy (the index, pushed HEAD or
-    working tree), which `test_audit.snapshot` names even when `B` is not `HEAD`. Ambiguous or unresolvable
-    input raises `invalid_base_ref` instead of silently skipping the audit.
+    paths come from it. Ambiguous or unresolvable input raises `invalid_base_ref` instead of silently
+    skipping the checks.
     """
     if not ref:
         return "", None

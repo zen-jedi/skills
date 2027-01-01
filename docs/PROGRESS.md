@@ -77,7 +77,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 - [x] P8.U1 A run checkpoint that does not match its schema is refused cleanly
 - [x] P8.U2 Integration trusts only a receipt the host produced
-- [x] P8.U3 A change that weakens an unlocked test is blocked
+- [x] P8.U3 A change that weakens an unlocked test is blocked (removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P8.U4 CI applies the non-test file cap per wave
 - [x] P8.U5 Removing a worktree waits until its sandbox mount points are gone
 
@@ -89,14 +89,14 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P9.U4 Publish a signed project baseline with a positive RED for every claim
 - [x] P9.U5 Compile approved waves into an ordinary manual run
 - [x] P9.U6 Replay release behavior against the approved base
-- [x] P9.U7 Make the guard recursion refusal contractual
+- [x] P9.U7 Make the guard recursion refusal contractual (removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 
 ## Phase 10 (docs/specs/phase-10.md)
 
 - [x] P10.U1 Deterministic doc-drift sensor, `scripts/lib/README.md` no-growth budget, and CI ratchet parity
 - [x] P10.U2 Specify `Lane: Plan` in `triage` and `lcb-triage-gate`
 - [x] P10.U3 Phase 9 CLI, approval, seed, and release hardening
-- [x] P10.U4 `weakened_tests.py` precision and pure-AST assumption footprint (`#print axioms`)
+- [x] P10.U4 `weakened_tests.py` precision and pure-AST assumption footprint (`#print axioms`) (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P10.U5 Operationalize `goldfish` and driver-agnostic Statement Alignment verification
 - [x] P10.U6 Independent host `review check` replay and atomic review publication
 - [x] P10.U7 Epistemic provenance on `review_packet` `extra` findings and release receipts

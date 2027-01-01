@@ -180,10 +180,10 @@ def test_non_head_base_is_not_a_new_start_for_the_file_cap(run_lcb, repo):
     _triage(run_lcb, repo, "--max-nontest-files", "1")
     _commit(repo, "src/a.py")
     _commit(repo, "src/b.py")
-    _triage(run_lcb, repo, "--base-ref", "HEAD~1")
+    scope = _triage(run_lcb, repo, "--base-ref", "HEAD~1")["scope"]
     report = _guard(run_lcb, repo, "--mode", "cli", rc=3)
     assert report["nontest_files"] == ["src/a.py", "src/b.py"]
-    assert report["test_audit"]["base"] == git_run(repo, "rev-parse", "HEAD~1").stdout.strip()
+    assert scope["base_ref"] == git_run(repo, "rev-parse", "HEAD~1").stdout.strip()
 
 
 @pytest.mark.parametrize("bad", [None, "", "HEAD", "main", "0" * 40, ["HEAD"]])
