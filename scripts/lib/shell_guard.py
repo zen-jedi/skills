@@ -1141,8 +1141,7 @@ def _lcb_state_segment_denial(
                     if not cand.resolve(strict=False).is_relative_to(root.resolve()):
                         return _with_next(
                             f"Blocked recursive `{cmd}` destination '{dest}' escaping repository root",
-                            "copy inside the repository; a human can allow an outside directory with "
-                            "LCB_ALLOW_EXTERNAL_WRITE_PATHS.",
+                            "copy to an allowed destination inside the repository.",
                         )
                 except (OSError, RuntimeError):
                     pass
@@ -2953,8 +2952,7 @@ def _walk_program(
                         if not seg_cwd.is_relative_to(root.resolve()):
                             return _with_next(
                                 f"Blocked path escaping repository root: {c_dir}",
-                                "keep the write inside the repository; a human can allow an outside directory "
-                                "with LCB_ALLOW_EXTERNAL_WRITE_PATHS.",
+                                "run git inside the repository and write only to an allowed path.",
                             )
                     except (OSError, RuntimeError):
                         pass

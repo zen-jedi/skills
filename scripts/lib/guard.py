@@ -1308,11 +1308,11 @@ def _check_proposed_write(
     if err is not None:
         if scope is None:
             return None
-        return _with_next(
-            f"Blocked path escaping repository root: {raw_target}",
-            "keep the write inside the repository; a human can allow an outside directory with "
-            f"{_EXTERNAL_WRITE_ENV_VAR}.",
-        )
+        hint = "write to an allowed path inside the repository."
+        if allow_external_memory:
+            hint = ("keep the write inside the repository; a human can allow an outside directory with "
+                    f"{_EXTERNAL_WRITE_ENV_VAR}.")
+        return _with_next(f"Blocked path escaping repository root: {raw_target}", hint)
     if rel is None:
         return None
 
