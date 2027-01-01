@@ -396,27 +396,6 @@ def test_passing_mutating_receipt_does_not_verify_the_committed_tree(tmp_path):
     assert cli(repo, "run", "resume")["next"]["action"] == "verify"
 
 
-def test_same_run_id_in_two_worktrees_keeps_both_sessions_independent(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    repo, initial = start(tmp_path)
-    token = claim(repo)
-    other = tmp_path / "claude"
-    cli(repo, "worktree", "create", "claude", "--path", str(other))
-    assert cli(other, "run", "status", rc=2)["code"] == "run_not_found"
-    cli(other, "run", "start", "--plan", str(tmp_path / "plan.json"))
-    other_token = claim(other)
-    assert token != other_token
-    commit(other, other_token)
-    verify(other)
-    assert cli(other, "run", "resume")["event"] == "integrated"
-    original = cli(repo, "run", "status")
-    assert original["run"]["claim"]["token"] == token
-    assert original["run"]["completed"] == {}
-    assert git_run(repo, "rev-parse", "HEAD").stdout.strip() == initial["run"]["base_sha"]
-
-
 def test_policy_change_and_active_scope_block_progress(tmp_path):
     repo, _ = start(tmp_path)
     token = claim(repo)

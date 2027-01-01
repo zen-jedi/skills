@@ -10,7 +10,6 @@ import sys
 from pathlib import Path
 
 import pytest
-from lcb_worktree import lcb_worktree
 
 import lcb
 from conftest import REPO_ROOT, SCHEMAS_DIR, SCRIPTS_DIR, git_run
@@ -55,11 +54,7 @@ def test_repo_root_and_head_sha(temp_repo: Path, unborn_repo: Path, tmp_path: Pa
     assert missing_exc.value.exit_code == EXIT_CLI_ERROR
 
 
-def test_resolve_git_index_normal_unborn_and_worktree(
-    temp_repo: Path,
-    unborn_repo: Path,
-    temp_worktree: Path,
-) -> None:
+def test_resolve_git_index_normal_and_unborn(temp_repo: Path, unborn_repo: Path) -> None:
     # Unborn repo with nothing staged has no index on disk yet.
     assert resolve_git_index(unborn_repo) is None
 
@@ -74,13 +69,6 @@ def test_resolve_git_index_normal_unborn_and_worktree(
     main_idx = resolve_git_index(temp_repo)
     assert main_idx == (temp_repo / ".git" / "index").resolve()
     assert main_idx is not None and main_idx.exists()
-
-    # Worktree has `.git` as a file and stores its index under main `.git/worktrees/<wt>/index`.
-    assert (temp_worktree / ".git").is_file()
-    wt_idx = resolve_git_index(temp_worktree)
-    assert wt_idx is not None and wt_idx.exists()
-    assert wt_idx != main_idx
-    assert wt_idx.parent.name == temp_worktree.name
 
 
 def test_compute_tree_hash_excludes_lcb_and_preserves_real_index(temp_repo: Path) -> None:
@@ -131,7 +119,7 @@ def test_compute_tree_hash_with_gitignored_lcb(temp_repo: Path, where: str) -> N
     assert compute_tree_hash(temp_repo, exclude_lcb=True) != base_hash
 
 
-def test_compute_tree_hash_unborn_and_worktree(unborn_repo: Path, temp_worktree: Path) -> None:
+def test_compute_tree_hash_unborn(unborn_repo: Path) -> None:
     # Empty unborn repo returns Git's empty tree OID without creating `.git/index`.
     empty_oid = compute_tree_hash(unborn_repo)
     assert empty_oid == "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -143,18 +131,6 @@ def test_compute_tree_hash_unborn_and_worktree(unborn_repo: Path, temp_worktree:
     unborn_with_file = compute_tree_hash(unborn_repo, exclude_lcb=True)
     assert unborn_with_file != empty_oid
     assert resolve_git_index(unborn_repo) is None
-
-    # Worktree computation works without touching worktree real index.
-    wt_idx = resolve_git_index(temp_worktree)
-    assert wt_idx is not None
-    wt_bytes = wt_idx.read_bytes()
-    h1 = compute_tree_hash(temp_worktree)
-    (temp_worktree / ".lcb").mkdir()
-    (temp_worktree / ".lcb" / "scratch.txt").write_text("ignored\n", encoding="utf-8")
-    assert compute_tree_hash(temp_worktree) == h1
-    (temp_worktree / "wt_file.py").write_text("val = 42\n", encoding="utf-8")
-    assert compute_tree_hash(temp_worktree) != h1
-    assert wt_idx.read_bytes() == wt_bytes
 
 
 def test_run_git_ignores_ambient_git_dir(temp_repo: Path, unborn_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -329,7 +305,7 @@ def test_exit_code_constants() -> None:
 def test_lcb_help_and_exit_codes(run_lcb, temp_repo: Path) -> None:
     help_res = run_lcb("--help")
     assert help_res.returncode == 0
-    for cmd in ("triage", "scope", "verify", "guard", "ground", "worktree", "validate", "pack"):
+    for cmd in ("triage", "scope", "verify", "guard", "ground", "prove-test", "validate", "pack"):
         assert cmd in help_res.stdout
         sub_help = run_lcb(cmd, "--help")
         assert sub_help.returncode == 0
@@ -350,15 +326,14 @@ def test_lcb_help_and_exit_codes(run_lcb, temp_repo: Path) -> None:
     assert json.loads(bad_sub.stdout)["code"] == "cli_error"
 
     # Missing required option on nested subcommand -> exit 2 JSON.
-    bad_wt = run_lcb("worktree", "land-check")
-    assert bad_wt.returncode == EXIT_CLI_ERROR
-    assert json.loads(bad_wt.stdout)["exit_code"] == EXIT_CLI_ERROR
+    bad_nested = run_lcb("project", "spec-check")
+    assert bad_nested.returncode == EXIT_CLI_ERROR
+    assert json.loads(bad_nested.stdout)["exit_code"] == EXIT_CLI_ERROR
 
-    # Parent subcommands without action -> exit 2 JSON.
-    for parent_cmd in ("worktree", "scope"):
-        parent_res = run_lcb(parent_cmd)
-        assert parent_res.returncode == EXIT_CLI_ERROR
-        assert json.loads(parent_res.stdout)["code"] == "missing_subcommand"
+    # Parent subcommand without action -> exit 2 JSON.
+    parent_res = run_lcb("scope")
+    assert parent_res.returncode == EXIT_CLI_ERROR
+    assert json.loads(parent_res.stdout)["code"] == "missing_subcommand"
 
     # Implemented `guard` without `.lcb/scope.json` fails closed with exit 2 (`missing_scope`).
     guard_res = run_lcb("--repo", str(temp_repo), "guard")
@@ -379,9 +354,9 @@ def test_global_repo_and_pretty_before_and_after_subcommand(temp_repo: Path) -> 
 
     # Nested subcommand positions: before, between, and after.
     for argv in (
-        ["--repo", str(temp_repo), "worktree", "status"],
-        ["worktree", "--repo", str(temp_repo), "status"],
-        ["worktree", "status", "--repo", str(temp_repo)],
+        ["--repo", str(temp_repo), "scope", "show"],
+        ["scope", "--repo", str(temp_repo), "show"],
+        ["scope", "show", "--repo", str(temp_repo)],
     ):
         ns = parser.parse_args(argv)
         assert ns.repo == str(temp_repo)
@@ -460,9 +435,3 @@ def test_git_comes_from_system_directories_not_path(tmp_path: Path, monkeypatch:
     with pytest.raises(LcbError) as exc:
         git_ops.run_git(repo, ["status"])
     assert (exc.value.code, exc.value.exit_code) == ("missing_binary", EXIT_MISSING_BINARY)
-
-
-@pytest.fixture
-def temp_worktree(temp_repo: Path, clean_home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Overrides the shared fixture with a worktree lcb accepts (P1.U3, see `lcb_worktree`)."""
-    return lcb_worktree(monkeypatch, clean_home, temp_repo, "feature")

@@ -11,10 +11,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from lcb_worktree import lcb_worktree
 
 import lcb
-from conftest import init_git_repo
+from conftest import git_run, init_git_repo
 from lib import git_ops
 from lib.git_ops import LcbError
 
@@ -147,16 +146,16 @@ def test_only_ci_mode_accepts_a_shallow_file(tmp_path: Path, run_lcb: Runner) ->
     assert "unexpected_shallow" not in json.dumps(out), out
 
 
-def test_a_shallow_file_in_the_common_dir_is_refused_in_a_linked_worktree(
-    tmp_path: Path, run_lcb: Runner, clean_home: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_shallow_file_in_the_common_dir_is_refused_in_a_linked_worktree(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    wt = lcb_worktree(monkeypatch, clean_home, repo, "wt", path=tmp_path / "anywhere" / "wt")
-    assert _triage(run_lcb, wt)[0] == 0
-    for planted in (repo / ".git" / "shallow", repo / ".git" / "worktrees" / wt.name / "shallow"):
+    git_run(repo, "worktree", "add", "-q", str(tmp_path / "wt"))
+    common, own = repo / ".git", repo / ".git" / "worktrees" / "wt"
+    git_ops.check_shallow(own, common)
+    for planted in (common / "shallow", own / "shallow"):
         planted.write_text("", encoding="utf-8")
-        rc, out = _lcb(run_lcb, wt, "scope", "show")
-        assert rc == 3 and "unexpected_shallow" in _codes(out) and str(planted) in out["error"], (planted, out)
+        with pytest.raises(LcbError) as exc:
+            git_ops.check_shallow(own, common)
+        assert exc.value.code == "unexpected_shallow" and str(planted) in exc.value.message, planted
         planted.unlink()
 
 

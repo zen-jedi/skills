@@ -20,7 +20,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 - [x] P1.U1 Move shell-command analysis out of guard.py
 - [x] P1.U2 A working Claude Code plugin adapter
-- [x] P1.U3 Sandbox profile for Claude Code
+- [x] P1.U3 Sandbox profile for Claude Code (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P1.U4 verify runs only freshly compiled bytecode
 - [x] P1.U5 uv run wrappers and base test patterns
 - [x] P1.U6 Signed approval in CI; approval ids bind stop criteria
@@ -66,7 +66,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 ## Phase 7 (docs/specs/phase-7.md)
 
-- [x] P7.U1 `worktree land-check`, `worktree status` and `ground --diff` leave out the sandbox's mount points
+- [x] P7.U1 `worktree land-check`, `worktree status` and `ground --diff` leave out the sandbox's mount points (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P7.U2 One read of the policy per untracked listing
 - [x] P7.U3 The Gemini hook and the OpenCode plugin let `guard` decide whether a scope is active
 - [x] P7.U4 Text that is not valid Unicode gives one JSON answer with a code
@@ -79,7 +79,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P8.U2 Integration trusts only a receipt the host produced
 - [x] P8.U3 A change that weakens an unlocked test is blocked (removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P8.U4 CI applies the non-test file cap per wave
-- [x] P8.U5 Removing a worktree waits until its sandbox mount points are gone
+- [x] P8.U5 Removing a worktree waits until its sandbox mount points are gone (removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 
 ## Phase 9 (docs/specs/phase-9.md)
 

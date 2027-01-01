@@ -1597,7 +1597,7 @@ def write_scope(root: Path, text: str, *, record: bool, command: str = "triage")
 def clear_scope_record(root: Path) -> None:
     """Remove the scope record in `<git-dir>/lcb/` (a symlink there is unlinked, never followed).
 
-    `lcb worktree create`'s worktree records stay; the directory goes when nothing else is left in it.
+    Old worktree records (`WORKTREE_RECORDS`) stay; the directory goes when nothing else is left in it.
     A legacy policy-free Stop block (`<git-dir>/lcb-stop-block.json`) is removed with it, so an ordinary
     release/retriage leaves no stale budget behind.
     """

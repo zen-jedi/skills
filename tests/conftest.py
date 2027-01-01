@@ -103,14 +103,6 @@ def temp_repo(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def temp_worktree(temp_repo: Path, tmp_path: Path) -> Path:
-    """A linked git worktree (`.git` file) branched from ``temp_repo``."""
-    wt_path = tmp_path / "wt-feature"
-    git_run(temp_repo, "worktree", "add", "-b", "lcb/feature", str(wt_path), "HEAD")
-    return wt_path.resolve()
-
-
-@pytest.fixture
 def clean_home(tmp_path: Path) -> Path:
     """An empty temporary HOME directory for clean-room subprocess runs."""
     home = tmp_path / "clean-home"

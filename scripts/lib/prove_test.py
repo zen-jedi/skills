@@ -210,7 +210,7 @@ def _pdeathsig() -> bool:
     if sys.platform != "linux":
         return False
     try:
-        import ctypes  # late: prove_test is imported by worktree.py and lcb.py, so a CPython without
+        import ctypes  # late: prove_test is imported by lcb.py, so a CPython without
     except ImportError:  # _ctypes must not break the whole CLI over an optional supervisor
         return False
     try:
@@ -853,3 +853,13 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
                         help="Test file that must fail on the base code (repeatable)")
     parser.add_argument("--base-ref", default="HEAD", help="Commit whose non-test code is the base (default: HEAD)")
     parser.add_argument("cmd", nargs=argparse.REMAINDER, help="pytest or unittest command (pass after --)")
+
+
+def register_subparsers(subparsers: Any) -> None:
+    """Register the `prove-test` command."""
+    parser = subparsers.add_parser(
+        "prove-test",
+        help="Check that a test does not already pass on the base code; write .lcb/prove_receipt.json",
+    )
+    add_arguments(parser)
+    parser.set_defaults(func=handle)

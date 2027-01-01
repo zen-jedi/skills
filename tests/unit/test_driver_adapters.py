@@ -237,14 +237,16 @@ def test_readonly_is_checked_before_host_verification_even_without_a_token(tmp_p
 # --- max_open_waves ---------------------------------------------------------------------------------------------
 
 
-def test_open_waves_in_a_linked_worktree_count_even_when_its_directory_is_gone(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    (tmp_path / "home").mkdir()
+def test_open_waves_in_a_linked_worktree_count_even_when_its_directory_is_gone(tmp_path):
     repo = repo_with(tmp_path)
     other = tmp_path / "other"
-    cli(repo, "worktree", "create", "other", "--path", other)
-    start(other, tmp_path, run_id="there")
-    cli(other, "run", "resume", "--id", "there", "--worker", "a")
+    git_run(repo, "worktree", "add", "-q", str(other))
+    start(repo, tmp_path, run_id="there")
+    cli(repo, "run", "resume", "--id", "there", "--worker", "a")
+    # Move the claimed run into the worktree, where an older lcb could have claimed it.
+    claimed = git_run(repo, "rev-parse", "refs/worktree/lcb-runs/there").stdout.strip()
+    git_run(other, "update-ref", "refs/worktree/lcb-runs/there", claimed)
+    git_run(repo, "update-ref", "-d", "refs/worktree/lcb-runs/there")
     start(repo, tmp_path, max_open_waves=1)
     before = journal(repo)
     refused = cli(repo, "run", "resume", "--worker", "b", rc=3)

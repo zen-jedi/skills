@@ -30,7 +30,6 @@ from .git_ops import (
     repo_root,
     require_files_ref_storage,
     run_git,
-    worktree_index_dir,
 )
 from .git_ops import profile_denied_paths as profile_denied_paths
 from .policy import POLICY_PATH, read_policy_at
@@ -63,7 +62,7 @@ OWN_GIT_DIR_COMMANDS = (*SAFE_CONFIG_COMMANDS, "sandbox-profile")
 # Characters an lcb path may contain: anything else would need shell quoting (and then never match the
 # excluded prefix) or is a wildcard in the `excludedCommands` pattern itself.
 _SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9_./@+,:=%-]+$")
-_SUBCOMMANDS = "triage|scope|verify|guard|hook|ground|worktree|pack|validate|sandbox-profile|run|project|review"
+_SUBCOMMANDS = "triage|scope|verify|guard|hook|ground|pack|validate|sandbox-profile|run|project|review"
 # A backticked lcb command: `lcb.py [--repo X] ...`, `<python> <path>/lcb.py [--repo X] ...`, or a bare
 # `<subcommand> ...`.
 _LCB_CMD_RE = re.compile(
@@ -242,8 +241,7 @@ def require_own_git_dir(repo: str | Path) -> None:
     raise _refuse(
         f"The git dir of {root} ({git_dir}) is not that work tree's own .git. lcb's state commands run outside "
         "the sandbox, so they only act on a repository whose .git belongs to it. Next: run the command from "
-        "the repository itself (or a linked worktree made with `git worktree add`), without --repo pointing "
-        "elsewhere.",
+        "the repository itself, without --repo pointing elsewhere.",
         "foreign_git_dir",
         repo_root=str(root),
         git_dir=str(git_dir) if git_dir else None,
@@ -483,10 +481,8 @@ def _git_config_rules(root: Path, git_dir: Path) -> list[str]:
             rules.append(_edit_tree_rule(root, d / "hooks"))
     if (root / ".git").is_file():  # a linked worktree's gitfile names its git dir
         rules.append(_edit_rule(root, root / ".git"))
-        # Its git dir comes from `lcb worktree create`'s record and index (`git_ops.git_dirs`); both exist here.
-        for record_dir in (common / "lcb", worktree_index_dir()):
-            if record_dir is not None and os.path.lexists(record_dir):
-                rules.append(_edit_tree_rule(root, record_dir))
+        if os.path.lexists(common / "lcb"):
+            rules.append(_edit_tree_rule(root, common / "lcb"))
     return rules
 
 

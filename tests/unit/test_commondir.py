@@ -11,11 +11,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from lcb_worktree import lcb_worktree
 
 import lcb
-from conftest import init_git_repo
-from lib import guard
+from conftest import git_run, init_git_repo
+from lib import git_ops, guard
+from lib.git_ops import LcbError
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 # The refusal names its code; "commondir" alone also matches the tmp path pytest names after the test.
@@ -59,21 +59,25 @@ def test_main_git_dir_commondir_is_refused_everywhere(tmp_path: Path, run_lcb: R
 
 
 def test_linked_worktree_commondir_must_name_the_main_git_dir(
-    tmp_path: Path, run_lcb: Runner, clean_home: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(git_ops, "_CHECKED_GIT_DIRS", {})
     repo = _repo(tmp_path)
-    wt = lcb_worktree(monkeypatch, clean_home, repo, "wt", path=tmp_path / "anywhere" / "wt")
-    own = repo / ".git" / "worktrees" / wt.name
+    git_run(repo, "worktree", "add", "-q", str(tmp_path / "wt"))
+    common, own = repo / ".git", repo / ".git" / "worktrees" / "wt"
     assert (own / "commondir").read_text(encoding="utf-8").strip() == "../.."
-    assert _triage(run_lcb, wt)[0] == 0
+    git_ops.check_commondir(own, common)
     other = init_git_repo(tmp_path / "other", files={"x.txt": "x\n"})
     (own / "commondir").write_text(f"{other / '.git'}\n", encoding="utf-8")
-    rc, out = _lcb(run_lcb, wt, "scope", "show")
-    assert rc == 3 and "unexpected_commondir" in _codes(out) and "../.." in out["error"], out
-    (own / "commondir").write_text(f"{(repo / '.git').resolve()}\n", encoding="utf-8")  # absolute, same dir
-    assert _lcb(run_lcb, wt, "scope", "show")[0] == 0
+    with pytest.raises(LcbError, match=r"\.\./\.\.") as exc:
+        git_ops.check_commondir(own, common)
+    assert exc.value.code == "unexpected_commondir"
+    (own / "commondir").write_text(f"{common.resolve()}\n", encoding="utf-8")  # absolute, same dir
+    git_ops.check_commondir(own, common)
     (own / "commondir").unlink()
-    assert _lcb(run_lcb, wt, "scope", "show")[1].get("code") == "unexpected_commondir"
+    with pytest.raises(LcbError) as exc:
+        git_ops.check_commondir(own, common)
+    assert exc.value.code == "unexpected_commondir"
 
 
 def _plant_during(monkeypatch: pytest.MonkeyPatch, module: Any, planted: Path) -> None:
@@ -113,11 +117,15 @@ def test_commondir_planted_after_the_last_git_read_refuses_a_hook_result(
     assert out.get("decision") == "block" and REFUSED in out["reason"], out
 
 
-def test_a_removed_worktree_git_dir_passes_the_recheck(tmp_path: Path, run_lcb: Runner) -> None:
+def test_a_removed_worktree_git_dir_passes_the_recheck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(git_ops, "_CHECKED_GIT_DIRS", {})
     repo = _repo(tmp_path)
-    created = _lcb(run_lcb, repo, "worktree", "create", "gone")[1]
-    rc, out = _lcb(run_lcb, repo, "worktree", "remove", "--path", created["path"])
-    assert rc == 0, out
+    git_run(repo, "worktree", "add", "-q", str(tmp_path / "gone"))
+    git_ops.check_commondir(repo / ".git" / "worktrees" / "gone", repo / ".git")
+    git_run(repo, "worktree", "remove", str(tmp_path / "gone"))
+    git_ops.recheck_git_dirs()
 
 
 def test_no_state_is_written_after_a_commondir_is_planted(
