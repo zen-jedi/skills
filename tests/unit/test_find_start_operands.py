@@ -18,7 +18,7 @@ def repo(tmp_path_factory):
 
 def check(repo, source, scope=None):
     return shell_guard._check_run_command(
-        repo, repo, scope, source, set(), {"protected_paths": ["migrations/**"], "locked_tests": []},
+        repo, repo, scope, source, {"protected_paths": ["migrations/**"], "locked_tests": []},
         check_write=guard._check_proposed_write,
     )
 
@@ -65,7 +65,7 @@ def test_keep_earlier_implicit_root_denial(repo):
 def test_scope_checks_the_other_explicit_start_points(repo, prefix):
     scope = {
         "lane": "direct", "allowed_paths": ["docs/**"], "locked_test_paths": [],
-        "max_nontest_files": 10, "tampered": None,
+        "tampered": None,
     }
     reason = check(repo, f"cd docs && find {prefix} ../src -delete", scope)
     assert reason and "outside allowed_paths" in reason and "src/app" in reason, reason
@@ -74,6 +74,6 @@ def test_scope_checks_the_other_explicit_start_points(repo, prefix):
 def test_scope_does_not_gain_an_implicit_dot_for_an_existing_comma_operand(repo):
     scope = {
         "lane": "direct", "allowed_paths": ["docs/,/**"], "locked_test_paths": [],
-        "max_nontest_files": 10, "tampered": None,
+        "tampered": None,
     }
     assert check(repo, "cd docs && find , -delete", scope) is None

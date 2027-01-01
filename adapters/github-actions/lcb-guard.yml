@@ -54,9 +54,9 @@ jobs:
           fi
           echo "LCB=$LCB" >> "$GITHUB_ENV"
 
-      # Before any code from the change runs: locked, protected and policy paths, scope and file cap.
+      # Before any code from the change runs: locked, protected and policy paths and scope.
       # -I -S: the guard is stdlib-only and must not load site-packages hooks (.pth, sitecustomize).
-      - name: Enforce LCB policy paths, scope and <=10 non-test file cap
+      - name: Enforce LCB policy paths and scope
         run: '"$LCB_PY" -I -S "$LCB" --repo . guard --mode ci $BASE_ARGS'
 
       # To install the change itself, use the self-install entry in base ci_commands (see adapters/README.md).

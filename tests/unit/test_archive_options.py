@@ -28,13 +28,12 @@ SCOPE: dict[str, Any] = {
     "locked_test_paths": [],
     "allowed_paths": ["src/**", "tests/**"],
     "tampered": None,
-    "max_nontest_files": 10,
 }
 
 
 def _run(root: Path, cmd: str, scope: dict[str, Any] | None, policy: dict[str, Any] | None = None) -> str | None:
     # The real write check, so allowed_paths/protected-path decisions are exercised as on the hook.
-    return _check_run_command(root, root, scope, cmd, set(), policy, check_write=guard._check_proposed_write)
+    return _check_run_command(root, root, scope, cmd, policy, check_write=guard._check_proposed_write)
 
 
 @pytest.fixture

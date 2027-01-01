@@ -120,7 +120,6 @@ def _scope(repo: Path, base: str, *, pinned: bool = True, locked: list[str] | No
         "allowed_paths": ["src/**", "suite/**", "tests/**"],
         "locked_test_paths": [LINK] if locked is None else locked,
         "locked_tests_base_ref": base if pinned else None,
-        "max_nontest_files": 10,
         "lane": "wave",
         "base_ref": base,
         "verification_cmd": None,

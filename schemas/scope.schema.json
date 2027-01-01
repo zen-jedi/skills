@@ -7,7 +7,6 @@
     "schema_version",
     "allowed_paths",
     "locked_test_paths",
-    "max_nontest_files",
     "lane",
     "base_ref",
     "verification_cmd",
@@ -50,10 +49,6 @@
       ],
       "description": "Resolved commit SHA pinned by `lcb.py scope lock-tests` after characterization tests commit."
     },
-    "max_nontest_files": {
-      "type": "integer",
-      "minimum": 0
-    },
     "lane": {
       "type": "string",
       "enum": [
@@ -70,7 +65,7 @@
     "nontest_base_ref": {
       "type": "string",
       "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
-      "description": "Original commit for non-test path and file-cap checks when re-triage moves base_ref."
+      "description": "Original commit for non-test path checks when re-triage moves base_ref."
     },
     "verification_cmd": {
       "type": [

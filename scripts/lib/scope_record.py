@@ -172,14 +172,12 @@ def _stopped_copy(root: Path, recorded: dict[str, Any] | None, why: str) -> dict
     scope = dict(recorded or {})
     scope.pop("approval", None)
     locked = scope.get("locked_test_paths")
-    cap = scope.get("max_nontest_files")
     base = scope.get("base_ref")
     scope.update(
         {
             "lane": "stop_for_human",
             "allowed_paths": [],
             "locked_test_paths": locked if isinstance(locked, list) and all(isinstance(p, str) for p in locked) else [],
-            "max_nontest_files": cap if isinstance(cap, int) and not isinstance(cap, bool) else 0,
             "base_ref": base if isinstance(base, str) and base.strip() else (head_sha(root) or "HEAD"),
             "tampered": why,
         }

@@ -12,7 +12,6 @@ SCOPE = {
     "allowed_paths": ["src/**"],
     "locked_test_paths": [],
     "tampered": None,
-    "max_nontest_files": 10,
 }
 
 
@@ -24,7 +23,7 @@ def repo(tmp_path_factory):
 def check(repo, line, scope=SCOPE):
     # Parse only. No archive is opened and none of the shell commands is executed.
     return shell_guard._check_run_command(
-        repo, repo, scope, line, set(), None, check_write=guard._check_proposed_write,
+        repo, repo, scope, line, None, check_write=guard._check_proposed_write,
     )
 
 

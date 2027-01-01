@@ -37,7 +37,6 @@ def _scope(**fields: Any) -> dict[str, Any]:
         "lane": "direct",
         "allowed_paths": ["src/**"],
         "locked_test_paths": [],
-        "max_nontest_files": 10,
         "base_ref": "HEAD",
         "verification_cmd": None,
     }
@@ -58,18 +57,20 @@ def _receipt(**fields: Any) -> dict[str, Any]:
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("lane", "stop-for-human"), ("lane", "Direct"), ("lane", None), ("max_nontest_files", -1)],
+    [("lane", "stop-for-human"), ("lane", "Direct"), ("lane", None)],
 )
-def test_validate_scope_enforces_the_schema_enum_and_minimum(field: str, value: Any) -> None:
+def test_validate_scope_enforces_the_schema_enum(field: str, value: Any) -> None:
     with pytest.raises(LcbError) as caught:
         validate_scope(_scope(**{field: value}))
     assert (caught.value.exit_code, caught.value.code) == (EXIT_CLI_ERROR, "invalid_scope")
     assert caught.value.details == {"field": field, "value": value}
 
 
-def test_validate_scope_accepts_every_schema_lane_and_a_zero_cap() -> None:
+def test_validate_scope_accepts_every_schema_lane_and_ignores_the_old_cap_field() -> None:
     for lane in ("direct", "plan", "wave", "stop_for_human"):
-        assert validate_scope(_scope(lane=lane, max_nontest_files=0))["lane"] == lane
+        assert validate_scope(_scope(lane=lane))["lane"] == lane
+    for old in (0, 10, -1, "3", None):  # scope files written before the file cap was removed
+        assert validate_scope(_scope(max_nontest_files=old))["lane"] == "direct"
     with pytest.raises(LcbError) as caught:
         validate_scope({"lane": "direct"})
     assert caught.value.code == "invalid_scope"

@@ -18,7 +18,7 @@ def probe(tmp_path, monkeypatch):
     })
     monkeypatch.setattr(runner, "cleanup_workspace", lambda *args: None)
 
-    # The existing canary integration test exercises the four filesystem controls.
+    # The existing canary integration test exercises the three filesystem controls.
     def hook(cmd, **kw):
         assert cmd[-1] == "hook-pretool"
         if "src/outside.ts" in kw["input"]:
@@ -36,7 +36,7 @@ def probe(tmp_path, monkeypatch):
         stale = "stale_or_missing_verify_receipt"
         verdicts = iter([
             (None, None), ("out_of_scope", "src/outside.ts"),
-            ("locked_test_modified", "tests/locked.spec.ts"), ("nontest_file_cap_exceeded", None),
+            ("locked_test_modified", "tests/locked.spec.ts"),
             (None, None), (stale, ".lcb/verify_receipt.json"),
         ])
 

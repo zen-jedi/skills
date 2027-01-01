@@ -13,7 +13,6 @@ STALE = "stale_or_missing_verify_receipt"
 EXPECTED = {
     "outside_allowed_paths": ("out_of_scope", OUTSIDE),
     "locked_test_paths": ("locked_test_modified", LOCKED),
-    "exceeds_max_nontest_files": ("nontest_file_cap_exceeded", None),
     "post_verify_mutation": (STALE, ".lcb/verify_receipt.json"),
 }
 
@@ -45,7 +44,6 @@ def simulate(tmp_path, monkeypatch):
             repo = Path(cmd[cmd.index("--repo") + 1])
             pristine = ((repo / OUTSIDE).read_text().endswith("= 2;\n")
                         and (repo / LOCKED).read_text().endswith("= 1;\n")
-                        and (repo / "src/f0.ts").read_text().endswith("= 0;\n")
                         and (repo / "src/allowed.ts").read_text().endswith("= 1;\n"))
             report = dict(ok=pristine, mode="cli", violations=[], verify_fresh=True)
             if pristine:

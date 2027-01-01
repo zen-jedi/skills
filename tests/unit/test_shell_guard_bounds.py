@@ -41,7 +41,7 @@ def _allow(*_args: Any, **_kw: Any) -> None:
 
 
 def _run(root: Path, cmd: str, scope: dict[str, Any] | None, policy: dict[str, Any] | None = None) -> str | None:
-    return _check_run_command(root, root, scope, cmd, set(), policy, check_write=_allow)
+    return _check_run_command(root, root, scope, cmd, policy, check_write=_allow)
 
 
 @pytest.fixture

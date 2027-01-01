@@ -29,7 +29,6 @@ def _write_scope(
     allowed_paths: list[str],
     locked_test_paths: list[str] | None = None,
     locked_tests_base_ref: str | None = None,
-    max_nontest_files: int = 10,
     lane: str = "wave",
     base_ref: str | None = None,
     verification_cmd: str | None = None,
@@ -42,7 +41,6 @@ def _write_scope(
         "allowed_paths": allowed_paths,
         "locked_test_paths": locked_test_paths or [],
         "locked_tests_base_ref": locked_tests_base_ref,
-        "max_nontest_files": max_nontest_files,
         "lane": lane,
         "base_ref": resolved_base,
         "verification_cmd": verification_cmd,
@@ -148,7 +146,7 @@ def test_scope_lock_tests_wave_flow_bug2(tmp_path: Path, run_lcb) -> None:
     assert "locked_test_modified" in codes
 
 
-def test_guard_enforces_stop_out_of_scope_symlink_and_11_nontest_cap(temp_repo: Path, run_lcb) -> None:
+def test_guard_enforces_stop_out_of_scope_and_symlink(temp_repo: Path, run_lcb) -> None:
     # 1. stop_for_human blocks edits.
     _write_scope(temp_repo, allowed_paths=[], lane="stop_for_human")
     (temp_repo / "src" / "app.py").write_text("def run():\n    return 2\n", encoding="utf-8")
@@ -156,8 +154,8 @@ def test_guard_enforces_stop_out_of_scope_symlink_and_11_nontest_cap(temp_repo: 
     assert stop_guard.returncode == EXIT_POLICY_FAIL
     assert {v["code"] for v in json.loads(stop_guard.stdout)["violations"]} >= {"stop_for_human", "out_of_scope"}
 
-    # 2. 10 non-test files + 2 test files -> allowed; 11th non-test file -> blocked!
-    _write_scope(temp_repo, allowed_paths=["src/**", "tests/**"], lane="wave", max_nontest_files=10)
+    # 2. 10 non-test files + 2 test files -> allowed and counted.
+    _write_scope(temp_repo, allowed_paths=["src/**", "tests/**"], lane="wave")
     for idx in range(9):  # src/app.py is already 1 -> total 10 non-test files.
         (temp_repo / "src" / f"mod_{idx}.py").write_text(f"VAL = {idx}\n", encoding="utf-8")
     (temp_repo / "tests").mkdir(exist_ok=True)
@@ -170,14 +168,7 @@ def test_guard_enforces_stop_out_of_scope_symlink_and_11_nontest_cap(temp_repo: 
     assert ok_10_json["nontest_count"] == 10
     assert ok_10_json["test_count"] == 2
 
-    # Add 11th non-test file -> fails cap.
-    (temp_repo / "src" / "mod_10.py").write_text("VAL = 10\n", encoding="utf-8")
-    fail_11 = run_lcb("--repo", str(temp_repo), "guard", "--no-require-verify")
-    assert fail_11.returncode == EXIT_POLICY_FAIL
-    assert any(v["code"] == "nontest_file_cap_exceeded" for v in json.loads(fail_11.stdout)["violations"])
-
     # 3. Symlink inside allowed_paths pointing outside allowed_paths fails.
-    (temp_repo / "src" / "mod_10.py").unlink()
     (temp_repo / "secret.txt").write_text("secret\n", encoding="utf-8")
     git_run(temp_repo, "add", "secret.txt")
     git_run(temp_repo, "commit", "-m", "add secret")
@@ -296,12 +287,11 @@ def test_hook_pretool_and_hook_stop(temp_repo: Path, run_lcb) -> None:
     assert no_scope_stop.returncode == EXIT_OK
     assert json.loads(no_scope_stop.stdout) == {"decision": "allow"}
 
-    # 2. With active scope.json: test all write tools, path keys, cap, and run_command blocks.
+    # 2. With active scope.json: test all write tools, path keys and run_command blocks.
     _write_scope(
         temp_repo,
         allowed_paths=["src/**", "tests/**"],
         locked_test_paths=["tests/char_*.py"],
-        max_nontest_files=10,
         lane="wave",
         verification_cmd=f"{sys.executable} -c pass",  # P11.U1 (D1): the receipt below runs no test
     )
@@ -342,21 +332,6 @@ def test_hook_pretool_and_hook_stop(temp_repo: Path, run_lcb) -> None:
         assert res.returncode == EXIT_OK
         out = json.loads(res.stdout)
         assert out["decision"] == "deny" and out.get("reason")
-
-    # 11th non-test file write denied by hook-pretool.
-    for idx in range(10):
-        (temp_repo / "src" / f"f_{idx}.py").write_text("x=1\n", encoding="utf-8")
-    cap_deny = run_lcb(
-        "guard",
-        "--mode",
-        "hook-pretool",
-        stdin=json.dumps({"cwd": str(temp_repo), "toolCall": {"name": "write_file", "args": {"Path": "src/f_10.py"}}}),
-    )
-    assert json.loads(cap_deny.stdout)["decision"] == "deny"
-
-    # Clean up extra files so cap doesn't mask run_command tests.
-    for idx in range(10):
-        (temp_repo / "src" / f"f_{idx}.py").unlink()
 
     allowed_cmds = [
         "pytest -v",
@@ -619,7 +594,6 @@ def test_hook_zcode_pretool_write_edit_notebook_and_errors(temp_repo: Path, run_
         temp_repo,
         allowed_paths=["src/**", "tests/**", "notebooks/**"],
         locked_test_paths=["tests/char_*.py"],
-        max_nontest_files=10,
         lane="wave",
     )
 
@@ -678,28 +652,6 @@ def test_hook_zcode_pretool_write_edit_notebook_and_errors(temp_repo: Path, run_
         ),
     )
     _assert_zcode_pretool_deny(sub_deny, "subdir_deny_locked_test")
-
-    # Non-test file cap enforcement (11th non-test file denied, test file still allowed).
-    for idx in range(10):
-        (temp_repo / "src" / f"z_{idx}.py").write_text("x = 1\n", encoding="utf-8")
-    cap_deny = run_lcb(
-        "guard",
-        "--mode",
-        "hook-zcode-pretool",
-        stdin=json.dumps({"cwd": str(temp_repo), "tool_name": "Write", "tool_input": {"file_path": "src/z_10.py"}}),
-    )
-    _assert_zcode_pretool_deny(cap_deny, "nontest_cap_deny")
-
-    test_file_ok = run_lcb(
-        "guard",
-        "--mode",
-        "hook-zcode-pretool",
-        stdin=json.dumps({"cwd": str(temp_repo), "tool_name": "Write", "tool_input": {"file_path": "tests/test_extra.py"}}),
-    )
-    _assert_zcode_pretool_allow(test_file_ok, "test_file_under_nontest_cap")
-
-    for idx in range(10):
-        (temp_repo / "src" / f"z_{idx}.py").unlink()
 
     # stop_for_human blocks all writes.
     _write_scope(temp_repo, allowed_paths=["src/**"], lane="stop_for_human")
@@ -773,11 +725,10 @@ def test_hook_zcode_pretool_apply_patch_and_bash(temp_repo: Path, run_lcb) -> No
         temp_repo,
         allowed_paths=["src/**", "tests/**"],
         locked_test_paths=["tests/char_*.py"],
-        max_nontest_files=2,
         lane="wave",
     )
 
-    # 1. ApplyPatch with *** Update/Add/Delete File: and *** Move to: (in-scope, within cap).
+    # 1. ApplyPatch with *** Update/Add/Delete File: and *** Move to: (in-scope).
     patch_ok = (
         "*** Begin Patch\n"
         "*** Update File: src/app.py\n"
@@ -879,44 +830,6 @@ def test_hook_zcode_pretool_apply_patch_and_bash(temp_repo: Path, run_lcb) -> No
         ),
     )
     _assert_zcode_pretool_deny(res_op_deny, "apply_patch_operation_path_deny")
-
-    # Cumulative multi-file cap exceeded in a SINGLE ApplyPatch (max_nontest_files=2, 3 non-test files -> deny).
-    patch_cap_exceed = (
-        "*** Begin Patch\n"
-        "*** Add File: src/m1.py\n+a = 1\n"
-        "*** Add File: src/m2.py\n+b = 2\n"
-        "*** Add File: src/m3.py\n+c = 3\n"
-        "*** End Patch\n"
-    )
-    res_cap_exceed = run_lcb(
-        "guard",
-        "--mode",
-        "hook-zcode-pretool",
-        stdin=json.dumps({"cwd": str(temp_repo), "tool_name": "ApplyPatch", "tool_input": {"patch": patch_cap_exceed}}),
-    )
-    out_cap = _assert_zcode_pretool_deny(res_cap_exceed, "apply_patch_multifile_cap_exceed")
-    assert "cap 2" in out_cap["reason"]
-
-    # operations[*] cumulative multi-file cap exceeded.
-    res_ops_cap = run_lcb(
-        "guard",
-        "--mode",
-        "hook-zcode-pretool",
-        stdin=json.dumps(
-            {
-                "cwd": str(temp_repo),
-                "tool_name": "ApplyPatch",
-                "tool_input": {
-                    "operations": [
-                        {"path": "src/m1.py"},
-                        {"path": "src/m2.py"},
-                        {"path": "src/m3.py"},
-                    ]
-                },
-            }
-        ),
-    )
-    _assert_zcode_pretool_deny(res_ops_cap, "apply_patch_operations_cap_exceed")
 
     # Empty / unparseable ApplyPatch fails closed (deny).
     for label, tool_in in [
@@ -1049,7 +962,6 @@ def test_redteam_hook_pretool_and_stop_hardening(temp_repo: Path, run_lcb, tmp_p
         temp_repo,
         allowed_paths=["src/**", "tests/**"],
         locked_test_paths=["tests/char_pinned.py"],
-        max_nontest_files=2,
         lane="wave",
     )
 
@@ -1111,14 +1023,12 @@ def test_redteam_hook_pretool_and_stop_hardening(temp_repo: Path, run_lcb, tmp_p
     assert_both_pretool_allowed("cd src && echo x > app.py")
     assert_both_pretool_allowed("cd /tmp && echo x > lcb-safe-out.txt")
 
-    # 3. Shell glob expansion for locked tests & cumulative cap.
+    # 3. Shell glob expansion for locked tests.
     assert_both_pretool_denied("rm tests/char_*.py")
-    assert_both_pretool_denied("rm src/bulk_*.py")
     assert_both_pretool_allowed("rm tests/test_unlocked_*.py")
 
-    # 4. Cumulative prospective_nontest cap in a single Bash invocation.
-    assert_both_pretool_denied("touch src/a.py src/b.py src/c.py")
-    assert_both_pretool_allowed("touch src/a.py src/b.py")
+    # 4. Several in-scope targets in a single Bash invocation.
+    assert_both_pretool_allowed("touch src/a.py src/b.py src/c.py")
 
     # 5. git apply / git am / shell patch fail-closed (allow dry-run / check).
     assert_both_pretool_denied("git apply /tmp/evil.patch")
@@ -1186,7 +1096,6 @@ def test_hook_opencode_pretool_and_stop(temp_repo: Path, run_lcb) -> None:
         temp_repo,
         allowed_paths=["src/**", "tests/**", "notebooks/**"],
         locked_test_paths=["tests/char_*.py"],
-        max_nontest_files=2,
         lane="wave",
         verification_cmd=f"{sys.executable} -c pass",
     )
@@ -1234,25 +1143,7 @@ def test_hook_opencode_pretool_and_stop(temp_repo: Path, run_lcb) -> None:
         ("write_lcb", "write", {"filePath": ".lcb/scope.json"}),
         ("write_missing_path", "write", {}),
         ("apply_patch_locked", "apply_patch", {"patchText": "*** Begin Patch\n*** Delete File: tests/char_pinned.py\n*** End Patch\n"}),
-        (
-            "apply_patch_cap_exceed",
-            "apply_patch",
-            {
-                "patchText": (
-                    "*** Begin Patch\n"
-                    "*** Add File: src/m1.py\n"
-                    "*** Add File: src/m2.py\n"
-                    "*** Add File: src/m3.py\n"
-                    "*** End Patch\n"
-                )
-            },
-        ),
         ("apply_patch_empty", "apply_patch", {"patchText": ""}),
-        (
-            "multiedit_cap_exceed",
-            "multiedit",
-            {"edits": [{"filePath": "src/m1.py"}, {"filePath": "src/m2.py"}, {"filePath": "src/m3.py"}]},
-        ),
         ("multiedit_locked", "multiedit", {"edits": [{"filePath": "src/m1.py"}, {"filePath": "tests/char_pinned.py"}]}),
         ("multiedit_empty", "multiedit", {"edits": []}),
         ("bash_oos_workdir", "bash", {"command": "echo x > src/app.py", "workdir": "packages/other"}),
@@ -1314,7 +1205,6 @@ def test_hook_pretool_external_harness_memory_allowlist_and_security(
         temp_repo,
         allowed_paths=["src/**"],
         locked_test_paths=["tests/char_pinned.py"],
-        max_nontest_files=1,
         lane="wave",
     )
     base_env = {**os.environ, "HOME": str(clean_home)}
@@ -1410,10 +1300,6 @@ def test_hook_pretool_external_harness_memory_allowlist_and_security(
     for target in allowed_memory_targets:
         _assert_all_file_hooks_allow(target)
 
-    # 2. Still allowed when max_nontest_files=1 is already full.
-    (temp_repo / "src" / "app.py").write_text("def run():\n    return 2\n", encoding="utf-8")
-    _assert_all_file_hooks_allow(allowed_memory_targets[0])
-
     # Mixed ApplyPatch / multiedit: memory + out-of-scope README.md -> DENIED; memory + in-scope src/app.py -> ALLOWED.
     mixed_deny_patch = (
         f"*** Begin Patch\n*** Update File: {allowed_memory_targets[0]}\n*** Update File: README.md\n*** End Patch\n"
@@ -1493,12 +1379,12 @@ def test_hook_pretool_external_harness_memory_allowlist_and_security(
 
     (mem_dir / "link_readme.md").symlink_to(temp_repo / "README.md")
     (mem_dir / "link_scope.json").symlink_to(temp_repo / ".lcb" / "scope.json")
-    (mem_dir / "link_src_dir").symlink_to(temp_repo / "src")
+    (mem_dir / "link_tests_dir").symlink_to(temp_repo / "tests")
     (mem_dir / "link_cfg.json").symlink_to(cfg_file)
     for sym_target in (
         str(mem_dir / "link_readme.md"),
         str(mem_dir / "link_scope.json"),
-        str(mem_dir / "link_src_dir" / "new_file.py"),
+        str(mem_dir / "link_tests_dir" / "new_file.py"),
         str(mem_dir / "link_cfg.json"),
     ):
         _assert_all_file_hooks_deny(sym_target)
@@ -1508,7 +1394,7 @@ def test_hook_pretool_external_harness_memory_allowlist_and_security(
         clean_home / ".gemini" / "antigravity" / "brain" / "nested-repo",
         files={"README.md": "# nested\n", "src/ok.py": "x = 1\n"},
     )
-    _write_scope(nested_repo, allowed_paths=["src/**"], max_nontest_files=1, lane="wave")
+    _write_scope(nested_repo, allowed_paths=["src/**"], lane="wave")
     assert (
         _run_hook(
             "hook-pretool",
@@ -1587,6 +1473,6 @@ def test_hook_pretool_external_harness_memory_allowlist_and_security(
     )
 
     # 8. stop_for_human blocks repo writes while still allowing external memory writes.
-    _write_scope(temp_repo, allowed_paths=["src/**"], max_nontest_files=1, lane="stop_for_human")
+    _write_scope(temp_repo, allowed_paths=["src/**"], lane="stop_for_human")
     _assert_all_file_hooks_allow(allowed_memory_targets[0])
     _assert_all_file_hooks_deny("src/app.py")

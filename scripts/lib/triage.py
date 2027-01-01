@@ -1475,7 +1475,6 @@ def _require_policy_matches_head(root: Path, scope_base_ref: str) -> None:
         )
 
 
-DEFAULT_MAX_NONTEST_FILES = 10
 PLAN_LANE_MIN_FILES = 2
 PLAN_LANE_MAX_FILES = 3
 # Distinct non-test modules of the same package importing a target that make it a public seam (P11.U2).
@@ -1509,7 +1508,7 @@ def _lane_guidance(
         return True, [name_lcb_commands(step) for step in steps]
     if lane == "wave":
         steps = [
-            "Split changes into bounded waves (<=10 non-test files per wave; wave_id=1) and pin "
+            "Split changes into bounded waves (wave_id=1) and pin "
             "characterization tests with `lcb.py scope lock-tests` before refactoring.",
             f"Run `lcb.py verify -- {verify_hint}` and `lcb.py guard --mode cli` before advancing or "
             "releasing on a clean tree with `lcb.py scope release`.",
@@ -1689,18 +1688,14 @@ def _carry_over_scope_fields(args: argparse.Namespace, active_scope: dict[str, A
     locked = args.locked_tests
     if locked is None and isinstance(prior.get("locked_test_paths"), list):
         locked = [str(p) for p in prior["locked_test_paths"]]
-    cap = args.max_nontest_files
-    if cap is None:
-        prior_cap = prior.get("max_nontest_files")
-        cap = prior_cap if isinstance(prior_cap, int) and not isinstance(prior_cap, bool) else DEFAULT_MAX_NONTEST_FILES
     cmd = args.verification_cmd
     if cmd is None and isinstance(prior.get("verification_cmd"), str):
         cmd = prior["verification_cmd"]
-    return {"locked_tests": locked, "max_nontest_files": cap, "verification_cmd": cmd}
+    return {"locked_tests": locked, "verification_cmd": cmd}
 
 
 def _loosened_fields(
-    active_scope: dict[str, Any], locked_tests: list[str], cap: int, verification_cmd: str | None
+    active_scope: dict[str, Any], locked_tests: list[str], verification_cmd: str | None
 ) -> list[str]:
     """Ways the new scope fields loosen the active scope; empty when they keep or tighten it."""
     loosened: list[str] = []
@@ -1709,11 +1704,6 @@ def _loosened_fields(
     dropped = [p for p in prior_locked if p and p not in locked_tests]
     if dropped:
         loosened.append(f"drops locked_test_paths {dropped}")
-    prior_cap = active_scope.get("max_nontest_files")
-    if not isinstance(prior_cap, int) or isinstance(prior_cap, bool):
-        prior_cap = DEFAULT_MAX_NONTEST_FILES
-    if cap > min(prior_cap, 10):
-        loosened.append(f"raises max_nontest_files from {prior_cap} to {cap}")
     # The effective command: a missing or blank value is the null mode, not a set command (F9), so
     # leaving null (either direction) is a change and blocked like any other.
     prior_cmd = active_scope.get("verification_cmd")
@@ -1776,8 +1766,6 @@ def _handle_triage(args: argparse.Namespace) -> int:
         raise LcbError("--coupling-min-cochanges must be >= 1", EXIT_CLI_ERROR, code="invalid_argument")
     if not (0.0 <= args.coupling_min_ratio <= 1.0):
         raise LcbError("--coupling-min-ratio must be in [0.0, 1.0]", EXIT_CLI_ERROR, code="invalid_argument")
-    if args.max_nontest_files is not None and args.max_nontest_files < 0:
-        raise LcbError("--max-nontest-files must be >= 0", EXIT_CLI_ERROR, code="invalid_argument")
 
     active_scope = None if args.dry_run else _guarded_active_scope(root, approval_given=args.approval is not None)
     carried = _carry_over_scope_fields(args, active_scope)
@@ -1921,15 +1909,6 @@ def _handle_triage(args: argparse.Namespace) -> int:
             seen_nt.add(path)
             impacted_nontest.append(path)
 
-    requested_cap = int(carried["max_nontest_files"])
-    effective_cap = min(requested_cap, 10)
-    if requested_cap > 10:
-        warnings.append(f"Requested --max-nontest-files={requested_cap} capped at 10 per wave.")
-    if len(impacted_nontest) > effective_cap and not hard_stop:
-        warnings.append(
-            f"Impacted non-test files ({len(impacted_nontest)}) exceed wave cap ({effective_cap}); split into waves."
-        )
-
     # Select lane. A verified human approval for exactly these targets at this base lifts the stop.
     if hard_stop and approval is None:
         lane = "stop_for_human"
@@ -2009,7 +1988,6 @@ def _handle_triage(args: argparse.Namespace) -> int:
         "allowed_paths": allowed_paths,
         "locked_test_paths": locked_tests,
         "locked_tests_base_ref": locked_tests_base_ref,
-        "max_nontest_files": effective_cap,
         "lane": lane,
         "base_ref": scope_base_ref,
         "verification_cmd": verification_cmd,
@@ -2024,11 +2002,11 @@ def _handle_triage(args: argparse.Namespace) -> int:
         scope_payload["approval"] = {**approval, "targets": target_files}
 
     if active_scope is not None:
-        loosened = _loosened_fields(active_scope, locked_tests, effective_cap, verification_cmd)
+        loosened = _loosened_fields(active_scope, locked_tests, verification_cmd)
         if loosened:
             raise LcbError(
                 "Re-running triage would loosen the active scope (" + "; ".join(loosened) + "). It may only "
-                "add locked tests or lower max_nontest_files; verification_cmd is fixed for the scope's "
+                "add locked tests; verification_cmd is fixed for the scope's "
                 "lifetime (a missing or blank one is the null mode). Release the scope on a clean tree with "
                 "`scope release`, then run `triage` again with the command you need.",
                 EXIT_POLICY_FAIL,
@@ -2121,12 +2099,6 @@ def register_subparsers(subparsers: Any) -> None:
     parser.add_argument("--since-commits", type=int, default=500, help="Commit window for churn/coupling")
     parser.add_argument("--coupling-min-cochanges", type=int, default=3, help="Minimum co-change count")
     parser.add_argument("--coupling-min-ratio", type=float, default=0.35, help="Minimum co-change ratio")
-    parser.add_argument(
-        "--max-nontest-files",
-        type=int,
-        default=None,
-        help=f"Maximum non-test files per wave (default {DEFAULT_MAX_NONTEST_FILES}, or the active scope's)",
-    )
     parser.add_argument("--verification-cmd", default=None, help="Verification command oracle")
     parser.add_argument("--allowed-paths", nargs="*", default=None, help="Explicit allowed path globs")
     parser.add_argument("--locked-tests", nargs="*", default=None, help="Characterization/repro test globs to lock")

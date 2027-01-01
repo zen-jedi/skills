@@ -409,7 +409,6 @@ _STOP_NEXT = {
     "out_of_scope": "revert files outside allowed_paths, or run `lcb.py scope release` and `triage --allowed-paths ...` "
     "with them listed",
     "locked_test_modified": "restore locked tests (`git checkout <locked base> -- <path>`) and fix the code instead",
-    "nontest_file_cap_exceeded": "revert non-test files until the wave is within the cap; log the rest in QUIRKS.md",
     "dirty_working_tree": "commit or revert uncommitted changes before pushing",
     "stale_or_missing_verify_receipt": "re-run `lcb.py verify -- <scope verification_cmd>` after your last edit",
 }

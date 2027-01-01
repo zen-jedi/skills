@@ -12,7 +12,7 @@ from lib import guard, shell_guard
 
 DIRECT = {
     "lane": "direct", "locked_test_paths": [], "allowed_paths": ["src/**"],
-    "tampered": None, "max_nontest_files": 10,
+    "tampered": None,
 }
 STOPPED = {**DIRECT, "lane": "stop_for_human"}
 POLICY = {"schema_version": "1.0", "protected_paths": ["migrations/**"], "verify_commands": [["true"]],
@@ -28,7 +28,7 @@ def repo(tmp_path_factory):
 
 def check(repo, line, scope, policy=None):
     return shell_guard._check_run_command(
-        repo, repo, scope, line, set(), policy, check_write=guard._check_proposed_write,
+        repo, repo, scope, line, policy, check_write=guard._check_proposed_write,
     )
 
 

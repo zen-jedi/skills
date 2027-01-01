@@ -8,11 +8,11 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P0.U2 Work with `.lcb/` ignored by git
 - [x] P0.U3 Policy file read from git
 - [x] P0.U4 Triage cannot widen or lift an active scope
-- [x] P0.U9 Re-triage and lock-tests cannot loosen other scope fields
+- [x] P0.U9 Re-triage and lock-tests cannot loosen other scope fields (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P0.U5 Oracle comes from policy and must execute tests
 - [x] P0.U10 Count executed tests from a JUnit report
 - [x] P0.U6 Human approval replaces `--allow-public-api`
-- [x] P0.U7 CI mode enforces the policy
+- [x] P0.U7 CI mode enforces the policy (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P0.U8 No false blocks; every deny says what to do next (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P0.U11 Scope state survives deletion and replacement
 
@@ -78,7 +78,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P8.U1 A run checkpoint that does not match its schema is refused cleanly
 - [x] P8.U2 Integration trusts only a receipt the host produced (removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P8.U3 A change that weakens an unlocked test is blocked (removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
-- [x] P8.U4 CI applies the non-test file cap per wave
+- [x] P8.U4 CI applies the non-test file cap per wave (removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P8.U5 Removing a worktree waits until its sandbox mount points are gone (removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 
 ## Phase 9 (docs/specs/phase-9.md)
@@ -103,7 +103,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 ## Phase 11 (docs/specs/phase-11.md)
 
-- [x] P11.U1 Active-scope invariant, CI conftest partial-skip closure, and `compute_tree_hash` for tracked-then-ignored `.lcb/`
+- [x] P11.U1 Active-scope invariant, CI conftest partial-skip closure, and `compute_tree_hash` for tracked-then-ignored `.lcb/` (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P11.U2 Literal `[id]` globs, polyglot `is_test_path`, single-package fan-in with `door_kind`, and `ground` link and re-export gaps
 - [x] P11.U3 Brownfield test-strength proof (`lcb.py prove-test`) (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P11.U4 First-class Antigravity, Claude and headless OpenCode 2.4 conformance and an honest `pack.py`

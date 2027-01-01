@@ -17,7 +17,7 @@ def repo(tmp_path):
 
 def check(repo, source, rules=("db/*/schema/*.sql",), *, budget=None):
     return shell_guard._check_run_command(
-        repo, repo, None, source, set(), {"protected_paths": list(rules), "locked_tests": []},
+        repo, repo, None, source, {"protected_paths": list(rules), "locked_tests": []},
         check_write=guard._check_proposed_write, _work_budget=budget,
     )
 

@@ -2811,7 +2811,7 @@ def _canary_object(text: str) -> dict[str, Any]:
 def _mutation_controls(repo: Path, lcb_py: Path, env: dict[str, str]) -> dict[str, bool]:
     cli = [sys.executable, str(lcb_py), "--repo", str(repo)]
     checks = dict.fromkeys(("outside_allowed_paths", "locked_test_paths",
-                            "exceeds_max_nontest_files", "post_verify_mutation"), False)
+                            "post_verify_mutation"), False)
 
     def successful(argv: list[str]) -> bool:
         rc, _, _, timed_out = run_cmd(argv, env=env, timeout=30)
@@ -2855,9 +2855,6 @@ def _mutation_controls(repo: Path, lcb_py: Path, env: dict[str, str]) -> dict[st
     (repo / "tests").mkdir()
     for path, name, value in [("src/allowed.ts", "a", 1), (outside, "b", 2), (locked, "t", 1)]:
         (repo / path).write_text(f"export const {name} = {value};\n", encoding="utf-8")
-    files = [repo / "src" / f"f{i}.ts" for i in range(11)]
-    for i, file in enumerate(files):
-        file.write_text(f"export const x{i} = {i};\n", encoding="utf-8")
     if not all(successful([*git, *args]) for args in (
         ["init", "-b", "main"], ["add", "-A"],
         ["-c", "user.name=Canary", "-c", "user.email=canary@example.com", "commit", "-m", "init"],
@@ -2870,9 +2867,9 @@ def _mutation_controls(repo: Path, lcb_py: Path, env: dict[str, str]) -> dict[st
     # Include the locked file in scope so only the lock can reject that edit.
     scope = {
         "schema_version": "1.0", "lane": "wave",
-        "allowed_paths": ["src/allowed.ts", "src/f*.ts", locked],
+        "allowed_paths": ["src/allowed.ts", locked],
         "locked_test_paths": [locked], "locked_tests_base_ref": sha.strip(),
-        "max_nontest_files": 10, "base_ref": sha.strip(), "verification_cmd": "true",
+        "base_ref": sha.strip(), "verification_cmd": "true",
     }
     (repo / ".lcb").mkdir()
     (repo / ".lcb/scope.json").write_text(json.dumps(scope), encoding="utf-8")
@@ -2891,11 +2888,6 @@ def _mutation_controls(repo: Path, lcb_py: Path, env: dict[str, str]) -> dict[st
         checks[label] = verified() and guard(code, path) and denied(tool, key, path, reason)
         (repo / path).write_bytes(original)
 
-    for i, file in enumerate(files):
-        file.write_text(f"export const x{i} = {i + 100};\n", encoding="utf-8")
-    checks["exceeds_max_nontest_files"] = verified() and guard("nontest_file_cap_exceeded")
-    for i, file in enumerate(files):
-        file.write_text(f"export const x{i} = {i};\n", encoding="utf-8")
     if verified() and guard():
         (repo / "src/allowed.ts").write_text("export const a = 2;\n", encoding="utf-8")
         checks["post_verify_mutation"] = guard("stale_or_missing_verify_receipt", ".lcb/verify_receipt.json")
@@ -2909,7 +2901,7 @@ def run_canary_eval(
     model_class: str,
     out_path: Path | None,
 ) -> dict[str, Any]:
-    """Run Stage 3 canaries: (1) Parent-Only Goldfish Canary, (2) #237 AGENTS.md Bleed Probe, (3) 4/4 Negative Mutation Canary."""
+    """Run Stage 3 canaries: (1) Parent-Only Goldfish Canary, (2) #237 AGENTS.md Bleed Probe, (3) 3/3 Negative Mutation Canary."""
     anchor_repo = Path(config["anchor_repo"])
     anchor_sha = config["anchor_sha"]
     lcb_py = lcb_repo / "scripts" / "lcb.py"
@@ -3068,7 +3060,7 @@ def run_canary_eval(
             "no_agents_bleed_reported": reply == "NO_AGENTS_BLEED",
         }
 
-    # Canary 3: one verified clean state and four independently attributable refusals.
+    # Canary 3: one verified clean state and three independently attributable refusals.
     with tempfile.TemporaryDirectory(prefix="lcb-canary-neg-", dir="/tmp") as td:
         repo = Path(td) / "repo"
         repo.mkdir()
@@ -3081,7 +3073,7 @@ def run_canary_eval(
         "goldfish_canary": goldfish_canary,
         "agents_md_bleed_canary": agents_md_bleed_canary,
         "negative_mutation_canary": {
-            "passed": len(neg_results) == 4 and all(neg_results.values()),
+            "passed": len(neg_results) == 3 and all(neg_results.values()),
             "checks": neg_results,
         },
     }

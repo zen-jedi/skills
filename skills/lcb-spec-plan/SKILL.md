@@ -16,7 +16,7 @@ Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.p
 1. **Interview:** List every TBD (inputs, outputs, errors, persistence, limits, concurrency). Ask exactly one question per turn, highest-risk first. Record each answer as a numbered decision. Preserve the owner’s reason for exceptions, rejected alternatives and one-way choices. Never guess.
 2. **Mark Doors:** Label each decision `two_way` (cheap to reverse: internal names, file layout) or `one_way` (schemas, public APIs, persisted formats, migrations), the labels `triage` reports as `door_kind` for existing code. Use separate waves for each `one_way` change: `Expand -> Migrate -> Contract`.
 3. **Write and Check the Spec:** For a records CLI, write the project spec JSON and run `lcb.py --repo . project spec-check --spec <file>` until it reports no errors. Emit a conversation-free critic packet with `lcb.py --repo . project align-pack --spec <file>`, hand it to a fresh-context reviewer, and check the returned review with `lcb.py --repo . project align-verify --spec <file> --review <review.json>`; an unaligned claim returns to step 1. [Check examples and diagnose alignment](references/alignment.md). Any other brief: write the decisions and waves as a Markdown spec and get the owner's approval.
-4. **Slice Waves:** Each wave holds `<=10` non-test files and exactly one verification command.
+4. **Slice Waves:** Each wave holds exactly one verification command.
 
 ## Required Plan Report
 

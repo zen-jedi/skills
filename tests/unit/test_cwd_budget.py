@@ -22,7 +22,6 @@ SCOPE = {
     "lane": "plan",
     "locked_test_paths": [],
     "allowed_paths": ["src/**"],
-    "max_nontest_files": 10,
     "tampered": None,
 }
 
@@ -37,7 +36,7 @@ def repo(tmp_path: Path) -> Path:
 def check(repo: Path, line: str, scope, policy=POLICY) -> str | None:
     # No shell execution, only the same proposed-write check as the hook.
     return shell_guard._check_run_command(
-        repo, repo, scope, line, set(), policy, check_write=guard._check_proposed_write,
+        repo, repo, scope, line, policy, check_write=guard._check_proposed_write,
     )
 
 

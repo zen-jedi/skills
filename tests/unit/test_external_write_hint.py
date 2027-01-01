@@ -21,8 +21,7 @@ def checkout(tmp_path_factory):
 @pytest.fixture
 def scope():
     return {
-        "lane": "plan", "allowed_paths": ["src/**"], "locked_test_paths": [],
-        "max_nontest_files": 10, "tampered": None,
+        "lane": "plan", "allowed_paths": ["src/**"], "locked_test_paths": [], "tampered": None,
     }
 
 
@@ -38,7 +37,7 @@ def test_shell_hint_uses_an_in_repo_path(checkout, scope, monkeypatch, configure
     else:
         monkeypatch.delenv(ENV, raising=False)
     denial = _check_run_command(
-        checkout, checkout, scope, command, set(), None, check_write=guard._check_proposed_write,
+        checkout, checkout, scope, command, None, check_write=guard._check_proposed_write,
     )
     assert denial
     reason, separator, hint = denial.partition(". Next: ")
@@ -48,7 +47,7 @@ def test_shell_hint_uses_an_in_repo_path(checkout, scope, monkeypatch, configure
 
 def test_structured_write_can_still_use_the_external_directory(checkout, scope, monkeypatch):
     def check(target):
-        return guard._check_proposed_write(checkout, checkout, scope, target, set(), allow_external_memory=True)
+        return guard._check_proposed_write(checkout, checkout, scope, target, allow_external_memory=True)
 
     monkeypatch.delenv(ENV, raising=False)
     denial = check(f"{OUTSIDE}/a.txt")

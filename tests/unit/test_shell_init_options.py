@@ -18,7 +18,7 @@ POLICY = {
 }
 SCOPE = {
     "lane": "plan", "locked_test_paths": [], "allowed_paths": ["src/**"],
-    "tampered": None, "max_nontest_files": 10,
+    "tampered": None,
 }
 
 
@@ -30,7 +30,7 @@ def repo(tmp_path_factory) -> Path:
 
 
 def _run(repo, cmd, scope, policy=POLICY):
-    return _check_run_command(repo, repo, scope, cmd, set(), policy, check_write=guard._check_proposed_write)
+    return _check_run_command(repo, repo, scope, cmd, policy, check_write=guard._check_proposed_write)
 
 
 @pytest.mark.parametrize("scope", [None, SCOPE], ids=["policy", "scope"])

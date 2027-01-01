@@ -17,7 +17,7 @@ def repo(tmp_path_factory):
 
 def check(repo, source, rule="migrations/*.sql", *, budget=None):
     return shell_guard._check_run_command(
-        repo, repo, None, source, set(), {"protected_paths": [rule], "locked_tests": []},
+        repo, repo, None, source, {"protected_paths": [rule], "locked_tests": []},
         check_write=guard._check_proposed_write, _work_budget=budget,
     )
 
@@ -116,13 +116,13 @@ def test_nested_compound_guard_keeps_its_conservative_cwd(repo, body):
 def test_scope_including_every_path_cannot_override_the_creation_policy(repo, line):
     scope = {
         "lane": "direct", "allowed_paths": ["**"], "locked_test_paths": [],
-        "max_nontest_files": 10, "tampered": None,
+        "tampered": None,
     }
     rules = {"protected_paths": ["migrations/**"], "locked_tests": []}
 
     def scoped(source):
         return shell_guard._check_run_command(
-            repo, repo, scope, source, set(), rules, check_write=guard._check_proposed_write,
+            repo, repo, scope, source, rules, check_write=guard._check_proposed_write,
         )
 
     assert "protected" in (scoped(line) or "")

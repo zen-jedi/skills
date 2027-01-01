@@ -32,7 +32,6 @@ SCOPE: dict[str, Any] = {
     "locked_test_paths": [],
     "allowed_paths": ["src/**", "tests/**"],
     "tampered": None,
-    "max_nontest_files": 10,
 }
 # A scope whose allowed_paths cover the whole tree: only the state/protected rules stand in the way.
 WIDE_SCOPE: dict[str, Any] = {**SCOPE, "allowed_paths": ["**"]}
@@ -40,7 +39,7 @@ WIDE_SCOPE: dict[str, Any] = {**SCOPE, "allowed_paths": ["**"]}
 
 def _run(root: Path, cmd: str, scope: dict[str, Any] | None, policy: dict[str, Any] | None = None) -> str | None:
     # The real write check, so allowed_paths/protected-path decisions are exercised as on the hook.
-    return _check_run_command(root, root, scope, cmd, set(), policy, check_write=guard._check_proposed_write)
+    return _check_run_command(root, root, scope, cmd, policy, check_write=guard._check_proposed_write)
 
 
 @pytest.fixture
@@ -347,9 +346,6 @@ def test_env_chdir_uses_actual_directory_and_scope(repo: Path) -> None:
     assert _run(repo, "env -C tests touch test_a.py", {**SCOPE, "locked_test_paths": ["tests/test_a.py"]})
     assert _run(repo, "env -C migrations touch 001.sql", WIDE_SCOPE, POLICY)
     assert _run(repo, "env -C src touch app.py", {**SCOPE, "lane": "stop_for_human"})
-    at_cap = {**SCOPE, "max_nontest_files": 1}
-    assert _run(repo, "env -C src touch app.py", at_cap) is None
-    assert _run(repo, "env -C src touch app.py new.py", at_cap)
     assert _run(repo, "env -C src touch app.py", {**SCOPE, "tampered": "changed"})
 
 
@@ -580,20 +576,11 @@ def test_find_start_point_symlink_outside_scope_is_denied(repo: Path) -> None:
     assert _run(repo, "find notes -delete", SCOPE) is not None
 
 
-# L44: nontest accounting parity — a covered find is not denied by max_nontest_files.
-def test_find_start_point_nontest_count_matches_literal_targets(repo: Path) -> None:
-    # src holds 3 non-test files; the cap is 10, so the traversal over them stays allowed exactly
-    # like the equivalent literal rm of each file.
+# L44: a find whose start point the scope covers stays allowed, like the literal targets.
+def test_covered_find_start_point_is_allowed(repo: Path) -> None:
     for i in range(3):
         (repo / "src" / f"m{i}.py").write_text("x = 1\n", encoding="utf-8")
     assert _run(repo, "find src -name '*.pyc' -delete", SCOPE) is None
-
-
-def test_find_start_point_over_nontest_cap_is_denied(repo: Path) -> None:
-    # 12 non-test files under src exceed the cap of 10: the same denial the literal targets get.
-    for i in range(12):
-        (repo / "src" / f"m{i}.py").write_text("x = 1\n", encoding="utf-8")
-    assert _run(repo, "find src -delete", SCOPE) is not None
 
 
 # Work budget: a traversal over more entries than the new checks may visit is refused.

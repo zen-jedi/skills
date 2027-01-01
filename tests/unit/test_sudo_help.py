@@ -16,10 +16,10 @@ def repo(tmp_path_factory):
 def check(repo, line, scoped):
     scope = {
         "lane": "direct", "locked_test_paths": [], "allowed_paths": ["src/**"],
-        "tampered": None, "max_nontest_files": 10,
+        "tampered": None,
     } if scoped else None
     return shell_guard._check_run_command(
-        repo, repo, scope, line, set(), {"protected_paths": ["db/**"]},
+        repo, repo, scope, line, {"protected_paths": ["db/**"]},
         check_write=guard._check_proposed_write,
     )
 

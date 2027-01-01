@@ -52,7 +52,6 @@ def _scope(repo: Path, *, allowed: list[str], lane: str = "direct") -> None:
                 "allowed_paths": allowed,
                 "locked_test_paths": [],
                 "locked_tests_base_ref": None,
-                "max_nontest_files": 10,
                 "lane": lane,
                 "base_ref": head_sha(repo),
                 "verification_cmd": None,

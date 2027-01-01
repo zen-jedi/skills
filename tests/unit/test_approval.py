@@ -297,18 +297,16 @@ def test_tag_for_an_older_base_cannot_be_replayed(tmp_path: Path, run_lcb: Runne
 def test_approved_lift_cannot_loosen_the_stopped_scope(tmp_path: Path, run_lcb: Runner) -> None:
     human = _keypair(tmp_path, "human")
     repo = _repo(tmp_path, human)
-    rc, out = _triage(run_lcb, repo, "--locked-tests", "tests/test_app.py", "--max-nontest-files", "2")
+    rc, out = _triage(run_lcb, repo, "--locked-tests", "tests/test_app.py")
     assert rc == EXIT_STOP_FOR_HUMAN, out
     _sign(repo, human, "lcb-approve/ok", out["approval_request"]["message"])
     before = (repo / SCOPE).read_bytes()
-    for extra in (("--locked-tests",), ("--max-nontest-files", "9")):
-        rc, out = _triage(run_lcb, repo, "--approval", "lcb-approve/ok", *extra)
-        assert (rc, out["code"]) == (EXIT_POLICY_FAIL, "scope_widening_blocked"), (extra, out)
-        assert (repo / SCOPE).read_bytes() == before
+    rc, out = _triage(run_lcb, repo, "--approval", "lcb-approve/ok", "--locked-tests")
+    assert (rc, out["code"]) == (EXIT_POLICY_FAIL, "scope_widening_blocked"), out
+    assert (repo / SCOPE).read_bytes() == before
     rc, out = _triage(run_lcb, repo, "--approval", "lcb-approve/ok")
     assert rc == EXIT_OK, out
     assert out["scope"]["locked_test_paths"] == ["tests/test_app.py"]
-    assert out["scope"]["max_nontest_files"] == 2
 
 
 def test_fake_ssh_keygen_on_path_is_not_used(tmp_path: Path, run_lcb: Runner) -> None:

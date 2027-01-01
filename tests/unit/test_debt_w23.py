@@ -104,7 +104,6 @@ def _scope(repo: Path) -> None:
         "allowed_paths": ["src/**"],
         "locked_test_paths": [],
         "locked_tests_base_ref": None,
-        "max_nontest_files": 10,
         "lane": "direct",
         "base_ref": head_sha(repo),
         "verification_cmd": f"{sys.executable} -m pytest -q -p no:cacheprovider tests",

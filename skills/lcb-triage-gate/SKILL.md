@@ -22,7 +22,7 @@ Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.p
    - `IF non_hotspot OR (<3 coupled states AND linear dataflow)`: set `Lane: Direct`.
    - `IF git_revert_safe == NO OR oracle_missing`: set `Lane: Stop-for-Human`.
    - `IF 2-3 coupled non-test files in 1 package` (no stop): `Lane: Plan` (`plan_required: true`, `wave_id: null`; returned `lane` wins overlaps). Before editing, reply with files, order and oracle. `plan_required` is advisory, not enforced by `guard.py`.
-   - `IF coupled_nontest_files > 3 OR packages >= 2`: set `Lane: Wave` (`<=10` non-test files per wave).
+   - `IF coupled_nontest_files > 3 OR packages >= 2`: set `Lane: Wave`.
 3. **Emit Structured 4-Part Triage Verdict:**
    - **1. Stop-Criteria & Seam Check:** Cite exact importer/fan-in counts, `door_kind`, persisted format/schema version and cross-language SDK parity, and caller-policy gates.
    - **2. Blast Radius & Hidden-Dep Flags:** Coupled packages, dynamic registries, codegen, external consumers.

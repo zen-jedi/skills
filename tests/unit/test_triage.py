@@ -102,7 +102,7 @@ def test_triage_direct_plan_wave_lanes_and_schemas(tmp_path: Path, run_lcb) -> N
     assert plan_json["wave_id"] if "wave_id" in plan_json else plan_json["scope"]["wave_id"] is None
 
     (repo / ".lcb" / "scope.json").unlink()  # D1 (P11.U1): a human ends the active scope before the next task
-    # 3. Wave lane (>=2 packages, --max-nontest-files capped <=10).
+    # 3. Wave lane (>=2 packages).
     wave_res = run_lcb(
         "--repo",
         str(repo),
@@ -112,8 +112,6 @@ def test_triage_direct_plan_wave_lanes_and_schemas(tmp_path: Path, run_lcb) -> N
         "packages/b/src/b1.ts",
         "--verification-cmd",
         "npm test",
-        "--max-nontest-files",
-        "25",
     )
     assert wave_res.returncode == EXIT_OK
     wave_json = json.loads(wave_res.stdout)
@@ -121,7 +119,6 @@ def test_triage_direct_plan_wave_lanes_and_schemas(tmp_path: Path, run_lcb) -> N
     assert wave_json["lane"] == "wave"
     assert wave_json["packages"] == ["packages/a", "packages/b"]
     assert wave_json["scope"]["wave_id"] == 1
-    assert wave_json["scope"]["max_nontest_files"] == 10
 
 
 def test_triage_raw_vs_source_churn_hotspot_and_temporal_coupling(tmp_path: Path, run_lcb) -> None:

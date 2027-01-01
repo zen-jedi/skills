@@ -207,7 +207,6 @@ def prepare(project, env):
         allowed_paths=["src/**"],
         locked_test_paths=[],
         locked_tests_base_ref=sha,
-        max_nontest_files=2,
         base_ref=sha,
         verification_cmd="python3 -c pass",
     )

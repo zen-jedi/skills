@@ -39,7 +39,6 @@ def _write_scope(repo: Path, **fields: Any) -> None:
         "allowed_paths": ["src/**"],
         "locked_test_paths": [],
         "locked_tests_base_ref": None,
-        "max_nontest_files": 10,
         "lane": "direct",
         "base_ref": head_sha(repo),
         "verification_cmd": "pytest",
@@ -72,15 +71,13 @@ def _commit(repo: Path, rel: str, text: str) -> str:
     return head_sha(repo) or ""
 
 
-def test_adding_locked_paths_and_lowering_cap_are_allowed(tmp_path: Path, run_lcb: Runner) -> None:
+def test_adding_locked_paths_is_allowed(tmp_path: Path, run_lcb: Runner) -> None:
     repo = _repo(tmp_path)
-    _write_scope(repo, locked_test_paths=["tests/test_app.py"], max_nontest_files=5)
-    rc, out = _retriage(run_lcb, repo, "--locked-tests", "tests/test_app.py", "tests/test_new.py",
-                        "--max-nontest-files", "4")
+    _write_scope(repo, locked_test_paths=["tests/test_app.py"])
+    rc, out = _retriage(run_lcb, repo, "--locked-tests", "tests/test_app.py", "tests/test_new.py")
     assert rc == EXIT_OK, out
     scope = _scope(repo)
     assert scope["locked_test_paths"] == ["tests/test_app.py", "tests/test_new.py"]
-    assert scope["max_nontest_files"] == 4
 
 
 @pytest.mark.parametrize("policy", [True, False], ids=["policy", "no_policy"])
@@ -129,14 +126,6 @@ def test_stopped_scope_still_needs_an_approval_to_set_a_command(tmp_path: Path, 
     assert (repo / SCOPE).read_bytes() == before
 
 
-def test_cap_above_ten_counts_as_raising_a_cap_of_ten(tmp_path: Path, run_lcb: Runner) -> None:
-    repo = _repo(tmp_path)
-    _write_scope(repo, max_nontest_files=10)
-    rc, out = _retriage(run_lcb, repo, "--max-nontest-files", "50")
-    assert (rc, out.get("code")) == (EXIT_OK, None), out  # both cap at 10: not a raise
-    assert _scope(repo)["max_nontest_files"] == 10
-
-
 def test_retriage_keeps_the_pinned_locked_base(tmp_path: Path, run_lcb: Runner) -> None:
     repo = _repo(tmp_path)
     base = head_sha(repo)
@@ -150,14 +139,13 @@ def test_retriage_keeps_the_pinned_locked_base(tmp_path: Path, run_lcb: Runner) 
 def test_legacy_repo_retriage_keeps_omitted_fields(tmp_path: Path, run_lcb: Runner) -> None:
     """D1 (P11.U1): without a policy an active scope's fields carry over and cannot be loosened."""
     repo = _repo(tmp_path, policy=False)
-    _write_scope(repo, locked_test_paths=["tests/test_app.py"], max_nontest_files=3)
+    _write_scope(repo, locked_test_paths=["tests/test_app.py"])
     rc, out = _retriage(run_lcb, repo, "--verification-cmd", "other")
     assert (rc, out["code"]) == (EXIT_POLICY_FAIL, "scope_widening_blocked"), out
     rc, out = _retriage(run_lcb, repo)
     assert rc == EXIT_OK, out
     scope = _scope(repo)
-    triple = (scope["locked_test_paths"], scope["max_nontest_files"], scope["verification_cmd"])
-    assert triple == (["tests/test_app.py"], 3, "pytest")
+    assert (scope["locked_test_paths"], scope["verification_cmd"]) == (["tests/test_app.py"], "pytest")
 
 
 def test_lock_tests_falls_back_to_scope_base_ref(tmp_path: Path, run_lcb: Runner) -> None:
@@ -195,7 +183,7 @@ def test_legacy_lock_tests_moves_the_base_only_past_unchanged_locked_files(tmp_p
 
 
 def test_malformed_scope_fields_fail_closed(tmp_path: Path, run_lcb: Runner) -> None:
-    for bad in ({"locked_test_paths": "tests/test_app.py"}, {"max_nontest_files": "3"}, {"verification_cmd": 1}):
+    for bad in ({"locked_test_paths": "tests/test_app.py"}, {"verification_cmd": 1}):
         repo = _repo(tmp_path / str(len(list(tmp_path.iterdir()))))
         _write_scope(repo, **bad)
         before = (repo / SCOPE).read_bytes()
