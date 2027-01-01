@@ -15,7 +15,6 @@ ALLOWED = {
     "ground_links": {"ts_lexer"},
     "polyglot_graph": {"c_source"},
     "assumptions": {"git_ops"},
-    "conformance": {"git_ops", "schema_check"},
     "find_args": {"shell_tokens"},
     "interpreter_check": {"git_ops"},
     "junit": {"git_ops", "shell_commands"},

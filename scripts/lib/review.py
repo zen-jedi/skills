@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 from collections import Counter
 
-from . import conformance
 from .git_ops import EXIT_CLI_ERROR, EXIT_INTERNAL, LcbError, repo_root
 from .review_map import snapshot_map
 from .review_output import add_compact_option, emit_snapshot
@@ -203,13 +202,6 @@ def register_subparsers(subparsers):
     register_discover(actions)
     register_check(actions)
     register_report(actions)
-    # `conformance` is registered here so `scripts/lcb.py` keeps its canonical module loop
-    # (AST subcommand discovery reads that literal); children/options live in conformance.py.
-    conf_parser = subparsers.add_parser(
-        "conformance",
-        help="Record and qualify per-cell distribution conformance and preregistered measurement evidence",
-    )
-    conformance.register_subparsers(conf_parser)
 
     start = actions.add_parser("start", help="Map review areas and edges")
     add_compact_option(start)

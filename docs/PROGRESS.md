@@ -114,7 +114,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 ## Phase 12 (docs/specs/phase-12.md)
 
 - [x] P12.U1 F5 skill-frontmatter YAML-subset conformance table
-- [x] P12.U2 F11 conformance `record` and `show`
+- [x] P12.U2 F11 conformance `record` and `show` (removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P12.U3 F2 shard graph and bounded total read budget
 - [x] P12.U4 F1 explicit rootless-OCI isolation backend (`scripts/lib/isolation.py`; live control `tests/oci_isolation_live_check.py`)
 - [x] P12.U5 F7/F8/F4 trusted operator project root, mandatory committed policy, bounded ordinary guard decisions (external control: phase12-host-guard family unit tests)
@@ -124,8 +124,8 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 ## Phase 13 (docs/specs/phase-13.md)
 
-- [x] P13.U1 F11 conformance preregistration and adjudication
-- [x] P13.U3 F11 directional scoped R1-R4 conformance gates and small-sample uncertainty
+- [x] P13.U1 F11 conformance preregistration and adjudication (removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
+- [x] P13.U3 F11 directional scoped R1-R4 conformance gates and small-sample uncertainty (removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 
 ## Phase 13 debt (docs/specs/phase-13-debt.md)
 
@@ -167,11 +167,11 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 ## Phase 13 assisted metrics (docs/specs/phase-13-assisted-metrics.md)
 
-- [x] P13.U20 Separate assisted attempts and measure repeat success and reviewer costs
+- [x] P13.U20 Separate assisted attempts and measure repeat success and reviewer costs (removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 
 ## Phase 13 hermetic controls (docs/specs/phase-13-hermetic-controls.md)
 
-- [x] P13.U21 Bind recovery and refusal controls to one offline R3 observation
+- [x] P13.U21 Bind recovery and refusal controls to one offline R3 observation (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 
 ## Phase 13 gemini pretool (docs/specs/phase-13-gemini-pretool.md)
 
