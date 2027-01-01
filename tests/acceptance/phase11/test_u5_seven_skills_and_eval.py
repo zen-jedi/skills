@@ -1,6 +1,6 @@
 """P11.U5: canonical skills 4 -> 7 and an honest `tests/scenarios/run_eval.py`.
 
-Closes FOLLOWUPS lines 207 (`lcb-state-audit` runs a scope-free `goldfish pack --no-scope`), 235 (`lcb_calls`
+Closes FOLLOWUPS lines 207 (`lcb-state-audit` needed a scope-free pack; that command is gone), 235 (`lcb_calls`
 counts real `lcb.py <subcommand>` argv only; the t1 `cross_package_importers` criterion needs a count bound to
 an importer noun) and the offline part of 236 (discovery scores all canonical skills and reports an exact
 single-skill match rate). Owner decision D3 (2026-12-09): seven orthogonal lifecycle skills.
@@ -60,7 +60,7 @@ ANCHORS: dict[str, set[tuple[str, str | None]]] = {
     "lcb-triage-gate": {("triage", None)},
     "lcb-greenfield-build": {("project", "init"), ("project", "accept")},
     "lcb-characterize-refactor": {("scope", "lock-tests"), ("prove-test", None)},
-    "lcb-state-audit": {("goldfish", "pack"), ("prove-test", None)},
+    "lcb-state-audit": {("prove-test", None)},
     "lcb-deep-review": {("review", None), ("ground", None)},
     "lcb-harness-ratchet": {("ground", None)},
 }
@@ -321,31 +321,13 @@ def test_every_lcb_command_a_skill_names_exists(name: str) -> None:
 def test_planted_unknown_command_action_and_flag_are_caught() -> None:
     planted = (
         "Run `lcb.py --repo . triage --targets <paths> --no-such-flag`, `lcb.py --repo . frobnicate`, "
-        "`lcb.py --repo . scope unlock-everything` and `lcb.py --repo . goldfish pack --no-scope`."
+        "`lcb.py --repo . scope unlock-everything` and `lcb.py --repo . project align-pack --spec <file>`."
     )
     assert _reference_problems(_lcb_references(planted)) == [
         "unknown flag triage --no-such-flag",
         "unknown subcommand 'frobnicate'",
         "unknown action scope 'unlock-everything'",
     ]
-
-
-def test_state_audit_packs_goldfish_without_a_scope(tmp_path: Path) -> None:
-    body = _split(_skill_text("lcb-state-audit"))[1]
-    packs = [r for r in _lcb_references(body) if r[:2] == ("goldfish", "pack")]
-    assert packs and all("--no-scope" in flags for _, _, flags in packs), packs
-
-
-def test_scope_free_goldfish_pack_works_and_plain_pack_still_refuses(tmp_path: Path) -> None:
-    """Positive regression control (passes on base since P10.U5): the command `lcb-state-audit` names works
-    without a scope, and plain `goldfish pack` without a scope keeps refusing with `missing_scope`."""
-    repo = new_repo(tmp_path / "repo", {"src/app.py": "def f():\n    return 1\n"})
-    (repo / "src" / "app.py").write_text("def f():\n    return 2\n", encoding="utf-8")
-    rc_plain, plain = lcb(repo, "goldfish", "pack", home=tmp_path / "home")
-    assert rc_plain == 2 and plain.get("code") == "missing_scope", plain
-    lcb(repo, "goldfish", "pack", "--no-scope", rc=0, home=tmp_path / "home")
-    bundle = json.loads((repo / ".lcb" / "goldfish_bundle.json").read_text(encoding="utf-8"))
-    assert bundle["scope"] == {} and "src/app.py" in bundle["diff_paths"], bundle
 
 
 def test_deep_review_is_read_only() -> None:
@@ -472,7 +454,7 @@ def test_lcb_calls_count_only_real_subcommand_invocations(tmp_path: Path) -> Non
         (REAL_CALLS[1], ["verify"]),
         (REAL_CALLS[2], ["guard"]),
         ("python3 scripts/lcb.py --repo . verify -- pytest && python3 scripts/lcb.py --repo . guard", ["verify", "guard"]),
-        ("python3 scripts/lcb.py --repo . goldfish pack --no-scope", ["goldfish"]),
+        ("python3 scripts/lcb.py --repo . project align-pack --spec s.json", ["project"]),
         *[(cmd, []) for cmd in NOT_CALLS],
     ],
 )
@@ -558,4 +540,4 @@ def test_discovery_scores_every_canonical_skill_and_exact_single_match(tmp_path:
 
 
 def test_this_file_collects_expected_count(tmp_path: Path) -> None:
-    assert collected(Path(__file__), tmp_path / "home") == 60
+    assert collected(Path(__file__), tmp_path / "home") == 58

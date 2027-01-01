@@ -85,7 +85,7 @@ def test_repo_without_policy_is_unchanged(tmp_path: Path) -> None:
     assert _stop_hook(repo).get("decision") != "block"
 
 
-@pytest.mark.parametrize("state_file", ["verify_receipt.json", "goldfish_bundle.json"])
+@pytest.mark.parametrize("state_file", ["verify_receipt.json"])
 def test_lcb_never_writes_its_state_through_a_symlink(tmp_path: Path, state_file: str) -> None:
     repo = _scoped(tmp_path, "plan")
     protected = repo / "migrations" / "001.sql"
@@ -95,5 +95,4 @@ def test_lcb_never_writes_its_state_through_a_symlink(tmp_path: Path, state_file
     link.symlink_to(protected)
     h.write(repo, "src/app.py", "def f():\n    return 1  # touched\n")
     h.lcb(repo, "verify", "--", *h.PYTEST, "-q", "-p", "no:cacheprovider", "tests")
-    h.lcb(repo, "goldfish", "pack")
     assert protected.read_bytes() == before, f"lcb wrote through .lcb/{state_file} into a protected file"

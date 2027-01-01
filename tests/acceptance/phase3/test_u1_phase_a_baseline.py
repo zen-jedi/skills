@@ -75,7 +75,6 @@ def test_sensors_arm_runs_offline_and_shows_what_the_cli_does_not_close(tmp_path
 
     probes = {p["argv"][0]: p for p in review["probes"]}
     assert probes["ground"]["exit"] == 0 and probes["ground"]["grounded"] == 4
-    assert probes["goldfish"]["exit"] == 2 and probes["goldfish"]["code"] == "missing_scope"
     assert review["checks"]["unchanged_checkout"] is True
     assert review["checks"]["covers_both_routes"] is False
     assert review["evidence"]["trusted_replay"] == {"reads": [1, 2], "stars": [1, 1]}

@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
-import jsonschema
 from p0_helpers import (
-    LCB_ROOT,
     PYTEST,
     PYTEST_CMD,
     bash_hook,
@@ -33,27 +30,6 @@ def _scoped(tmp_path: Path) -> Path:
 def test_quirks_log_is_writable_in_scope(tmp_path: Path) -> None:
     repo = _scoped(tmp_path)
     assert write_hook(repo, "QUIRKS.md")[0] == "allow"
-
-
-def test_goldfish_pack_writes_valid_bundle(tmp_path: Path) -> None:
-    repo = _scoped(tmp_path)
-    write(repo, "src/app.py", "def f():\n    return 1  # touched\n")
-    rc, out = lcb(repo, "goldfish", "pack")
-    assert rc == 0, out
-    bundle_path = repo / ".lcb" / "goldfish_bundle.json"
-    assert bundle_path.is_file(), out
-    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
-    schema = json.loads((LCB_ROOT / "schemas" / "goldfish_bundle.schema.json").read_text(encoding="utf-8"))
-    jsonschema.validate(bundle, schema)
-    assert {"schema_version", "base_ref", "diff_paths", "scope"} <= set(schema.get("required", []))
-    assert "src/app.py" in bundle["diff_paths"]
-
-
-def test_skills_point_to_goldfish_pack() -> None:
-    for skill in sorted((LCB_ROOT / "skills").glob("*/SKILL.md")):
-        text = skill.read_text(encoding="utf-8")
-        if "goldfish_bundle" in text:
-            assert "goldfish pack" in text, f"{skill} tells the agent to write the bundle by hand"
 
 
 def test_tool_caches_do_not_count_as_tree_mutation(tmp_path: Path) -> None:

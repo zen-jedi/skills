@@ -115,18 +115,6 @@ def _by_case(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {case["id"]: case for finding in report["findings"] for case in finding["cases"]}
 
 
-def test_goldfish_packs_a_snapshot_without_a_scope(tmp_path: Path) -> None:
-    repo, sha = h.queue_repo(tmp_path)
-    before = h.checkout_state(repo)
-    packed = h.lcb_raw(repo, "goldfish", "pack", "--ref", sha)
-    assert packed.returncode == 0, packed.stdout[-2000:]
-    mapped = h.lcb_raw(repo, "review", "start", "--ref", sha)
-    assert packed.stdout == mapped.stdout, "the fresh-context bundle is the snapshot map"
-    assert h.checkout_state(repo) == before, "nothing is written, not even .lcb/"
-    rc, out = h.lcb(repo, "goldfish", "pack")
-    assert rc == 2 and out["code"] == "missing_scope", "without --ref the scope-bound bundle is unchanged"
-
-
 def test_the_defect_is_confirmed_and_the_guarded_handler_is_cleared(tmp_path: Path, isolation: None) -> None:
     repo, sha = h.queue_repo(tmp_path)
     # The checkout disagrees with the snapshot on purpose: only the committed files count.
@@ -373,7 +361,7 @@ def test_a_saved_partial_result_is_neither_reused_nor_replaced(tmp_path: Path) -
     assert {p.name: p.read_bytes() for p in dest.iterdir()} == saved, "a partial result is left as it was"
 
 
-@pytest.mark.parametrize("command", ["check", "replay", "goldfish"])
+@pytest.mark.parametrize("command", ["check", "replay"])
 def test_a_shallow_clone_is_not_reviewed(tmp_path: Path, command: str) -> None:
     """Review is not exempt from phase 2's shallow refusal: a truncated history would skew the map."""
     repo, sha = h.queue_repo(tmp_path)
@@ -384,7 +372,6 @@ def test_a_shallow_clone_is_not_reviewed(tmp_path: Path, command: str) -> None:
         "check": ["review", "check", "--ref", sha, "--contract", str(contract), "--reviewer",
                   str(_reviewer(tmp_path)), "--output", str(dest)],
         "replay": ["review", "replay", "--ref", sha, "--contract", str(contract), "--case", "reads"],
-        "goldfish": ["goldfish", "pack", "--ref", sha],
     }[command]
     before = h.checkout_state(repo)
     proc = h.lcb_raw(repo, *argv)
