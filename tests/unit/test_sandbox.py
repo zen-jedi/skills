@@ -251,7 +251,7 @@ def _lcb_mentions_are_exact(text: str, repo: Path) -> None:
         body = m.group(1)
         if body.startswith(prefix + " "):
             continue
-        if "lcb.py" in body or re.match(r"(?:triage|scope|verify|guard|goldfish)(?:\s|$)", body):
+        if "lcb.py" in body or re.match(r"(?:triage|scope|verify|guard)(?:\s|$)", body):
             raise AssertionError(f"lcb command without the exact prefix: {body!r} in {text!r}")
 
 

@@ -25,13 +25,9 @@ Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.p
 
 Audit: dynamic imports/registries, queues/outbox/webhooks, feature flags, DI/ownership maps/init order, codegen sources, external package consumers.
 
-## Tier 1 Goldfish Gate (Fail-Closed)
-
-Run `lcb.py --repo . goldfish pack` (writes `<worktree>/.lcb/goldfish_bundle.json`; never by hand; zero parent narrative). Dispatch fresh-context reviewers only interactively with synchronous spawns. Otherwise/on error never wait. Set `Goldfish_Verdict: GOLDFISH_UNAVAILABLE` or `NOT_RUN` (never `"PASS"`).
-
 ## Required Wave Report
 
-`Wave_ID`, `Baseline_Commit`, `Nontest_File_Count`, `Verification_Receipt`, `Prove_Test`, `Quirks_Logged`, `Goldfish_Verdict`.
+`Wave_ID`, `Baseline_Commit`, `Nontest_File_Count`, `Verification_Receipt`, `Prove_Test`, `Quirks_Logged`.
 
 ## Red Flags
 

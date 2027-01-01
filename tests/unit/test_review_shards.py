@@ -71,17 +71,18 @@ FILES = {
 
 def test_map_consumers_work_without_review_cli(tmp_path: Path) -> None:
     repo = _repo(tmp_path, FILES)
-    # Block the CLI in a fresh interpreter, including the deferred import in goldfish pack.
-    pack = """
+    # Block the CLI in a fresh interpreter.
+    probe = """
 import sys
-from argparse import Namespace
 
 sys.modules["lib.review"] = None
-from lib import discovery, findings, goldfish, review_packet
+from lib import discovery, findings, review_packet
+from lib.git_ops import json_emit, repo_root
+from lib.review_map import snapshot_map
 
-raise SystemExit(goldfish._handle_goldfish_pack(Namespace(repo=sys.argv[1], ref="HEAD", pretty=False)))
+json_emit(snapshot_map(repo_root(sys.argv[1]), "HEAD"))
 """
-    result = subprocess.check_output([sys.executable, "-c", pack, str(repo)], cwd=SCRIPTS_DIR)
+    result = subprocess.check_output([sys.executable, "-c", probe, str(repo)], cwd=SCRIPTS_DIR)
     assert json.loads(result) == _start(repo)
 
 

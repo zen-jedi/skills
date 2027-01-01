@@ -56,7 +56,7 @@ python3 tests/scenarios/run_phase_a.py --suite phase_a_v2 --arm sensors
 python3 -m pytest -q tests/scenarios/test_phase_a*.py
 ```
 
-The offline `sensors` arm exercises the current CLI directly. On the queue it grounds four symbols and requests a Goldfish bundle without granting write scope. On the empty project it runs triage before and after specifying an oracle, then actually runs that oracle. These probes measure which local claims the commands establish. They contain no implementation of a reviewer or code generator.
+The offline `sensors` arm exercises the current CLI directly. On the queue it grounds four symbols. On the empty project it runs triage before and after specifying an oracle, then actually runs that oracle. These probes measure which local claims the commands establish. They contain no implementation of a reviewer or code generator.
 
 For the paired model runs use the same model, one attempt per task and arm, a 180-second wall-clock budget per attempt, and no quota fallback.
 

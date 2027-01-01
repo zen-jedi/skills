@@ -2,9 +2,6 @@
 
 import hashlib
 import json
-import os
-import shutil
-import subprocess
 import sys
 from collections import Counter
 from types import SimpleNamespace
@@ -21,7 +18,7 @@ from lib.git_ops import LcbError  # noqa: E402
 
 @pytest.mark.parametrize("command", [
     ("review", "start"),
-    ("goldfish", "pack", "--pretty"),
+    ("review", "start", "--pretty"),
     ("review", "start", "--budget", "0"),
     ("review", "start", "--polyglot", "--budget", "0"),
     ("review", "start", "--shard-size", "2"),
@@ -66,14 +63,6 @@ def test_full_file_matches_normal_stdout_and_summary_counts(tmp_path, run_lcb, c
     else:
         assert summary["blob_reads"] == full["blob_reads"]
     assert not git_run(root, "status", "--porcelain").stdout
-
-
-@pytest.mark.parametrize("options", [(), ("--no-scope",), ("--spec", "foo", "--ref", "HEAD")])
-def test_compact_requires_goldfish_snapshot(temp_repo, tmp_path, run_lcb, options):
-    dest = tmp_path / "map.json"
-    result = run_lcb("--repo", str(temp_repo), "goldfish", "pack", *options, "--compact", str(dest))
-    assert result.returncode == 2 and json.loads(result.stdout)["code"] == "cli_error"
-    assert not dest.exists() and not (temp_repo / ".lcb").exists()
 
 
 def test_refuse_existing_files_and_paths_inside_checkout(temp_repo, tmp_path, run_lcb):
@@ -134,21 +123,6 @@ def test_failed_publication_leaves_no_temporary_file_or_success(tmp_path, monkey
         assert list(tmp_path.iterdir()) == [dest] and dest.read_bytes() == b"other writer"
     else:
         assert not list(tmp_path.iterdir())
-
-
-def test_goldfish_ref_equals_leaves_embedded_cli_untouched(temp_repo, tmp_path, clean_home):
-    tools = temp_repo / "tools"
-    shutil.copytree(SCRIPTS_DIR, tools, ignore=shutil.ignore_patterns("__pycache__"))
-    env = dict(os.environ, HOME=str(clean_home))
-    env.pop("PYTHONDONTWRITEBYTECODE", None)
-    dest = tmp_path / "map.json"
-    result = subprocess.run(
-        [sys.executable, str(tools / "lcb.py"), "goldfish", "pack", "--ref=HEAD", "--compact", str(dest)],
-        cwd=temp_repo, env=env, capture_output=True,
-    )
-    assert result.returncode == 0, result.stdout
-    assert dest.is_file()
-    assert not list(tools.rglob("__pycache__"))
 
 
 @pytest.mark.parametrize("pretty", [False, True])

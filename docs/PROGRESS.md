@@ -13,7 +13,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P0.U10 Count executed tests from a JUnit report
 - [x] P0.U6 Human approval replaces `--allow-public-api`
 - [x] P0.U7 CI mode enforces the policy
-- [x] P0.U8 No false blocks; every deny says what to do next
+- [x] P0.U8 No false blocks; every deny says what to do next (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P0.U11 Scope state survives deletion and replacement
 
 ## Phase 1 (docs/specs/phase-1.md)
@@ -97,7 +97,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P10.U2 Specify `Lane: Plan` in `triage` and `lcb-triage-gate`
 - [x] P10.U3 Phase 9 CLI, approval, seed, and release hardening
 - [x] P10.U4 `weakened_tests.py` precision and pure-AST assumption footprint (`#print axioms`) (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
-- [x] P10.U5 Operationalize `goldfish` and driver-agnostic Statement Alignment verification
+- [x] P10.U5 Operationalize `goldfish` and driver-agnostic Statement Alignment verification (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P10.U6 Independent host `review check` replay and atomic review publication
 - [x] P10.U7 Epistemic provenance on `review_packet` `extra` findings and release receipts
 

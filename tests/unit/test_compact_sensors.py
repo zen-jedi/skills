@@ -164,7 +164,7 @@ def test_triage_dry_run_loads_only_its_command_tree(tmp_path, temp_repo, clean_h
 import sys
 import lcb
 rc = lcb.main(sys.argv[1:])
-unrelated = {"lib.guard", "lib.goldfish", "lib.pack", "lib.review", "lib.project_commands"}
+unrelated = {"lib.guard", "lib.pack", "lib.review", "lib.project_commands"}
 assert not unrelated.intersection(sys.modules), sorted(unrelated.intersection(sys.modules))
 raise SystemExit(rc)
 """

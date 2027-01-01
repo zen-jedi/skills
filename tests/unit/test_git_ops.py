@@ -428,7 +428,6 @@ def test_scripts_stdlib_only_and_manifest_schemas() -> None:
         "ground_result.schema.json",
         "pack_manifest.schema.json",
         "policy.schema.json",
-        "goldfish_bundle.schema.json",
         "run.schema.json",
         "review_finding.schema.json",
         "release_receipt.schema.json",

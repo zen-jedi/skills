@@ -94,7 +94,6 @@ def sensor_probe(task, work, env, lcb):
                 "worker.py:record_read",
                 "worker.py:record_star",
             ],
-            ["goldfish", "pack"],
         ]
         if task == "review"
         else [
