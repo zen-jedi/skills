@@ -65,3 +65,22 @@ def test_followups_cannot_hide_broken_symbols_or_links(tmp_path):
     report = json.loads(run.stdout)
     assert {item["reason"] for item in report["bad_drift"]} == {"symbol_not_found", "missing_target"}
     assert report["bad_links"][0]["source_file"] == "docs/FOLLOWUPS.md"
+
+
+def test_removed_test_helper_does_not_match_a_word_but_removed_code_does(tmp_path):
+    repo = init_git_repo(tmp_path / "repo", files={
+        "README.md": "Use `run` and `price`.\n", "tests/test_x.py": "def run(): pass\n", "pkg/x.py": "def price(): pass\n",
+    })
+
+    def check():
+        git_run(repo, "add", "-A")
+        call = subprocess.run(
+            [sys.executable, str(CHECK), "--diff", "HEAD", "--docs", "README.md", "--check-links"],
+            cwd=repo, capture_output=True, text=True, timeout=60,
+        )
+        return call.returncode, [m["mention"] for m in json.loads(call.stdout)["bad_drift"]]
+
+    (repo / "tests/test_x.py").write_text("def other(): pass\n")
+    assert check() == (0, [])
+    (repo / "pkg/x.py").write_text("def cost(): pass\n")
+    assert check() == (3, ["price"])
