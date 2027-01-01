@@ -236,9 +236,7 @@ python tests/scenarios/r3_controls.py --workdir /tmp/lcb-r3-run --output /tmp/lc
 The driver runs the pinned pytest cases in a clean home. The OpenCode delivery fixture uses
 a loopback server. No model credentials are needed. The output is a single hermetic
 observation. In the work directory, `repo` contains a Git commit with the queue corpus,
-recipe hashes, `journal.json` and `controls.jsonl`. Use that repository for conformance
-preregistration and recording. Register one attempt with the two zero-count gates
-`false_accepts` and `duplicate_integrations`. These controls have no seeded recall denominator.
+recipe hashes, `journal.json` and `controls.jsonl`.
 
 An unavailable replay, a skip or incomplete evidence returns exit 3. Inspect the diagnostic
 and use fresh paths for a retry. The driver preserves existing evidence.
