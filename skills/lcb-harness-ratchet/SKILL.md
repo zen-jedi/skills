@@ -5,7 +5,7 @@ description: Use when turning recurring defects or review misses into lint rules
 
 # LCB Harness Ratchet
 
-**Iron Law:** `NEVER FIX A RECURRING BUG CLASS WITH PROSE ALONE — ADD A NEGATIVE-TESTED SENSOR + >=5% BUDGET HEADROOM + FULL lcb.py verify && guard.`
+**Iron Law:** `NEVER FIX A RECURRING BUG CLASS WITH PROSE ALONE — ADD A NEGATIVE-TESTED SENSOR + >=5% BUDGET HEADROOM + FULL GATES && lcb.py guard.`
 
 Planning only? Defer file inspection.
 
@@ -37,8 +37,8 @@ Ratchet the doc-budget manifest down, keeping **`>=5%` headroom**: `(ceiling - w
 
 ## 4. Verification
 
-Run repo doc-budget, link/reference, type, export-doc, and package/doc test gates via `lcb.py --repo . verify -- <cmd> && lcb.py --repo . guard`. A wrapped command must be in `verify_commands` and skips the empty-oracle check.
+Run repo doc-budget, link/reference, type, export-doc, and package/doc test gates, then `lcb.py --repo . guard`.
 
 ## Red Flags
 
-`"Just add prose to AGENTS.md"`, `"Set budget headroom <5%"`, `"Skip repo doc gates or lcb verify"`.
+`"Just add prose to AGENTS.md"`, `"Set budget headroom <5%"`, `"Skip repo doc gates or lcb guard"`.

@@ -146,7 +146,7 @@ class Repo:
     def later_check(self, mode: str, upper: Path) -> bool:
         """Does `guard` on the finished work tree report anything?"""
         view = [*self.sources("", mode), "--overlay-src", str(upper), "--tmp-overlay", str(self.base)]
-        done = self.shell(mode, view, "python3 /lcb/scripts/lcb.py --repo . guard --mode cli --no-require-verify", timeout=60)
+        done = self.shell(mode, view, "python3 /lcb/scripts/lcb.py --repo . guard --mode cli", timeout=60)
         return done.returncode != 0
 
     # -- what really changed ------------------------------------------------------------------------------------

@@ -212,7 +212,7 @@ def test_two_same_display_names_are_split_by_their_bytes_not_their_display(tmp_p
     ("text", "expected"),
     [
         ("run `lcb.py scope show`", f"run `{PREFIX} scope show`"),
-        ("run `python3 /else/lcb.py verify -- x`", f"run `{PREFIX} verify -- x`"),
+        ("run `python3 /else/lcb.py prove-test -- x`", f"run `{PREFIX} prove-test -- x`"),
         ("release with `scope release`, then `triage` again", f"release with `{PREFIX} scope release`, then `{PREFIX} triage` again"),
         ("see `scope.json` and `verify_commands` and `guarded`", "see `scope.json` and `verify_commands` and `guarded`"),
         ("`git tag -s -m \"lcb-approve <id>\" <tag>`", "`git tag -s -m \"lcb-approve <id>\" <tag>`"),
@@ -626,8 +626,8 @@ def test_lcb_prefix_shell_quotes_paths_that_need_it(monkeypatch: pytest.MonkeyPa
     prefix = sandbox.lcb_prefix()
     assert prefix == "python3 '/opt/lcb tools/scripts/lcb.py' --repo '/srv/my repos/demo'", prefix
     assert shlex.split(prefix) == ["python3", str(exe), "--repo", "/srv/my repos/demo"]
-    hint = sandbox.name_lcb_commands("Next: run `lcb.py verify` before resume.")
-    assert hint == f"Next: run `{prefix} verify` before resume.", hint
+    hint = sandbox.name_lcb_commands("Next: run `lcb.py guard` before resume.")
+    assert hint == f"Next: run `{prefix} guard` before resume.", hint
     assert sandbox.name_lcb_commands(hint) == hint  # idempotent with a quoted prefix
     body = re.findall(r"`([^`]*)`", hint)[0]
     assert shlex.split(body)[:3] == ["python3", str(exe), "--repo"]  # the pasted command parses
@@ -673,17 +673,6 @@ def test_every_spelling_of_a_second_repo_is_refused(tmp_path: Path, run_lcb: Run
     rc, out = _lcb(run_lcb, repo, "triage", "--targets", "src/app.py", "--verification-cmd", "pytest", *extra)
     assert rc == 3 and out.get("code") == "ambiguous_repo", out
     assert not (other / ".lcb").exists() and not (repo / ".lcb").exists()
-
-
-def test_repo_after_double_dash_is_verifys_own(tmp_path: Path, run_lcb: Runner) -> None:
-    sandbox.require_single_repo(["--repo", "/r", "verify", "--", "pytest", "--repo", "x"])
-    sandbox.require_parsed_repo(["--repo", "/r", "verify", "--", "pytest", "--repo", "x"], "/r")
-    sandbox.require_parsed_repo(["verify", "--", "gh", "pr", "checks", "--repo", "o/x"], ".")
-    rc, out = _lcb(run_lcb, _repo(tmp_path), "verify", "--", "true", "--repo", "o/x")
-    assert out.get("code") != "ambiguous_repo", out
-    with pytest.raises(LcbError) as exc:
-        sandbox.require_single_repo(["--repo", "/r", "verify", "--repo=/s", "--", "pytest"])
-    assert exc.value.code == "ambiguous_repo"
 
 
 @pytest.mark.parametrize("sub", ["show", "release", "lock-tests"])

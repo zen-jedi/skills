@@ -9,7 +9,6 @@
     "violations",
     "nontest_count",
     "test_count",
-    "verify_fresh",
     "tree_hash"
   ],
   "properties": {
@@ -74,16 +73,10 @@
       "type": "array",
       "items": { "type": "string" }
     },
-    "verify_fresh": {
-      "type": "boolean"
-    },
     "tree_hash": {
       "type": ["string", "null"]
     },
     "scope_path": {
-      "type": ["string", "null"]
-    },
-    "receipt_path": {
       "type": ["string", "null"]
     },
     "policy_ref": {

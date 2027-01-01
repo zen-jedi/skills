@@ -305,7 +305,7 @@ def test_exit_code_constants() -> None:
 def test_lcb_help_and_exit_codes(run_lcb, temp_repo: Path) -> None:
     help_res = run_lcb("--help")
     assert help_res.returncode == 0
-    for cmd in ("triage", "scope", "verify", "guard", "ground", "prove-test", "validate", "pack"):
+    for cmd in ("triage", "scope", "guard", "ground", "prove-test", "validate", "pack"):
         assert cmd in help_res.stdout
         sub_help = run_lcb(cmd, "--help")
         assert sub_help.returncode == 0
@@ -361,10 +361,10 @@ def test_global_repo_and_pretty_before_and_after_subcommand(temp_repo: Path) -> 
         ns = parser.parse_args(argv)
         assert ns.repo == str(temp_repo)
 
-    # `--repo` after `--` belongs to the wrapped verify command, not lcb.py.
-    ns_verify = parser.parse_args(["verify", "--repo", str(temp_repo), "--", "pytest", "--repo", "/other"])
-    assert ns_verify.repo == str(temp_repo)
-    assert ns_verify.cmd == ["--", "pytest", "--repo", "/other"]
+    # `--repo` after `--` belongs to the wrapped prove-test command, not lcb.py.
+    ns_wrapped = parser.parse_args(["prove-test", "--repo", str(temp_repo), "--test", "t.py", "--", "pytest", "--repo", "/other"])
+    assert ns_wrapped.repo == str(temp_repo)
+    assert ns_wrapped.cmd == ["--", "pytest", "--repo", "/other"]
 
 
 def test_scripts_stdlib_only_and_manifest_schemas() -> None:
@@ -397,7 +397,6 @@ def test_scripts_stdlib_only_and_manifest_schemas() -> None:
 
     expected_schemas = {
         "scope.schema.json",
-        "verify_receipt.schema.json",
         "triage_result.schema.json",
         "guard_result.schema.json",
         "ground_result.schema.json",

@@ -27,7 +27,7 @@ CODEX_HOOK_MODES: dict[str, str] = {
     "Stop": "hook-codex-stop",
 }
 # Fixed arguments of the rendered guard command (encoded exactly once).
-_GUARD_ARGS = "guard --mode {mode} --no-require-verify"
+_GUARD_ARGS = "guard --mode {mode}"
 
 _WRAPPER_DESCRIPTION = "LCB guard hooks"
 _MATCHER = "*"

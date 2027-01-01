@@ -53,12 +53,6 @@ def fresh_report_path(root: Path) -> Generator[Path, None, None]:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def report_args(report: Path) -> list[str]:
-    """`--junitxml=<report>` for `verify`; pytest keeps the last value, so the caller puts it after the
-    command's own options (`with_pytest_flags`) and an earlier one is overridden."""
-    return [f"--junitxml={report}"]
-
-
 def _count_attr(suite: ET.Element, name: str) -> int:
     raw = suite.get(name)
     try:

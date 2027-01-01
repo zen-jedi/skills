@@ -3,7 +3,7 @@
 Status: **unverified**. `pack --target gemini` needs `--allow-unverified` and records `verification_status: "unverified"`.
 
 The `BeforeTool` matcher runs two commands for `write_file`, `replace` and `run_shell_command`.
-Both must allow the call. The first runs `guard --mode pre-commit --no-require-verify` when a
+Both must allow the call. The first runs `guard --mode pre-commit` when a
 scope entry exists. It can refuse a dirty scoped tree before a new tool runs.
 
 The second checks the proposed operation with `guard --mode hook-gemini-pretool`.
@@ -13,7 +13,7 @@ It delegates ambiguous entries to the guard. Only exit 0 and exactly `{}` follow
 newline allow the call. A refusal exits 2 and writes the reason to stderr. Check the tool
 response and the resulting file when diagnosing a refusal. The CLI can still exit 0.
 
-`AfterAgent` runs `guard --mode hook-gemini-stop --no-require-verify` once per turn when the
+`AfterAgent` runs `guard --mode hook-gemini-stop` once per turn when the
 scope entry exists. A clean tree prints `{}`. A violation returns a denial with a retry reason.
 
 This adapter packages `gemini-extension.json` and `./hooks/hooks.json` for Gemini CLI without duplicating `skills/` or CLI logic.

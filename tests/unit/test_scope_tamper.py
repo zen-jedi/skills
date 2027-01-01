@@ -241,17 +241,6 @@ def test_release_without_approval_names_the_recorded_request(tmp_path: Path, run
     assert tampered_id != triaged["approval_request"]["id"], shown
 
 
-def test_verify_refuses_a_symlinked_receipt_before_running(tmp_path: Path, run_lcb: Runner) -> None:
-    repo = _repo(tmp_path)
-    _triage(run_lcb, repo)
-    marker = tmp_path / "ran"
-    (repo / ".lcb" / "verify_receipt.json").symlink_to(repo / "migrations" / "001.sql")
-    rc, out = _lcb(run_lcb, repo, "verify", "--", "touch", str(marker))
-    assert rc != EXIT_OK and out["code"] in ("invalid_path", "verify_command_not_allowed"), out
-    assert not marker.exists()
-    assert (repo / "migrations" / "001.sql").read_text(encoding="utf-8") == "create table t (id int);\n"
-
-
 # --- shell commands that would reach the state -----------------------------------------------------
 
 DENIED = [
@@ -302,7 +291,7 @@ ALLOWED = [
     "tar -xf /tmp/x.tar -C src/sub",
     "timeout 60 python3 -m pytest",
     "bash -c 'python3 -m pytest -q'",
-    "python3 scripts/lcb.py verify --receipt .lcb/verify_receipt.json -- pytest",
+    "python3 scripts/lcb.py prove-test --test tests/test_app.py -- pytest",
 ]
 
 
@@ -325,6 +314,6 @@ def test_shell_reads_and_ordinary_edits_stay_allowed(tmp_path: Path, run_lcb: Ru
 def test_lcb_writes_state_files_only_under_lcb(tmp_path: Path, run_lcb: Runner) -> None:
     repo = _repo(tmp_path)
     before = (repo / ".git" / "config").read_bytes()
-    rc, out = _lcb(run_lcb, repo, "verify", "--receipt", ".git/config", "--", "pytest")
+    rc, out = _lcb(run_lcb, repo, "scope", "lock-tests", "--tests", "tests/**", "--scope", ".git/config")
     assert rc != EXIT_OK and out["code"] == "invalid_path", out
     assert (repo / ".git" / "config").read_bytes() == before

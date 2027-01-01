@@ -73,7 +73,7 @@ def _stop(repo: Path, payload: dict[str, Any] | None = None) -> dict[str, Any]:
     body = {**STOP_PAYLOAD, "cwd": str(repo), **(payload or {})}
     proc = subprocess.run(
         [sys.executable, str(LCB_ENTRYPOINT), "--repo", str(repo), "guard",
-         "--mode", "hook-gemini-stop", "--no-require-verify"],
+         "--mode", "hook-gemini-stop"],
         cwd=repo, input=json.dumps(body), capture_output=True, text=True, env=_env(), check=False,
     )
     assert proc.returncode == 0, (proc.stdout, proc.stderr)  # hook modes never fail the harness
@@ -115,7 +115,7 @@ def test_malformed_payload_denies_with_next_hint(tmp_path: Path) -> None:
     _scope(repo)
     proc = subprocess.run(
         [sys.executable, str(LCB_ENTRYPOINT), "--repo", str(repo), "guard",
-         "--mode", "hook-gemini-stop", "--no-require-verify"],
+         "--mode", "hook-gemini-stop"],
         cwd=repo, input="{not json", capture_output=True, text=True, env=_env(), check=False,
     )
     assert proc.returncode == 0

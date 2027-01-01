@@ -2,10 +2,9 @@
 and 124 (on a squashing file system the second pass accepts the non-0755 `.lcb` lcb just made).
 
 Line 121: git warns and moves on when it cannot open a work-tree directory, so `compute_tree_hash`'s
-untracked list never names anything inside it and the hash silently binds an empty tree there, while
-`verify`'s walk (`unstorable_in_tree`) already refuses the directory with `unstorable_path`. The hash
-now refuses it the same way (same reason code, same per-path text), unless git ignores it; a FIFO git
-never lists is still none of the hash's business (only `verify`'s walk refuses that, P2.U3).
+untracked list never names anything inside it and the hash silently binds an empty tree there, so the hash
+refuses the directory with `unstorable_path`, unless git ignores it; a FIFO git never lists is none of the
+hash's business.
 
 Line 124: `_mkdir_0755` made `.lcb`, `made.st_uid != os.geteuid()` (a squashing NFS/vfat mount) skipped
 the chmod, and the second loop pass accepted the directory without checking its mode. The second pass now
@@ -100,7 +99,7 @@ def test_the_tree_hash_refuses_a_nested_unreadable_directory(tmp_path: Path) -> 
 
 @pytest.mark.skipif(ROOT, reason="root reads a mode-000 directory")
 def test_an_unreadable_directory_git_ignores_does_not_refuse_the_hash(tmp_path: Path) -> None:
-    """The refusal is bounded by git's ignore rules, exactly as `verify`'s walk (`unstorable_in_tree`)."""
+    """The refusal is bounded by git's ignore rules, as CI's walk is."""
     repo = _repo(tmp_path, {".gitignore": "hidden/\n"})
     hidden = repo / "hidden"
     hidden.mkdir()
@@ -113,8 +112,8 @@ def test_an_unreadable_directory_git_ignores_does_not_refuse_the_hash(tmp_path: 
 
 
 def test_a_fifo_git_never_lists_still_does_not_refuse_the_hash(tmp_path: Path) -> None:
-    """Only the unreadable-directory gap is closed: a FIFO git never lists stays between `verify`'s walk
-    (which refuses it) and the hash (which never did, P2.U3 pins that split)."""
+    """Only the unreadable-directory gap is closed: a FIFO git never lists is not the hash's
+    business (P2.U3)."""
     repo = _repo(tmp_path)
     os.mkfifo(repo / "src" / "pipe")
     assert git_ops.compute_tree_hash(repo), "the hash must keep refusing only what git lists"
@@ -123,7 +122,7 @@ def test_a_fifo_git_never_lists_still_does_not_refuse_the_hash(tmp_path: Path) -
 @pytest.mark.skipif(ROOT, reason="root reads a mode-000 directory")
 def test_guard_refuses_an_unreadable_directory_through_the_tree_hash(tmp_path: Path, run_lcb: Runner) -> None:
     """The guard's own hash (here CI without a scope, which hashes the tree for its payload) refuses too,
-    with the same code and paths `verify`'s walk would report."""
+    with the same code and paths CI's walk would report."""
     repo = _repo(tmp_path)
     hidden = repo / "hidden"
     hidden.mkdir()
@@ -408,7 +407,7 @@ def test_an_ordinary_tree_performs_no_walk_or_extra_git_call(
             raise AssertionError("the hash listed gitlinks although git reported no unreadable directory")
         return real_run_git(repo_arg, args, **kwargs)
 
-    monkeypatch.setattr(git_ops, "_walk_work_tree", boom)
+    monkeypatch.setattr(os, "walk", boom)
     monkeypatch.setattr(git_ops, "run_git", no_gitlink_listing)
     assert git_ops.compute_tree_hash(repo)
 
@@ -471,7 +470,7 @@ def test_a_warning_that_parses_to_nothing_refuses_generically(
 
 @pytest.mark.skipif(ROOT, reason="root reads a mode-000 directory")
 def test_the_unreadable_directory_wording_is_used_for_warned_paths(tmp_path: Path) -> None:
-    """Finding 5: a path from git's warning gets the unreadable-directory text (the same one `verify` uses
+    """Finding 5: a path from git's warning gets the unreadable-directory text (the same one CI uses
     for a directory its walk cannot read), never the 'not a regular file' FIFO text."""
     repo = _repo(tmp_path)
     hidden = _unreadable(repo, "hidden")

@@ -52,13 +52,16 @@ def test_verify_tag_pins_the_git_dirs_of_a_plain_repo(tmp_path: Path, monkeypatc
     assert env.get("GIT_WORK_TREE") == str(repo)
 
 
-# FOLLOWUPS 118: `verify` must drop `GIT_NO_REPLACE_OBJECTS` from the command's environment, as `ci_commands` does.
-def test_verify_commands_do_not_get_git_no_replace_objects(tmp_path: Path, run_lcb: Runner) -> None:
-    repo = _repo(tmp_path)
+# FOLLOWUPS 118: `ci_commands` must not get `GIT_NO_REPLACE_OBJECTS`.
+def test_ci_commands_do_not_get_git_no_replace_objects(tmp_path: Path, run_lcb: Runner) -> None:
     out_file = tmp_path / "env.txt"
     code = f"import os; open({str(out_file)!r}, 'w').write(os.environ.get('GIT_NO_REPLACE_OBJECTS', '<unset>'))"
+    policy = {"schema_version": "1.0", "verify_commands": [], "ci_commands": [[sys.executable, "-c", code]],
+              "protected_paths": [], "locked_tests": [], "approvers": []}
+    repo = init_git_repo(tmp_path / "repo", files={".lcb-policy.json": json.dumps(policy) + "\n"})
+    base = git_run(repo, "rev-parse", "HEAD").stdout.strip()
     env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}
-    rc, out = _lcb(run_lcb, repo, "verify", "--", sys.executable, "-c", code, env=env, clean_env=False)
+    rc, out = _lcb(run_lcb, repo, "guard", "--mode", "ci", "--base-ref", base, "--run-verify", env=env, clean_env=False)
     assert rc == 0, out
     assert out_file.read_text(encoding="utf-8") == "<unset>"
 
@@ -95,7 +98,7 @@ def test_tsc_does_not_get_the_crash_hook_env(run_lcb: Runner, tmp_path: Path) ->
     mock_tsc.chmod(mock_tsc.stat().st_mode | 0o111)
     res = run_lcb(
         "--repo", str(repo), "ground", "--citations", "src/index.ts:alphaVal", "--tsc",
-        env={"LCB_CRASH_AT": "verify-before-receipt", "LCB_TEST_HOOKS": "1"},
+        env={"LCB_CRASH_AT": "run-before-publish", "LCB_TEST_HOOKS": "1"},
     )
     assert res.returncode == 0, res.stdout + res.stderr
     assert tsc_log.read_text(encoding="utf-8").strip() == "0"
@@ -107,7 +110,7 @@ def test_ssh_keygen_does_not_get_the_crash_hook_env(
     repo = init_git_repo(tmp_path / "repo", initial_commit=False)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(clean_home))
-    monkeypatch.setenv("LCB_CRASH_AT", "verify-before-receipt")
+    monkeypatch.setenv("LCB_CRASH_AT", "run-before-publish")
     monkeypatch.setenv("LCB_TEST_HOOKS", "1")
     approver, signing = tmp_path / "approver", tmp_path / "signing"
     for key in (approver, signing):
@@ -129,7 +132,7 @@ def test_ssh_add_does_not_get_the_crash_hook_env(
     repo = init_git_repo(tmp_path / "repo", initial_commit=False)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(clean_home))
-    monkeypatch.setenv("LCB_CRASH_AT", "verify-before-receipt")
+    monkeypatch.setenv("LCB_CRASH_AT", "run-before-publish")
     monkeypatch.setenv("LCB_TEST_HOOKS", "1")
     key = tmp_path / "approver"
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "approver", "-f", str(key)], check=True)
@@ -149,7 +152,7 @@ def test_ssh_add_does_not_get_the_crash_hook_env(
 def test_verify_tag_does_not_get_the_crash_hook_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = _repo(tmp_path)
     seen = _spy(monkeypatch, approval, fake=True)
-    monkeypatch.setenv("LCB_CRASH_AT", "verify-before-receipt")
+    monkeypatch.setenv("LCB_CRASH_AT", "run-before-publish")
     monkeypatch.setenv("LCB_TEST_HOOKS", "1")
     with pytest.raises(LcbError):
         approval._verify_signature(repo, "0" * 40, ["h@x ssh-ed25519 AAAA"], "t", "id")

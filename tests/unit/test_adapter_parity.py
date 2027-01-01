@@ -313,13 +313,11 @@ def test_opencode_plugin_runtime_unit_and_real_lcb_e2e(tmp_path: Path) -> None:
     )
 
     plugin_uri = (REPO_ROOT / "adapters" / "opencode" / "index.mjs").as_uri()
-    real_lcb_py = REPO_ROOT / "scripts" / "lcb.py"
     node_script = tmp_path / "verify_opencode_plugin.mjs"
     node_script.write_text(
         f"""
 import assert from "node:assert/strict";
-import {{ execFileSync }} from "node:child_process";
-import {{ writeFileSync }} from "node:fs";
+import {{ unlinkSync, writeFileSync }} from "node:fs";
 import {{ join }} from "node:path";
 
 const mod = await import({json.dumps(plugin_uri)});
@@ -434,11 +432,12 @@ await assert.rejects(
 );
 
 writeFileSync(join(repoRoot, "src", "app.py"), "def val():\\n    return 9\\n");
+writeFileSync(join(repoRoot, "stray.txt"), "outside the scope\\n");
 await realHooks.event({{ event: {{ type: "session.idle", properties: {{ sessionID: "s2" }} }} }});
 assert.equal(realPrompts.length, 1);
-assert.match(realPrompts[0].body.parts[0].text, /stale_or_missing_verify_receipt/);
+assert.match(realPrompts[0].body.parts[0].text, /out_of_scope/);
 
-execFileSync({json.dumps(sys.executable)}, [{json.dumps(str(real_lcb_py))}, "--repo", repoRoot, "verify", "--", {json.dumps(sys.executable)}, "-c", "pass"]);
+unlinkSync(join(repoRoot, "stray.txt"));
 await realHooks.event({{ event: {{ type: "session.idle", properties: {{ sessionID: "s2" }} }} }});
 assert.equal(realPrompts.length, 1);
 """,
@@ -515,6 +514,8 @@ def test_opencode_251_plugin_runtime_unit_and_real_lcb_e2e(tmp_path: Path) -> No
     node_script.write_text(
         f"""
 import assert from "node:assert/strict";
+import {{ writeFileSync }} from "node:fs";
+import {{ join }} from "node:path";
 
 const mod = await import({json.dumps(plugin_uri)});
 assert.deepEqual(Object.keys(mod), ["default"]);
@@ -565,10 +566,11 @@ await assert.rejects(
   /allowed_paths/
 );
 
-// Stop route: blocked with a stale/missing verify receipt, then continuation-suppressed.
+// Stop route: blocked on an out-of-scope file, then continuation-suppressed.
+writeFileSync(join(repoRoot, "stray.txt"), "outside the scope\\n");
 await idleCb({{ sessionID: "s1", background: [] }});
 assert.equal(prompts.length, 1);
-assert.match(prompts[0].text, /stale_or_missing_verify_receipt|out_of_scope/);
+assert.match(prompts[0].text, /out_of_scope/);
 assert.equal(prompts[0].sessionID, "s1");
 // second idle with continuationActive=true lets the stop through (no new prompt)
 await idleCb({{ sessionID: "s1", background: [] }});

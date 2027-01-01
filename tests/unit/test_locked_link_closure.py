@@ -474,7 +474,7 @@ def test_local_guard_uses_the_scope_base_not_the_override(tmp_path: Path) -> Non
     os.remove(repo / LINK)
     os.symlink("../src/a.py", repo / LINK)  # restore the working tree to the scope base's link
     _write(repo, "src/a.py", TRIVIAL)  # an uncommitted edit of the target the scope base reaches
-    rc, out = _run(repo, "guard", "--base-ref", head, "--no-require-verify")
+    rc, out = _run(repo, "guard", "--base-ref", head)
     assert rc == 3, out
     hits = [v for v in out["violations"] if v.get("via") == LINK]
     assert hits and hits[0]["path"] == "src/a.py", out
@@ -534,7 +534,7 @@ def test_a_range_base_ref_still_reports_via(tmp_path: Path) -> None:
     _write(repo, "suite/cases.py", TRIVIAL)
     head = _commit(repo, "cut the target")
     _scope(repo, f"{base}..{head}", pinned=False)
-    rc, out = _run(repo, "guard", "--no-require-verify")
+    rc, out = _run(repo, "guard")
     assert rc == 3, out
     hits = [v for v in out["violations"] if v.get("via") == LINK]
     assert hits and hits[0]["path"] == "suite/cases.py", out
@@ -581,14 +581,14 @@ def test_no_locked_tests_and_a_multi_root_head_base_do_not_exit_2(tmp_path: Path
     _git(repo, "commit", "-q", "--allow-empty", "-m", "orphan root")
     _git(repo, "checkout", "-q", "main")
     _git(repo, "merge", "-q", "--allow-unrelated-histories", "--no-ff", "-m", "two roots", "orphan")
-    rc, out = _run(repo, "guard", "--base-ref", "HEAD", "--no-require-verify")
+    rc, out = _run(repo, "guard", "--base-ref", "HEAD")
     assert rc != 2, out  # origin/main: no invalid_base_ref, whatever else it reports
 
 
 def test_no_locked_tests_and_an_unresolvable_range_side_do_not_exit_2(tmp_path: Path) -> None:
     """A scope base_ref range with an unresolvable side: no locked tests, so no base resolution."""
     repo = _no_lock_repo(tmp_path, "no-such-ref..HEAD")
-    rc, out = _run(repo, "guard", "--base-ref", "HEAD", "--no-require-verify")
+    rc, out = _run(repo, "guard", "--base-ref", "HEAD")
     assert rc != 2, out
 
 
@@ -629,7 +629,7 @@ def test_no_locked_tests_and_an_unresolvable_scope_base_do_not_exit_2(tmp_path: 
     _write(repo, "src/app.py", "def f():\n    return 2\n")
     _commit(repo, "change")
     _scope(repo, "gone-branch", pinned=False, locked=[])
-    rc, out = _run(repo, "guard", "--base-ref", "HEAD", "--no-require-verify")
+    rc, out = _run(repo, "guard", "--base-ref", "HEAD")
     assert rc != 2, out  # origin/main: the override resolves, so no invalid_base_ref
 
 
@@ -650,7 +650,7 @@ def _locked_no_symlink_repo(tmp_path: Path, base_ref: str) -> Path:
 def test_an_unresolvable_scope_base_with_locked_tests_falls_back(tmp_path: Path, base_ref: str) -> None:
     """A scope base that no longer resolves falls back to the audit base, not exit 2 (origin/main)."""
     repo = _locked_no_symlink_repo(tmp_path, base_ref)
-    rc, out = _run(repo, "guard", "--base-ref", "HEAD", "--no-require-verify")
+    rc, out = _run(repo, "guard", "--base-ref", "HEAD")
     assert rc != 2, out  # origin/main: no invalid_base_ref from the closure's base read
     assert not [v for v in out.get("violations", []) if v.get("code") == "invalid_base_ref"], out
 
@@ -662,7 +662,7 @@ def test_an_unresolvable_scope_base_still_reports_a_locked_edit(
     """With the fallback base, an uncommitted edit of the locked file is still `locked_test_modified`."""
     repo = _locked_no_symlink_repo(tmp_path, base_ref)
     _write(repo, LINK, TRIVIAL)  # an uncommitted edit of the locked test itself
-    rc, out = _run(repo, "guard", "--base-ref", "HEAD", "--no-require-verify")
+    rc, out = _run(repo, "guard", "--base-ref", "HEAD")
     assert rc == 3, out
     codes = {v.get("code") for v in out["violations"]}
     assert "locked_test_modified" in codes, out

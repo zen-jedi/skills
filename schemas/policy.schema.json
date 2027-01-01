@@ -18,7 +18,7 @@
       "const": "1.0"
     },
     "verify_commands": {
-      "description": "argv prefixes accepted by `verify --` and `triage --verification-cmd`.",
+      "description": "argv prefixes accepted by `triage --verification-cmd` and `prove-test --`.",
       "$ref": "#/$defs/argvList"
     },
     "ci_commands": {

@@ -99,7 +99,6 @@ def sensor_probe(task, work, env, lcb):
         else [
             ["triage", "--targets", "records.py", "--dry-run"],
             ["triage", "--targets", "records.py", "--verification-cmd", "python3 -m unittest discover"],
-            ["verify", "--", "python3", "-m", "unittest", "discover"],
         ]
     )
     observations = []
@@ -110,16 +109,10 @@ def sensor_probe(task, work, env, lcb):
         if timed_out or not out.strip():
             raise RuntimeError(f"LCB probe {args[0]} produced no JSON: {err[:150]}")
         data = json.loads(out)
-        fields = ("ok", "code", "lane", "stop_criteria_triggered", "passed", "tests_executed")
+        fields = ("ok", "code", "lane", "stop_criteria_triggered")
         row = {"argv": args, "exit": code, **{k: data[k] for k in fields if k in data}}
         if "citations" in data:
             row["grounded"] = sum(c["exists"] for c in data["citations"])
-        if args[0] == "verify":
-            receipt = work / ".lcb" / "verify_receipt.json"
-            if receipt.exists():
-                receipt_data = json.loads(receipt.read_text())
-                row["tests_executed"] = receipt_data.get("tests_executed")
-                row["runner_output"] = receipt_data.get("output_tail", "").strip()
         observations.append(row)
     return observations
 

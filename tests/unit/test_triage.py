@@ -938,7 +938,7 @@ def test_guard_and_pretool_hook_refuse_a_literal_entry_s_class_sibling(tmp_path:
     assert scope["literal_paths"] == ["app/users/[id]/page.tsx", "src/what?.ts"], scope
     for rel in ("app/users/i/page.tsx", "src/whatX.ts"):
         (repo / rel).write_text("changed\n", encoding="utf-8")
-        guard = run_lcb("--repo", str(repo), "guard", "--mode", "cli", "--no-require-verify")
+        guard = run_lcb("--repo", str(repo), "guard", "--mode", "cli")
         out = json.loads(guard.stdout)
         assert ("out_of_scope", rel) in [(v["code"], v.get("path")) for v in out.get("violations", [])], (rel, out)
         payload = json.dumps({"cwd": str(repo), "tool_name": "Write", "tool_input": {"file_path": rel, "content": "x"}})
@@ -988,7 +988,7 @@ def test_directory_and_glob_targets_write_no_literal_paths(
     # The target's files stay admitted: guard reports no out_of_scope and the pretool hook allows them.
     covered = ["app/users/i/page.tsx"] if target == "app/users/[id]/*.tsx" else ["src/a.py", "src/b.py"]
     (repo / covered[0]).write_text("changed = 1\n", encoding="utf-8")
-    guard = run_lcb("--repo", str(repo), "guard", "--mode", "cli", "--no-require-verify")
+    guard = run_lcb("--repo", str(repo), "guard", "--mode", "cli")
     out = json.loads(guard.stdout)
     assert ("out_of_scope", covered[0]) not in [(v["code"], v.get("path")) for v in out.get("violations", [])], out
     admitted = covered

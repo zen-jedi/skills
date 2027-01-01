@@ -62,7 +62,7 @@ OWN_GIT_DIR_COMMANDS = (*SAFE_CONFIG_COMMANDS, "sandbox-profile")
 # Characters an lcb path may contain: anything else would need shell quoting (and then never match the
 # excluded prefix) or is a wildcard in the `excludedCommands` pattern itself.
 _SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9_./@+,:=%-]+$")
-_SUBCOMMANDS = "triage|scope|verify|guard|hook|ground|pack|validate|sandbox-profile|project"
+_SUBCOMMANDS = "triage|scope|guard|hook|ground|pack|validate|sandbox-profile|project"
 # A backticked lcb command: `lcb.py [--repo X] ...`, `<python> <path>/lcb.py [--repo X] ...`, or a bare
 # `<subcommand> ...`.
 _LCB_CMD_RE = re.compile(
@@ -106,22 +106,8 @@ def name_lcb_commands(text: str) -> str:
     return _LCB_CMD_RE.sub(lambda _m: f"`{prefix} ", text).replace(f"`{prefix} `", f"`{prefix}`")
 
 
-def _lcb_options(argv: list[str]) -> list[str]:
-    """argv up to `verify`'s `--`, after which its own command follows; all of it for every other command.
-
-    A `--` elsewhere (`scope -- release --repo X`) is not an end of options: Python 3.13+ argparse strips it
-    in front of a nested subcommand and still parses what follows.
-    """
-    if "--" in argv:
-        cut = argv.index("--")
-        if "verify" in argv[:cut]:
-            return argv[:cut]
-    return argv
-
-
 def _first_repo_value(argv: list[str]) -> str | None:
-    """The value of the first repository option in lcb's own options, or None when there is none."""
-    argv = _lcb_options(argv)
+    """The value of the first repository option, or None when there is none."""
     for i, arg in enumerate(argv):
         if _REPO_OPTION_RE.match(arg):
             if "=" in arg:
@@ -152,7 +138,7 @@ def require_single_repo(argv: list[str]) -> None:
     The excluded commands pin `--repo <root>` before the subcommand; argparse keeps the last `--repo`, so a
     second one appended after the pattern's `*` would move an unsandboxed run to another repository.
     """
-    repos = [a for a in _lcb_options(argv) if _REPO_OPTION_RE.match(a)]
+    repos = [a for a in argv if _REPO_OPTION_RE.match(a)]
     if len(repos) > 1:
         raise _refuse(
             f"The repository is named {len(repos)} times ({', '.join(repos)}); lcb takes exactly one --repo. "
@@ -628,8 +614,8 @@ def _refuse_lcb_mode(root: Path, lcb_dir: Path, mode: int | None, made: os.stat_
         # accepting a non-0755 `.lcb` it finds already there.
         pass
     return _refuse(
-        f"lcb created {lcb_dir} but could not give it mode 0755 (it is {shown}), so a sandboxed `verify` might "
-        "not be able to use it. Next: a human checks the file system (ACLs, mount options), sets the directory "
+        f"lcb created {lcb_dir} but could not give it mode 0755 (it is {shown}), so a sandboxed `prove-test` "
+        "might not be able to use it. Next: a human checks the file system (ACLs, mount options), sets the directory "
         "to 0755 or removes it, then run `sandbox-profile --harness claude` again.",
         "invalid_path",
         path=".lcb",
@@ -653,7 +639,7 @@ def _ensure_lcb_dir(root: Path) -> None:
     """Create a missing `<repo>/.lcb` empty (0755); leave a real directory alone; refuse anything else.
 
     While `.lcb/` is missing, Claude Code's sandbox mounts an empty read-only directory there (its denied
-    `.lcb/scope.json` lives under it), so a sandboxed `verify` could not write its receipt before `triage`.
+    `.lcb/scope.json` lives under it), so a sandboxed `prove-test` could not write its receipt before `triage`.
     Checked with `lstat` only: a symlink is never followed. `os.mkdir` creates nothing through a planted link,
     and if something appears between the check and the mkdir it is checked again the same way. The new
     directory is created under umask 022 and set to 0755 through an `O_NOFOLLOW` descriptor, only when that

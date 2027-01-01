@@ -410,7 +410,6 @@ _STOP_NEXT = {
     "with them listed",
     "locked_test_modified": "restore locked tests (`git checkout <locked base> -- <path>`) and fix the code instead",
     "dirty_working_tree": "commit or revert uncommitted changes before pushing",
-    "stale_or_missing_verify_receipt": "re-run `lcb.py verify -- <scope verification_cmd>` after your last edit",
 }
 
 

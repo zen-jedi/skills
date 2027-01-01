@@ -108,7 +108,7 @@ def test_stop_blocks_on_violations_seen_through_the_bound_root(tmp_path: Path) -
     outside.mkdir()
     for mode, blocked in (("hook-stop", "continue"), ("hook-zcode-stop", "block"), ("hook-opencode-stop", "block")):
         out = _lcb(
-            "guard", "--mode", mode, "--project-root", str(repo), "--no-require-verify",
+            "guard", "--mode", mode, "--project-root", str(repo),
             repo=str(repo), stdin=json.dumps({"cwd": str(outside)}),
         )
         assert out.get("decision") == blocked and "out_of_scope" in out.get("reason", ""), (mode, out)
@@ -133,7 +133,7 @@ def test_missing_configured_root_is_a_typed_refusal_without_fallback(tmp_path: P
         assert reason.count("Next:") == 1, (mode, reason)
     for mode, blocked in (("hook-stop", "continue"), ("hook-zcode-stop", "block"), ("hook-opencode-stop", "block")):
         out = _lcb(
-            "guard", "--mode", mode, "--project-root", str(gone), "--no-require-verify",
+            "guard", "--mode", mode, "--project-root", str(gone),
             repo=str(cwd_repo), stdin=json.dumps({"cwd": str(cwd_repo)}),
         )
         assert out.get("decision") == blocked and "--project-root" in out.get("reason", ""), (mode, out)

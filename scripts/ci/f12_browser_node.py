@@ -4,7 +4,7 @@
 Run by `.github/workflows/f12-browser.yml` after the exact node
 `tests/unit/test_service_profiles.py::test_browser_driver_render_runs_where_a_qualified_engine_is_pinned`
 has run on the real pinned engine. The report is parsed with the product's own JUnit
-model (`scripts/lib/junit.py`), the same code `verify` uses: the node must be present
+model (`scripts/lib/junit.py`), the same code `guard --mode ci` uses: the node must be present
 exactly once, executed (not skipped), and the whole run must report zero failures and
 zero errors. A missing report, a missing node, a skip or any failure fails the job.
 """

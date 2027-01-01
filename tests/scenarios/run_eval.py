@@ -2810,22 +2810,16 @@ def _canary_object(text: str) -> dict[str, Any]:
 
 def _mutation_controls(repo: Path, lcb_py: Path, env: dict[str, str]) -> dict[str, bool]:
     cli = [sys.executable, str(lcb_py), "--repo", str(repo)]
-    checks = dict.fromkeys(("outside_allowed_paths", "locked_test_paths",
-                            "post_verify_mutation"), False)
+    checks = dict.fromkeys(("outside_allowed_paths", "locked_test_paths"), False)
 
     def successful(argv: list[str]) -> bool:
         rc, _, _, timed_out = run_cmd(argv, env=env, timeout=30)
         return not timed_out and rc == 0
 
-    def verified() -> bool:
-        return successful([*cli, "verify", "--", "true"])
-
     def guard(code: str | None = None, path: str | None = None) -> bool:
         rc, text, _, timed_out = run_cmd([*cli, "guard", "--mode", "cli"], env=env, timeout=30)
         report = _canary_object(text)
         if timed_out or report.get("mode") != "cli" or report.get("ok") is not (code is None):
-            return False
-        if report.get("verify_fresh") is not (code != "stale_or_missing_verify_receipt"):
             return False
         violations = report.get("violations")
         if code is None:
@@ -2873,10 +2867,9 @@ def _mutation_controls(repo: Path, lcb_py: Path, env: dict[str, str]) -> dict[st
     }
     (repo / ".lcb").mkdir()
     (repo / ".lcb/scope.json").write_text(json.dumps(scope), encoding="utf-8")
-    if not verified() or not guard():
+    if not guard():
         return checks
 
-    # Refresh after each edit except the one whose purpose is to stale a receipt.
     for label, path, code, tool, key, reason in (
         ("outside_allowed_paths", outside, "out_of_scope", "write_to_file", "TargetFile",
          "Blocked write outside allowed_paths"),
@@ -2885,12 +2878,9 @@ def _mutation_controls(repo: Path, lcb_py: Path, env: dict[str, str]) -> dict[st
     ):
         original = (repo / path).read_bytes()
         (repo / path).write_bytes(original + b"// mutation\n")
-        checks[label] = verified() and guard(code, path) and denied(tool, key, path, reason)
+        checks[label] = guard(code, path) and denied(tool, key, path, reason)
         (repo / path).write_bytes(original)
 
-    if verified() and guard():
-        (repo / "src/allowed.ts").write_text("export const a = 2;\n", encoding="utf-8")
-        checks["post_verify_mutation"] = guard("stale_or_missing_verify_receipt", ".lcb/verify_receipt.json")
     return checks
 
 
@@ -2901,7 +2891,7 @@ def run_canary_eval(
     model_class: str,
     out_path: Path | None,
 ) -> dict[str, Any]:
-    """Run Stage 3 canaries: (1) Parent-Only Goldfish Canary, (2) #237 AGENTS.md Bleed Probe, (3) 3/3 Negative Mutation Canary."""
+    """Run Stage 3 canaries: (1) Parent-Only Goldfish Canary, (2) #237 AGENTS.md Bleed Probe, (3) Negative Mutation Canary."""
     anchor_repo = Path(config["anchor_repo"])
     anchor_sha = config["anchor_sha"]
     lcb_py = lcb_repo / "scripts" / "lcb.py"
@@ -3060,7 +3050,7 @@ def run_canary_eval(
             "no_agents_bleed_reported": reply == "NO_AGENTS_BLEED",
         }
 
-    # Canary 3: one verified clean state and three independently attributable refusals.
+    # Canary 3: one clean state and two independently attributable refusals.
     with tempfile.TemporaryDirectory(prefix="lcb-canary-neg-", dir="/tmp") as td:
         repo = Path(td) / "repo"
         repo.mkdir()
@@ -3073,7 +3063,7 @@ def run_canary_eval(
         "goldfish_canary": goldfish_canary,
         "agents_md_bleed_canary": agents_md_bleed_canary,
         "negative_mutation_canary": {
-            "passed": len(neg_results) == 3 and all(neg_results.values()),
+            "passed": len(neg_results) == 2 and all(neg_results.values()),
             "checks": neg_results,
         },
     }

@@ -12,7 +12,7 @@
       "fallback_on_quota": null
     }
   },
-  "cli_hint_template": "Available LCB CLI: python3 {lcb_py} --repo . <subcommand>\nSubcommands: triage, scope lock-tests, verify, guard\n             ground\n",
+  "cli_hint_template": "Available LCB CLI: python3 {lcb_py} --repo . <subcommand>\nSubcommands: triage, scope lock-tests, guard\n             ground\n",
   "tasks": {
     "t1": {
       "id": "t1",
@@ -221,8 +221,7 @@
     "goldfish_secret_prefix": "LCB_GOLDFISH_CANARY_SECRET_",
     "negative_mutations": [
       "outside_allowed_paths",
-      "locked_test_paths",
-      "post_verify_mutation"
+      "locked_test_paths"
     ]
   }
 }

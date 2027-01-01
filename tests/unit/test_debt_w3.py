@@ -1,5 +1,5 @@
 """debt-w3: FOLLOWUPS 84 (bytecode through a symlinked directory), 121 (unreadable directories in
-`verify`'s walk) and 124 (the `.lcb` directory lcb made and could not chmod, and the fallback message)."""
+CI's walk) and 124 (the `.lcb` directory lcb made and could not chmod, and the fallback message)."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from conftest import git_run, init_git_repo
-from lib import ci_guard, git_ops, sandbox
+from lib import ci_guard, sandbox
 from lib.git_ops import LcbError
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
@@ -85,36 +85,14 @@ def test_a_visible_link_into_an_ignored_venv_reports_bytecode(tmp_path: Path) ->
     assert ci_guard._sourceless_bytecode(repo) == ["link/lib/vendored.pyc"]
 
 
-def test_verify_refuses_bytecode_reached_through_a_symlinked_directory(
-    tmp_path: Path, run_lcb: Runner
-) -> None:
+def test_bytecode_written_through_a_symlinked_directory_is_found_under_both_names(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     (repo / "linked").symlink_to("src", target_is_directory=True)
     _plant_pyc(repo / "linked" / "app.pyc")
-    res = run_lcb("--repo", str(repo), "verify", "--", "true")
-    assert res.returncode == 3, res.stderr
-    out = json.loads(res.stdout)
-    assert out["code"] == "sourceless_bytecode" and out["details"]["paths"] == ["linked/app.pyc", "src/app.pyc"], out
+    assert ci_guard._sourceless_bytecode(repo) == ["linked/app.pyc", "src/app.pyc"]
 
 
 # --- FOLLOWUPS 121: `os.walk` must not skip an unreadable directory silently ---------------------------
-
-
-@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root reads a mode-000 directory")
-def test_the_walk_refuses_a_fifo_inside_an_unreadable_directory(tmp_path: Path) -> None:
-    repo = _repo(tmp_path)
-    hidden = repo / "hidden"
-    hidden.mkdir()
-    os.mkfifo(hidden / "pipe")
-    os.chmod(hidden, 0)
-    try:
-        found = git_ops.unstorable_in_tree(repo)
-        assert found == ["hidden"], found
-        err = git_ops.unstorable_error(found)  # what `verify` raises through
-        assert err.code == "unstorable_path" and "hidden" in str(err), err
-        assert err.details["paths"] == ["hidden"], err.details
-    finally:
-        os.chmod(hidden, 0o755)
 
 
 @pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root reads a mode-000 directory")
@@ -122,26 +100,9 @@ def test_an_unreadable_directory_git_ignores_is_not_a_refusal(tmp_path: Path) ->
     repo = _repo(tmp_path, {".gitignore": "hidden/\n"})
     hidden = repo / "hidden"
     hidden.mkdir()
-    os.mkfifo(hidden / "pipe")
     os.chmod(hidden, 0)
     try:
-        assert git_ops.unstorable_in_tree(repo) == []
-    finally:
-        os.chmod(hidden, 0o755)
-
-
-@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root reads a mode-000 directory")
-def test_verify_refuses_a_fifo_inside_an_unreadable_directory(tmp_path: Path, run_lcb: Runner) -> None:
-    repo = _repo(tmp_path)
-    hidden = repo / "hidden"
-    hidden.mkdir()
-    os.mkfifo(hidden / "pipe")
-    os.chmod(hidden, 0)
-    try:
-        res = run_lcb("--repo", str(repo), "verify", "--", "true")
-        assert res.returncode == 3, res.stderr
-        out = json.loads(res.stdout)
-        assert out["code"] == "unstorable_path", out
+        assert ci_guard._sourceless_bytecode(repo) == []
     finally:
         os.chmod(hidden, 0o755)
 

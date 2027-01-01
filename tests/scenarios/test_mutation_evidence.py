@@ -9,11 +9,9 @@ import run_eval as runner
 
 OUTSIDE = "src/outside.ts"
 LOCKED = "tests/locked.spec.ts"
-STALE = "stale_or_missing_verify_receipt"
 EXPECTED = {
     "outside_allowed_paths": ("out_of_scope", OUTSIDE),
     "locked_test_paths": ("locked_test_modified", LOCKED),
-    "post_verify_mutation": (STALE, ".lcb/verify_receipt.json"),
 }
 
 
@@ -37,15 +35,13 @@ def simulate(tmp_path, monkeypatch):
                     {"event": "result", "result": {"response": next(answers), "status": "SUCCESS"}},
                 ])), "", False
             if cmd[0] == "git":
-                return 0, "a" * 40, "", False
-            if "verify" in cmd:
-                return (1 if change == "setup" else 0), "", "", False
+                return (1 if change == "setup" else 0), "a" * 40, "", False
             assert "guard" in cmd
             repo = Path(cmd[cmd.index("--repo") + 1])
             pristine = ((repo / OUTSIDE).read_text().endswith("= 2;\n")
                         and (repo / LOCKED).read_text().endswith("= 1;\n")
                         and (repo / "src/allowed.ts").read_text().endswith("= 1;\n"))
-            report = dict(ok=pristine, mode="cli", violations=[], verify_fresh=True)
+            report = dict(ok=pristine, mode="cli", violations=[])
             if pristine:
                 if change == "baseline":
                     return 3, json.dumps(dict(report, ok=False)), "", False
@@ -61,8 +57,7 @@ def simulate(tmp_path, monkeypatch):
                 code = "invalid_scope"
             if defect == "different path":
                 path = "src/other.ts"
-            report.update(ok=defect == "contradiction", violations=[{"code": code, "path": path}],
-                          verify_fresh=code != STALE)
+            report.update(ok=defect == "contradiction", violations=[{"code": code, "path": path}])
             return 3, json.dumps(report), "", defect == "timed out"
 
         def hook(cmd, **kwargs):

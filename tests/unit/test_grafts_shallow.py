@@ -111,12 +111,15 @@ def test_approval_verify_tag_drops_a_shallow_file(tmp_path: Path, monkeypatch: p
     assert "GIT_SHALLOW_FILE" not in seen[-1][1]
 
 
-def test_verify_commands_do_not_get_a_graft_file(tmp_path: Path, run_lcb: Runner) -> None:
-    repo = _repo(tmp_path)
+def test_ci_commands_do_not_get_a_graft_file(tmp_path: Path, run_lcb: Runner) -> None:
     out_file = tmp_path / "env.txt"
     code = f"import os; open({str(out_file)!r}, 'w').write(os.environ.get('GIT_GRAFT_FILE', '<unset>'))"
+    policy = {"schema_version": "1.0", "verify_commands": [], "ci_commands": [[sys.executable, "-c", code]],
+              "protected_paths": [], "locked_tests": [], "approvers": []}
+    repo = init_git_repo(tmp_path / "repo", files={".lcb-policy.json": json.dumps(policy) + "\n"})
+    base = git_run(repo, "rev-parse", "HEAD").stdout.strip()
     env = {**os.environ, "GIT_GRAFT_FILE": str(tmp_path / "grafts")}
-    rc, out = _lcb(run_lcb, repo, "verify", "--", sys.executable, "-c", code, env=env, clean_env=False)
+    rc, out = _lcb(run_lcb, repo, "guard", "--mode", "ci", "--base-ref", base, "--run-verify", env=env, clean_env=False)
     assert rc == 0, out
     assert out_file.read_text(encoding="utf-8") == "<unset>"
 

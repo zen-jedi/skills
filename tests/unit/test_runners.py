@@ -22,7 +22,7 @@ from _pytest.pathlib import fnmatch_ex
 from _pytest.python import PyCollector
 
 from conftest import git_run, init_git_repo
-from lib.guard import _pycache_argv
+from lib.ci_guard import _pycache_argv
 from lib.junit import (
     PytestConfigError,
     base_pytest_patterns,
@@ -375,13 +375,12 @@ def test_an_env_file_cannot_bring_back_pytest_addopts(tmp_path: Path, run_lcb: R
     fake.write_text(f"#!{sys.executable}\n{FAKE_UV_ENV_FILE}", encoding="utf-8")
     fake.chmod(0o755)
     cmd = [str(fake), "run", "--env-file", ".env", sys.executable, "-m", "pytest"]
-    repo, _ = _repo(tmp_path, {"verify_commands": [cmd], "ci_commands": [], "locked_tests": []},
-                    {".env": "PYTEST_ADDOPTS=--collect-only\nPYTEST_PLUGINS=no_such_plugin\n", "conftest.py": ""})
-    res = run_lcb("--repo", str(repo), "verify", "--", *cmd, "-q", "-p", "no:cacheprovider", "tests",
-                  env={"PYTHONDONTWRITEBYTECODE": "1", "PYTEST_ADDOPTS": "-x"})
-    receipt = json.loads((repo / ".lcb" / "verify_receipt.json").read_text(encoding="utf-8"))
-    assert res.returncode == 0, res.stdout
-    assert receipt["tests_executed"] == 1 and receipt["env_removed"] == ["PYTEST_ADDOPTS"], receipt
+    cmd += ["-q", "-p", "no:cacheprovider", "tests"]
+    repo, base = _repo(tmp_path, {"verify_commands": [], "ci_commands": [cmd], "locked_tests": []},
+                       {".env": "PYTEST_ADDOPTS=--collect-only\nPYTEST_PLUGINS=no_such_plugin\n", "conftest.py": ""})
+    rc, out = _ci(run_lcb, repo, base)
+    assert rc == 0, out
+    assert out["tests_executed"] == 1, out
 
 
 # --- real uv -------------------------------------------------------------------------------------
@@ -402,27 +401,27 @@ def _uv_cmd(*middle: str) -> list[str]:
     [
         _uv_cmd("--env-file", ".env", "--", "python", "-m", "pytest") if UV else [],
         _uv_cmd("--env-file", ".env", "-m", "pytest") if UV else [],
-        _uv_cmd("--env-file=.env", "python", "-I", "-m", "pytest") if UV else [],
     ],
-    ids=["python-m", "uv-m", "python-I"],
+    ids=["python-m", "uv-m"],
 )
 def test_real_uv_run_counts_and_ignores_an_env_file_addopts(tmp_path: Path, run_lcb: Runner, cmd: list[str]) -> None:
     """`.env` sets PYTEST_ADDOPTS=--collect-only; uv would load it if lcb had only removed the variable."""
-    repo, _ = _repo(
-        tmp_path,
-        {"verify_commands": [cmd], "ci_commands": [], "locked_tests": []},
-        {".env": "PYTEST_ADDOPTS=--collect-only\n", "conftest.py": ""},
+    files = {".env": "PYTEST_ADDOPTS=--collect-only\n", "conftest.py": ""}
+    flags = ["-q", "-p", "no:cacheprovider"]
+    repo, base = _repo(
+        tmp_path, {"verify_commands": [], "ci_commands": [[*cmd, *flags, "--", "tests"]], "locked_tests": []}, files
     )
-    res = run_lcb("--repo", str(repo), "verify", "--", *cmd, "-q", "-p", "no:cacheprovider", "--", "tests",
-                  env={"PYTHONDONTWRITEBYTECODE": ""})
-    receipt = json.loads((repo / ".lcb" / "verify_receipt.json").read_text(encoding="utf-8"))
-    assert res.returncode == 0, res.stdout
-    assert receipt["tests_executed"] == 1 and receipt["passed"] is True, receipt
+    rc, out = _ci(run_lcb, repo, base)
+    assert rc == 0, out
+    assert out["tests_executed"] == 1, out
     assert not list(repo.rglob("*.pyc")), "bytecode written into the tree"
 
-    res = run_lcb("--repo", str(repo), "verify", "--", *cmd, "-q", "-p", "no:cacheprovider", "--collect-only",
-                  "tests", env={"PYTHONDONTWRITEBYTECODE": "1"})
-    assert res.returncode == 3 and json.loads(res.stdout)["code"] == "empty_oracle", res.stdout
+    repo, base = _repo(
+        tmp_path / "empty",
+        {"verify_commands": [], "ci_commands": [[*cmd, *flags, "--collect-only", "tests"]], "locked_tests": []}, files,
+    )
+    rc, out = _ci(run_lcb, repo, base)
+    assert rc == 3 and "empty oracle" in json.dumps(out["violations"]), out
 
 
 @needs_uv

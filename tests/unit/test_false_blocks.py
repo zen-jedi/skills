@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from conftest import LCB_ENTRYPOINT, git_run, init_git_repo
-from lib.git_ops import head_sha, is_tool_cache_file
+from lib.git_ops import compute_tree_hash, head_sha, is_tool_cache_file
 
 POLICY = {
     "schema_version": "1.0",
@@ -206,7 +206,7 @@ def test_quirks_log_does_not_count_toward_scope(tmp_path: Path) -> None:
     assert _write(repo, "hook-zcode-pretool", "QUIRKS.md")[0] == "allow"
     (repo / "QUIRKS.md").write_text("- [src/app.py:1] quirk\n", encoding="utf-8")
     assert _write(repo, "hook-zcode-pretool", "src/app.py")[0] == "allow"
-    rc, out = _lcb(repo, "guard", "--mode", "cli", "--no-require-verify")
+    rc, out = _lcb(repo, "guard", "--mode", "cli")
     assert rc == 0, out
 
 
@@ -217,7 +217,7 @@ def test_protected_quirks_log_is_out_of_scope_at_stop(tmp_path: Path) -> None:
     )
     _scope(repo)
     (repo / "QUIRKS.md").write_text("written by a script the pretool missed\n", encoding="utf-8")
-    rc, out = _lcb(repo, "guard", "--mode", "cli", "--no-require-verify")
+    rc, out = _lcb(repo, "guard", "--mode", "cli")
     assert rc != 0 and "out_of_scope" in {v["code"] for v in out["violations"]}, out
 
 
@@ -234,7 +234,7 @@ def test_quirks_symlink_is_out_of_scope_at_stop(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     _scope(repo)
     (repo / "QUIRKS.md").symlink_to("README.md")
-    rc, out = _lcb(repo, "guard", "--mode", "cli", "--no-require-verify")
+    rc, out = _lcb(repo, "guard", "--mode", "cli")
     assert rc != 0
     assert {"out_of_scope"} == {v["code"] for v in out["violations"]}, out
 
@@ -263,22 +263,12 @@ def test_tool_cache_file_classification(rel: str, is_cache: bool) -> None:
     assert is_tool_cache_file(rel) is is_cache
 
 
-def _verify_with(repo: Path, test_body: str) -> dict[str, Any]:
-    (repo / "tests" / "test_side.py").write_text(test_body, encoding="utf-8")
-    git_run(repo, "add", "tests/test_side.py")
-    git_run(repo, "commit", "-q", "-m", "side effect test")
-    _rc, out = _lcb(repo, "verify", "--", sys.executable, "-m", "pytest", "-q", "tests")
-    return out
-
-
-def test_untracked_caches_are_not_tree_mutation(tmp_path: Path) -> None:
+def test_untracked_caches_do_not_change_the_tree_hash(tmp_path: Path) -> None:
     repo = _repo(tmp_path, gitignore=None)
-    out = _verify_with(
-        repo,
-        "from pathlib import Path\n\n\ndef test_side():\n"
-        "    Path('.ruff_cache').mkdir(exist_ok=True)\n    Path('.ruff_cache/x').write_text('1')\n",
-    )
-    assert out.get("passed") is True and out.get("tree_mutated") is False, out
+    before = compute_tree_hash(repo)
+    (repo / ".ruff_cache").mkdir()
+    (repo / ".ruff_cache" / "x").write_text("1", encoding="utf-8")
+    assert compute_tree_hash(repo) == before
 
 
 @pytest.mark.parametrize(
@@ -290,14 +280,18 @@ def test_untracked_caches_are_not_tree_mutation(tmp_path: Path) -> None:
         "Path('src/__pycache__/tracked.pyc').write_text('changed')",
     ],
 )
-def test_real_changes_in_cache_dirs_still_count(tmp_path: Path, write: str) -> None:
+def test_real_changes_in_cache_dirs_still_count(
+    tmp_path: Path, write: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     repo = _repo(tmp_path, gitignore=None)
     (repo / "src" / "__pycache__").mkdir()
     (repo / "src" / "__pycache__" / "tracked.pyc").write_text("orig", encoding="utf-8")
     git_run(repo, "add", "-A")
     git_run(repo, "commit", "-q", "-m", "tracked cache file")
-    out = _verify_with(repo, f"from pathlib import Path\n\n\ndef test_side():\n    {write}\n")
-    assert out.get("tree_mutated") is True and out.get("passed") is False, out
+    before = compute_tree_hash(repo)
+    monkeypatch.chdir(repo)
+    exec(write, {"Path": Path})
+    assert compute_tree_hash(repo) != before
 
 
 @pytest.mark.skipif(os.sep != "/", reason="backslash is a separator on Windows")
@@ -307,7 +301,7 @@ def test_backslash_named_dir_is_not_a_cache(tmp_path: Path) -> None:
     hidden = repo / "tests" / "x\\.mypy_cache"
     hidden.mkdir()
     (hidden / "conftest.py").write_text("x = 1\n", encoding="utf-8")
-    rc, out = _lcb(repo, "guard", "--mode", "cli", "--no-require-verify")
+    rc, out = _lcb(repo, "guard", "--mode", "cli")
     # The guard reports it with backslashes normalized (as for any path); what matters is that it counts.
     assert rc != 0 and "out_of_scope" in {v["code"] for v in out["violations"]}, out
     assert len(out["changed_files"]) == 1, out
@@ -320,10 +314,10 @@ def test_guard_ignores_untracked_caches_but_sees_hidden_source(tmp_path: Path) -
     (repo / "src" / "__pycache__" / "app.cpython-314.pyc").write_bytes(b"\0")
     (repo / ".pytest_cache").mkdir()
     (repo / ".pytest_cache" / "README.md").write_text("cache\n", encoding="utf-8")
-    rc, out = _lcb(repo, "guard", "--mode", "cli", "--no-require-verify")
+    rc, out = _lcb(repo, "guard", "--mode", "cli")
     assert rc == 0, out
     (repo / "src" / "__pycache__" / "helper.py").write_text("x = 1\n", encoding="utf-8")
-    rc, out = _lcb(repo, "guard", "--mode", "cli", "--no-require-verify")
+    rc, out = _lcb(repo, "guard", "--mode", "cli")
     assert rc != 0 and "src/__pycache__/helper.py" in out["changed_files"], out
 
 

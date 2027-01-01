@@ -1,6 +1,4 @@
-"""Unit tests for P2.U5: `verify` and `guard --mode ci --run-verify` give ruff and mypy fresh caches.
-
-The acceptance file covers `verify`; these cover the CI oracle and the shared helper.
+"""Unit tests for P2.U5: `guard --mode ci --run-verify` gives ruff and mypy fresh caches.
 """
 
 from __future__ import annotations

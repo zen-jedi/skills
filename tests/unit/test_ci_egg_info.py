@@ -80,6 +80,6 @@ def test_tree_hash_and_scope_modes_still_see_untracked_egg_info(tmp_path: Path) 
     }
     (repo / ".lcb").mkdir()
     (repo / ".lcb" / "scope.json").write_text(json.dumps(scope), encoding="utf-8")
-    rc, out = _guard(repo, "--no-require-verify")
+    rc, out = _guard(repo)
     assert rc == 3, out
     assert any(v["code"] == "out_of_scope" and ".egg-info/" in v["path"] for v in out["violations"])

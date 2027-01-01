@@ -76,7 +76,7 @@ def test_no_policy_default_is_unchanged_without_the_flag(tmp_path: Path) -> None
         decision, reason = _decision(out)
         assert decision == "allow", (mode, out)
     for mode, _blocked in STOP_MODES:
-        out = _lcb("guard", "--mode", mode, "--project-root", str(repo), "--no-require-verify",
+        out = _lcb("guard", "--mode", mode, "--project-root", str(repo),
                    repo=str(repo), stdin=json.dumps({"cwd": str(repo)}))
         assert out.get("decision") in ("allow", None) and not out.get("reason"), (mode, out)  # {} is zcode's allow
 
@@ -95,7 +95,7 @@ def test_enrolled_no_committed_policy_denies_every_pretool_and_blocks_stop(tmp_p
         assert reason.count("Next:") == 1, (mode, reason)
     for mode, blocked in STOP_MODES:
         out = _lcb("guard", "--mode", mode, "--require-policy", "--project-root", str(repo),
-                   "--no-require-verify", repo=str(repo), stdin=json.dumps({"cwd": str(outside)}))
+                   repo=str(repo), stdin=json.dumps({"cwd": str(outside)}))
         assert out.get("decision") == blocked, (mode, out)
         assert "require-policy" in out.get("reason", ""), (mode, out)
 
@@ -121,7 +121,7 @@ def test_enrolled_malformed_committed_policy_is_a_typed_refusal(tmp_path: Path) 
         assert "Invalid .lcb-policy.json" in reason, (mode, reason)
     for mode, blocked in STOP_MODES:
         out = _lcb("guard", "--mode", mode, "--require-policy", "--project-root", str(repo),
-                   "--no-require-verify", repo=str(repo), stdin=json.dumps({"cwd": str(repo)}))
+                   repo=str(repo), stdin=json.dumps({"cwd": str(repo)}))
         assert out.get("decision") == blocked, (mode, out)
         assert "Invalid .lcb-policy.json" in out.get("reason", ""), (mode, out)
 
@@ -137,7 +137,7 @@ def test_enrolled_uncommitted_policy_only_is_refused(tmp_path: Path) -> None:
         assert decision == "deny" and "no `.lcb-policy.json` is committed" in reason, (mode, reason)
     for mode, blocked in STOP_MODES:
         out = _lcb("guard", "--mode", mode, "--require-policy", "--project-root", str(repo),
-                   "--no-require-verify", repo=str(repo), stdin=json.dumps({"cwd": str(repo)}))
+                   repo=str(repo), stdin=json.dumps({"cwd": str(repo)}))
         assert out.get("decision") == blocked, (mode, out)
 
 

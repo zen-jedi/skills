@@ -15,7 +15,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 _PINNED = "tests/unit/test_review_ground.py::test_wrong_snapshot_supplies_no_review_evidence[other_commit]"
-_VERIFY = "tests/acceptance/phase3/test_u2_durable_run.py::test_verify_killed_before_its_receipt_is_written"
 _BASE = "tests/acceptance/phase9/test_u4_cli_baseline.py::test_interrupt_at_private_base_publication_recovers"
 _BUILD = "tests/acceptance/phase5/test_u4_opencode.py::test_recovers_verified_candidate_and_accepted_wave"
 _JOURNAL = "tests/unit/test_build_journal.py::test_"
@@ -25,7 +24,7 @@ _TIMEOUT = 540
 # Each entry binds a decision to the exact tests that observe it. The hosted
 # build recipe injects both losses during one build and checks the commit count.
 CONTROLS = {
-    "empty_test_set": ("tests/acceptance/phase0/test_u5_oracle.py::test_empty_oracle_detected_without_policy_too",),
+    "empty_test_set": ("tests/acceptance/phase0/test_u5_oracle.py::test_collect_only_is_an_empty_oracle",),
     "stale_sha": (_PINNED,),
     "missing_policy": ("tests/unit/test_ci_policy.py::test_legacy_repo_without_policy_skips_the_oracle",),
     "changed_contract": (_JOURNAL + "a_changed_brief_is_refused_without_a_request",),
@@ -33,7 +32,6 @@ CONTROLS = {
 TRANSITIONS = {
     "run-before-publish": (_KILLED + "[run-before-publish]",),
     "run-after-publish": (_KILLED + "[run-after-publish]",),
-    "verify-before-receipt": (_VERIFY,),
     "project_before_base": (_BASE + "[before]",),
     "project_after_base": (_BASE + "[after]",),
     "build-after-fast-forward": (_BUILD,),

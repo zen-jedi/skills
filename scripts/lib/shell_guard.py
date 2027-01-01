@@ -91,7 +91,7 @@ _INLINE_LCB_WRITE_RE = re.compile(
 
 # "Next:" hints used by shell denials; guard.py imports them for its own.
 _NEXT_LCB_STATE = (
-    "change LCB state only through lcb.py (`triage`, `scope lock-tests`, `scope release`, `verify`)."
+    "change LCB state only through lcb.py (`triage`, `scope lock-tests`, `scope release`)."
 )
 _NEXT_STOP = (
     "stop editing and ask a human to review the stop: they sign the approval_request from "
@@ -524,7 +524,7 @@ _GIT_DIR_MENTION_RE = re.compile(
 )
 _NEXT_STATE_SHELL = (
     "leave .lcb/ and <git-dir>/lcb/ alone and change LCB state only through lcb.py (`triage`, `scope "
-    "lock-tests`, `scope release`, `verify`); read it with `lcb.py scope show`, or delete "
+    "lock-tests`, `scope release`); read it with `lcb.py scope show`, or delete "
     "specific files with `rm <path>` below the repository root."
 )
 

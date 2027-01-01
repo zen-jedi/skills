@@ -1494,7 +1494,7 @@ def _lane_guidance(
 
     if root is not None:
         set_hint_root(root)
-    verify_hint = verification_cmd or "<verification_cmd>"
+    oracle = f"the verification command ({verification_cmd})" if verification_cmd else "the tests of this change"
     if lane == "plan":
         steps = [
             "Write a short single-package edit plan in the reply (impacted files, edit order, and "
@@ -1502,7 +1502,7 @@ def _lane_guidance(
             "advisory and not enforced by guard.py).",
             "Keep edits inside .lcb/scope.json (allowed_paths) and pin characterization tests with "
             "`lcb.py scope lock-tests` if refactoring shared behavior across the planned files.",
-            f"Run `lcb.py verify -- {verify_hint}` and `lcb.py guard --mode cli`, then release on a "
+            f"Run {oracle}, then `lcb.py guard --mode cli`, and release on a "
             "clean tree with `lcb.py scope release`.",
         ]
         return True, [name_lcb_commands(step) for step in steps]
@@ -1510,7 +1510,7 @@ def _lane_guidance(
         steps = [
             "Split changes into bounded waves (wave_id=1) and pin "
             "characterization tests with `lcb.py scope lock-tests` before refactoring.",
-            f"Run `lcb.py verify -- {verify_hint}` and `lcb.py guard --mode cli` before advancing or "
+            f"Run {oracle}, then `lcb.py guard --mode cli` before advancing or "
             "releasing on a clean tree with `lcb.py scope release`.",
         ]
         return False, [name_lcb_commands(step) for step in steps]
@@ -1533,7 +1533,7 @@ def _lane_guidance(
         return False, [name_lcb_commands(step) for step in steps]
     steps = [
         "Edit directly within .lcb/scope.json (allowed_paths).",
-        f"Run `lcb.py verify -- {verify_hint}` and `lcb.py guard --mode cli`, then release on a "
+        f"Run {oracle}, then `lcb.py guard --mode cli`, and release on a "
         "clean tree with `lcb.py scope release`.",
     ]
     return False, [name_lcb_commands(step) for step in steps]

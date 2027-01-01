@@ -20,7 +20,7 @@ def journal():
     {"nodeid": "unrelated"}, {"phase": "teardown"},
 ])
 def test_changed_call_cannot_certify_recovery(journal, change):
-    assert len(r3.verified_rows(journal)) == 13
+    assert len(r3.verified_rows(journal)) == 12
     journal["reports"][1].update(change)
     with pytest.raises(ValueError):
         r3.verified_rows(journal)

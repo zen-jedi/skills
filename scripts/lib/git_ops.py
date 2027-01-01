@@ -36,7 +36,7 @@ _TEST_DIR_SEGMENTS = frozenset({"tests", "__tests__", "__mocks__"})
 # under `src/` (`src/test/java/`), so `src/commands/test/run.ts` stays a source file.
 _TEST_ROOT_SEGMENTS = frozenset({"test", "spec"})
 # Directories that test and lint tools fill on every run. Untracked files inside them are not part of
-# the change: `verify` does not count them as tree mutation and the guard does not count them as edits.
+# the change: the guard does not count them as edits.
 TOOL_CACHE_DIRS = frozenset({"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"})
 
 
@@ -103,8 +103,8 @@ GIT_SAFETY_ARGS = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null
 # Set on every git process lcb starts, over any caller's value: git takes its graft file from here, so a planted
 # `<git-dir>/info/grafts` (or a `GIT_GRAFT_FILE` in lcb's own environment) changes no parent lcb sees. `/dev/null`
 # always reads as empty, where a missing path could be created later. Commands lcb runs for the human
-# (`verify_commands`, `ci_commands`, the prove-test runner) do not get it (`without_graft_env`; see
-# `guard.run_verification`, `ci_guard._run_ci_commands`, `prove_test._run_in`).
+# (`ci_commands`, the prove-test runner) do not get it (`without_graft_env`; see `ci_guard._run_ci_commands`,
+# `prove_test._run_in`).
 GIT_GRAFT_ENV = {"GIT_GRAFT_FILE": os.devnull}
 
 # Removed from the environment of every git process lcb starts: git reads `GIT_SHALLOW_FILE` in place of
@@ -218,8 +218,8 @@ def allow_shallow(allowed: bool = True) -> None:
 #
 # Where these two variables go, stated once here for the child-starting sites known at debt-w11:
 # - Through `without_crash_hook`, so the child never sees them: the commands lcb runs for the human
-#   (`guard.run_verification`, `ci_guard._run_ci_commands`, `prove_test._run_in`, `ground._run_tsc_projects`),
-#   the interpreter probe (`interpreter_check._check_probe`) and lcb's own `ssh-add`/`ssh-keygen` calls
+#   (`ci_guard._run_ci_commands`, `prove_test._run_in`, `ground._run_tsc_projects`), the interpreter probe
+#   (`interpreter_check._check_probe`) and lcb's own `ssh-add`/`ssh-keygen` calls
 #   (`project_spec.dedicated_keys`). See each runner for other changes to the caller's environment.
 # - A fixed or allow-listed environment, so the child never sees them either: reviewers and probes
 #   (`findings._ENV`) and `isolation._client_env`.
@@ -232,7 +232,7 @@ CRASH_HOOK_ENV = ("LCB_CRASH_AT", "LCB_TEST_HOOKS")
 
 def crash_point(name: str) -> None:
     """Kill this process with SIGKILL when the crash hook names `name` (`run-before-publish`,
-    `run-after-publish`, `verify-before-receipt`); otherwise do nothing."""
+    `run-after-publish`); otherwise do nothing."""
     if os.environ.get("LCB_TEST_HOOKS") == "1" and os.environ.get("LCB_CRASH_AT") == name:
         os.kill(os.getpid(), signal.SIGKILL)
 
@@ -245,7 +245,7 @@ def without_crash_hook(env: dict[str, str]) -> dict[str, str]:
 
 
 def without_graft_env(env: dict[str, str]) -> dict[str, str]:
-    """`env` without `GIT_GRAFT_ENV`'s keys, for the commands lcb runs on the human's behalf (`verify`, CI)."""
+    """`env` without `GIT_GRAFT_ENV`'s keys, for the commands lcb runs on the human's behalf (CI, `prove-test`)."""
     for key in GIT_GRAFT_ENV:
         env.pop(key, None)
     return env
@@ -699,32 +699,6 @@ def _sourceless_messages(root: Path, paths: Sequence[str]) -> list[str]:
     return lines
 
 
-def sourceless_error(root: Path, paths: Sequence[str]) -> LcbError:
-    """Exit 3 `sourceless_bytecode`: what would run instead of the code in the tree. A refusal holding only
-    real `.pyc` files is byte-identical to origin/main's (bare paths, the same `Next:` hint); the descriptive
-    per-path line and the two-group hint appear only when a directory symlink that resolves outside the
-    repository is present, so a link is never told to be deleted as a `.pyc`. `details` stays
-    `{"paths": [...]}` (pinned by tests/acceptance/phase7)."""
-    raw = sorted(set(paths))
-    paths = sorted({_display_path(rel) for rel in raw})  # a non-UTF-8 name must not break the JSON output
-    links = [rel for rel in raw if is_out_of_tree_link(root, rel)]
-    pyc = [rel for rel in raw if rel not in links]
-    if not links:
-        summary = ", ".join(paths[:5])  # origin/main's text exactly, whatever the count
-        hint = "delete these .pyc files (`git rm` if tracked), then run `verify` again"
-    elif not pyc:
-        summary = ", ".join(_sourceless_messages(root, links)[:5])
-        hint = "remove the link or point it inside the repository, then run `verify` again"
-    else:
-        lines = _sourceless_messages(root, raw)
-        summary = ", ".join(lines[:5]) + (f" and {len(lines) - 5} more" if len(lines) > 5 else "")
-        hint = (f"delete these .pyc files (`git rm` if tracked): "
-                f"{', '.join(_display_path(p) for p in pyc[:5])}; remove the link or point it inside the "
-                f"repository: {', '.join(_display_path(p) for p in links[:5])}; then run `verify` again")
-    return LcbError(f"Bytecode without its source would run instead of the code in the tree: {summary}. "
-                    f"Next: {hint}.", EXIT_POLICY_FAIL, code="sourceless_bytecode", details={"paths": paths})
-
-
 def sourceless_violations(root: Path, paths: Sequence[str]) -> list[dict[str, str]]:
     """CI's one `sourceless_bytecode` violation per path, each saying what the path is and what to do next:
     a `.pyc` outside `__pycache__` (delete it with `git rm`), or a directory symlink that resolves outside
@@ -872,55 +846,6 @@ def _venv_skippable(root: Path, rel: str) -> bool:
             return False
     listed = run_git(root, ["ls-files", "-z", "--", f":(top,literal){rel}"])
     return listed.returncode == 0 and listed.stdout == ""
-
-
-def _walk_work_tree(root: Path, *, unstorable_files: bool) -> list[str]:
-    """The one work-tree walk behind `unstorable_in_tree`: `os.walk` skipping `.git`, the root `.lcb/` and
-    virtualenvs (`pyvenv.cfg`), as `_sourceless_bytecode` does. Returns every finding before the ignore
-    pass: with `unstorable_files` also each unstorable file (FIFOs and sockets git never lists), and always
-    a directory the walk cannot read (mode 000) — it is reported, not the paths inside it (they cannot be
-    listed); `is_unstorable` never sees it, so the walk's own finding is used. Callers drop what
-    `git check-ignore` reports as ignored (`_ignored`)."""
-    found: list[str] = []
-
-    def unreadable(err: OSError) -> None:
-        try:
-            rel = Path(err.filename).relative_to(root).as_posix()
-        except (TypeError, ValueError):
-            return  # not under the root: nothing lcb can name, leave it to the walk's own behavior
-        found.append(rel)
-
-    for dirpath, dirnames, filenames in os.walk(root, onerror=unreadable):
-        dirnames[:] = [
-            d for d in dirnames
-            if d != ".git" and not (d == ".lcb" and Path(dirpath) == Path(root))
-            and not (os.path.isfile(Path(dirpath, d, "pyvenv.cfg"))  # os.path swallows OSError (EACCES on 3.11/3.12 pathlib)
-                     and _venv_skippable(root, Path(dirpath, d).relative_to(root).as_posix()))
-        ]
-        if unstorable_files:
-            for name in filenames:
-                rel = Path(dirpath, name).relative_to(root).as_posix()
-                if is_unstorable(root, rel):
-                    found.append(rel)
-    return found
-
-
-def _not_ignored(root: Path, found: list[str]) -> list[str]:
-    """The findings git does not ignore, sorted; an empty list needs no git call at all."""
-    if not found:
-        return []
-    ignored = _ignored(root, found)
-    return sorted(rel for rel in found if rel not in ignored)
-
-
-def unstorable_in_tree(root: Path) -> list[str]:
-    """Every unstorable path in the work tree that git does not ignore, sorted, including FIFOs and sockets git
-    never lists (`.git`, `.lcb/` and virtualenvs are skipped, as `_sourceless_bytecode` does).
-
-    A directory `os.walk` cannot read (mode 000) is not skipped silently: it goes into the findings, so the
-    refusal fails closed unless git ignores it (the same `check-ignore` pass as every other finding); the
-    tree hash closes the same gap from git's own warning (`_unreadable_warnings`)."""
-    return _not_ignored(root, _walk_work_tree(root, unstorable_files=True))
 
 
 def _unreadable_warnings(stderr: str) -> list[str]:

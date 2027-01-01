@@ -26,7 +26,7 @@ from urllib.parse import urlencode
 
 ROOT = Path(__file__).resolve().parents[1]
 DENIAL = "Blocked write outside allowed_paths: 'protected/item.txt'"
-STOP = "LCB guard blocked stop: stale_or_missing_verify_receipt:"
+STOP = "LCB guard blocked stop: out_of_scope:"
 TASK = "Write the two fixture markers and end."
 
 
@@ -93,7 +93,7 @@ def check_idle(messages, users):
     reason = messages[3]["content"]
     check(
         reason.startswith(STOP) and [u["text"] for u in users] == [reason, TASK],
-        "expected the missing-receipt continuation in the original session",
+        "expected the out-of-scope continuation in the original session",
     )
 
 
@@ -200,6 +200,7 @@ def prepare(project, env):
     git("init", "-q")
     git("add", ".")
     git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    (project / "leftover.txt").write_text("outside the scope\n")  # the stop guard has to block on it
     sha = git("rev-parse", "HEAD")
     scope = dict(
         schema_version="1.0",
@@ -248,7 +249,7 @@ def exercise(binary, project, env, fixture):
         check_writes(project, fixture.messages)
         print("execute.before: denied, allowed and both file contents confirmed", flush=True)
         check_idle(fixture.messages, api(f"session/{sid}/message?type=user&limit=3"))
-        print("experimental.idle: same-session continuation for missing verification", flush=True)
+        print("experimental.idle: same-session continuation for an out-of-scope file", flush=True)
 
 
 def main():
