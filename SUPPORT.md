@@ -101,7 +101,7 @@ extension interfaces only ([docs/F3-INTEGRATION.md](docs/F3-INTEGRATION.md)):
 
 | Component | Requirement | Status | Notes |
 |---|---|---|---|
-| `scripts/lcb.py` | Python 3.11+ stdlib only, `git` and `ssh-keygen` in `/usr/bin`, `/bin`, `/usr/local/bin` or `/opt/homebrew/bin` (not from `PATH`, except on Windows), POSIX `sh` | Verified on Linux | `14` subcommands (`triage`, `hook`, `scope`, `verify`, `guard`, `ground`, `worktree`, `prove-test`, `validate`, `pack`, `sandbox-profile`, `run`, `review`, `project`); AST-checked stdlib-only |
+| `scripts/lcb.py` | Python 3.11+ stdlib only, `git` and `ssh-keygen` in `/usr/bin`, `/bin`, `/usr/local/bin` or `/opt/homebrew/bin` (not from `PATH`, except on Windows), POSIX `sh` | Verified on Linux | `13` subcommands (`triage`, `hook`, `scope`, `verify`, `guard`, `ground`, `prove-test`, `validate`, `pack`, `sandbox-profile`, `run`, `review`, `project`); AST-checked stdlib-only |
 | `schemas/` | JSON Schema drafts (`14` files) | Verified | Covers `alignment_review`, `ground_result`, `guard_result`, `pack_manifest`, `policy`, `project_spec`, `project_spec-v2.1`, `prove_receipt`, `release_receipt`, `review_finding`, `run`, `scope`, `triage_result`, `verify_receipt` |
 | `adapters/git-hooks/` | POSIX `sh` (`pre-commit`, `pre-push`) | Verified | Delegates to `scripts/lcb.py guard --mode pre-commit\|pre-push`; tested with real `git commit` / `git push` hooks |
 | `adapters/github-actions/` | GitHub Actions workflow (`lcb-guard.yml`) | Static / CI Stub | Runs `guard --mode ci --base-ref <base> --run-verify` with `scripts/` taken from the base commit, then `ground --diff ... --check-links`. Authoritative only when the workflow itself cannot be changed by the pull request (see note 7) |

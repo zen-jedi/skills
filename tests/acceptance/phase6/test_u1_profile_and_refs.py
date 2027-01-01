@@ -177,31 +177,6 @@ def test_a_symlink_or_file_at_a_ref_directory_is_refused(tmp_path: Path, rel: st
     assert sorted(p.relative_to(elsewhere).as_posix() for p in elsewhere.rglob("*")) == before, "never followed"
 
 
-def test_profile_in_a_linked_worktree_denies_that_worktrees_ref_directories(tmp_path: Path) -> None:
-    repo = h.make_repo(tmp_path, with_policy=h.policy())
-    linked = tmp_path / "linked"
-    rc, out = h.lcb(repo, "worktree", "create", "linked", "--path", str(linked))
-    assert rc == 0, out
-    own = h.git_dir(linked)
-    common = h.git_dir(repo)
-    assert own.parent == common / "worktrees", own
-
-    rc, out = h.profile(linked)
-    assert rc == 0, out
-    deny = h.deny_rules(out)
-    assert f"Edit(/{own}/refs/worktree/lcb-runs/**)" in deny, deny
-    assert f"Edit(/{own}/refs/worktree/lcb-project/**)" in deny, deny
-    for rel in REF_DIRS:
-        st = (own / rel).lstat()
-        assert stat.S_ISDIR(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o755, (rel, oct(st.st_mode))
-    p = h.prefix(linked)
-    assert out["settings"]["sandbox"]["excludedCommands"] == [
-        f"{p} triage *", f"{p} scope *", f"{p} run start *", f"{p} run resume *"]
-
-    h.start_run(linked, tmp_path)
-    assert h.loose_ref(own, h.JOURNAL).is_file(), "the linked worktree's journal is in its own git dir"
-
-
 # `project init` writes `refs/worktree/lcb-project/base`; `project build` reads it there.
 
 
@@ -243,22 +218,20 @@ def test_project_build_reads_the_base_ref_where_project_init_wrote_it(tmp_path, 
     assert h.git(repo, "for-each-ref", "refs/lcb").stdout == ""
 
 
-def test_a_linked_worktree_does_not_inherit_the_project_base(tmp_path: Path) -> None:
-    """The base ref is per worktree: a hosted-build `run start` in a linked worktree with no base of its own stops
-    as a checkout without a baseline does (`missing_project_baseline`), before any baseline check runs."""
+def test_a_clone_does_not_inherit_the_project_base(tmp_path: Path) -> None:
+    """The base ref is not cloned: a hosted-build `run start` in a clone with no base of its own stops as a
+    checkout without a baseline does (`missing_project_baseline`), before any baseline check runs."""
     project, sha = h.make_project(tmp_path)
-    linked = tmp_path / "linked"
-    rc, out = h.lcb(project, "worktree", "create", "linked", "--path", str(linked))
-    assert rc == 0, out
-    linked = linked.resolve()
-    assert h.rev(linked, "HEAD") == sha and h.rev(linked, h.BASE) is None
+    clone = (tmp_path / "clone").resolve()
+    h.git(project, "clone", "-q", str(project), str(clone))
+    assert h.rev(clone, "HEAD") == sha and h.rev(clone, h.BASE) is None
     plan = tmp_path / "build.json"
     plan.write_text(json.dumps(build.plan(project_lib.make_contract(project_lib.GOAL, None), "http://127.0.0.1:9", 1)),
                     encoding="utf-8")
 
-    rc, out = h.lcb(linked, "run", "start", "--plan", str(plan))
+    rc, out = h.lcb(clone, "run", "start", "--plan", str(plan))
     assert rc == 3 and out.get("code") == "missing_project_baseline", out
-    assert h.git(linked, "for-each-ref", "refs/worktree").stdout == ""
+    assert h.git(clone, "for-each-ref", "refs/worktree").stdout == ""
 
 
 # `run` and `project` refuse unsafe git config and a foreign git dir before their first other git call.
@@ -285,7 +258,7 @@ def test_run_and_project_refuse_unsafe_git_config(tmp_path: Path, args: list[str
 def test_run_and_project_refuse_a_foreign_git_dir(tmp_path: Path, args: list[str]) -> None:
     repo = h.make_repo(tmp_path, with_policy=h.policy())
     plain = tmp_path / "plain"
-    h.git(repo, "worktree", "add", "-q", "-b", "plain", str(plain))  # not made by `lcb worktree create`
+    h.git(repo, "worktree", "add", "-q", "-b", "plain", str(plain))  # lcb refuses every linked worktree
     args = [str(h.run_plan_file(tmp_path / "plan.json")) if a == "PLAN" else a for a in args]
 
     rc, out = h.lcb(plain.resolve(), *args)

@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from lcb_worktree import lcb_worktree
 
 from conftest import git_run, init_git_repo
 from lib import approval, git_ops, project_spec
@@ -42,23 +41,6 @@ def _lcb(run_lcb: Runner, repo: Path, *args: str, **kw: Any) -> tuple[int, dict[
 
 
 # FOLLOWUPS 98: `git verify-tag` must point at the same repository lcb's own git calls use, not git's discovery.
-def test_verify_tag_pins_the_git_dirs_of_a_linked_worktree(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clean_home: Path
-) -> None:
-    repo = _repo(tmp_path)
-    wt = lcb_worktree(monkeypatch, clean_home, repo, "wt", path=tmp_path / "anywhere" / "wt")
-    seen = _spy(monkeypatch, approval, fake=True)
-    with pytest.raises(LcbError):
-        approval._verify_signature(wt, "0" * 40, ["h@x ssh-ed25519 AAAA"], "t", "id")
-    cmd, env = seen[-1]
-    dirs = git_ops.git_dirs(wt)
-    assert dirs is not None
-    work_tree, git_dir, common_dir = dirs
-    assert env.get("GIT_DIR") == str(git_dir)
-    assert env.get("GIT_COMMON_DIR") == str(common_dir)
-    assert env.get("GIT_WORK_TREE") == str(work_tree)
-
-
 def test_verify_tag_pins_the_git_dirs_of_a_plain_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = _repo(tmp_path)
     seen = _spy(monkeypatch, approval, fake=True)

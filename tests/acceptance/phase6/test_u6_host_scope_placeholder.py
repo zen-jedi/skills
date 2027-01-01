@@ -2,8 +2,7 @@
 
 While Claude Code runs a sandboxed command on Linux, the host sees an empty regular file (mode 0444) at a
 denied path that does not exist: the mount point under the sandbox's /dev/null bind. A host-side read of it
-must not stop a run, change a hook's decision, fail `worktree land-check` or lock triage, and lcb must leave
-the file alone. Under a record it is still a tampered scope file, and any other unreadable content still stops.
+must not stop a run, change a hook's decision or lock triage, and lcb must leave the file alone. Under a record it is still a tampered scope file, and any other unreadable content still stops.
 """
 
 from __future__ import annotations
@@ -100,11 +99,6 @@ def _triage(repo: Path) -> dict[str, Any]:
     return out
 
 
-def _land_check(repo: Path) -> dict[str, Any]:
-    _rc, out = h.lcb(repo, "worktree", "land-check", "--path", str(repo))
-    return out
-
-
 # --- The host placeholder reads as no scope -------------------------------------------------------------
 
 
@@ -181,15 +175,6 @@ def test_the_stop_hooks_let_the_agent_stop(tmp_path: Path, hook: str) -> None:
     repo = _repo(tmp_path, run=False)
     _host_placeholder(repo)
     assert _stop(repo, hook) == (0, {})
-
-
-def test_worktree_land_check_sees_no_scope(tmp_path: Path) -> None:
-    repo = _repo(tmp_path, run=False)
-    before = _land_check(repo)
-    assert before.get("ok") is True and before.get("scope_present") is False, before
-    _host_placeholder(repo)
-    during = _land_check(repo)
-    assert during.get("ok") is True and during.get("scope_present") is False, during
 
 
 def test_triage_writes_a_scope_over_the_placeholder(tmp_path: Path) -> None:
@@ -310,18 +295,6 @@ def test_an_empty_scope_file_under_a_record_stays_tampered(tmp_path: Path, mode:
     assert rc == 3 and "scope_state_tampered" in h.violation_codes(guarded), guarded
     rc, shown = h.lcb(repo, "scope", "show")
     assert shown.get("tampered"), shown
-    land = _land_check(repo)
-    assert land.get("ok") is False and land.get("scope_present") is True, land
-    assert "scope_stop_for_human" in land.get("reasons", []), land
-
-
-def test_land_check_stops_on_a_recorded_scope_whose_file_is_gone(tmp_path: Path) -> None:
-    """`land-check` now reads the scope through `scope_state`, so a deleted scope file under a record stops it."""
-    repo = _repo(tmp_path, run=False)
-    _triage(repo)
-    _scope(repo).unlink()
-    land = _land_check(repo)
-    assert land.get("ok") is False and "scope_stop_for_human" in land.get("reasons", []), land
 
 
 def test_a_written_scope_is_never_empty(tmp_path: Path) -> None:

@@ -6,10 +6,10 @@
 
 ## Interface
 
-- **Child subsystem contract:** [`./lib/README.md`](./lib/README.md) — Python 3 stdlib core library (`git_ops.py`, `triage.py`, `guard.py`, `ground.py`, `worktree.py`, `pack.py`).
+- **Child subsystem contract:** [`./lib/README.md`](./lib/README.md) — Python 3 stdlib core library (`git_ops.py`, `triage.py`, `guard.py`, `ground.py`, `prove_test.py`, `pack.py`).
 - **Parser & CLI entrypoint (`lcb.py`):**
   - `[scripts/lcb.py:LcbArgumentParser]` (`[scripts/lcb.py:LcbArgumentParser.error]`): `argparse.ArgumentParser` subclass that converts CLI parse errors into `[scripts/lib/errors.py:LcbError]` with exit code `[scripts/lib/errors.py:EXIT_CLI_ERROR]` (`code="cli_error"`).
-  - `[scripts/lcb.py:build_parser]`: constructs root parser (`prog="lcb.py"`) and registers subcommands from `[scripts/lib/triage.py:register_subparsers]`, `[scripts/lib/guard.py:register_subparsers]`, `[scripts/lib/ground.py:register_subparsers]`, `[scripts/lib/worktree.py:register_subparsers]`, and `[scripts/lib/pack.py:register_subparsers]`.
+  - `[scripts/lcb.py:build_parser]`: constructs root parser (`prog="lcb.py"`) and registers subcommands from `[scripts/lib/triage.py:register_subparsers]`, `[scripts/lib/guard.py:register_subparsers]`, `[scripts/lib/ground.py:register_subparsers]`, `[scripts/lib/prove_test.py:register_subparsers]`, and `[scripts/lib/pack.py:register_subparsers]`.
   - `[scripts/lcb.py:main]`: parses CLI `argv`, executes the selected subcommand handler (`args.func(args)`), and returns an integer exit code.
   - Global options (`--repo` defaulting to `"."`, `--pretty` defaulting to `False` on root and `argparse.SUPPRESS` on child parsers): attached across all parsers by `[scripts/lcb.py:_attach_global_options]`.
 

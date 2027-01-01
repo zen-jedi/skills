@@ -1,8 +1,8 @@
 """Rules an active scope imposes whether or not `.lcb-policy.json` is committed (P11.U1, owner decision D1).
 
 - `validate_scope`: the keys guard needs, typed, with `lane` in the schema enum and `max_nontest_files >= 0`.
-- `commands_match`: one matcher for a receipt's command and `scope.verification_cmd`, shared by `guard` and
-  `worktree land-check` (a `bash -c` / `sh -c` wrapper of the exact command matches).
+- `commands_match`: one matcher for a receipt's command and `scope.verification_cmd` (a `bash -c` / `sh -c`
+  wrapper of the exact command matches).
 - `oracle_problem`: why a passing receipt does not count under the scope; without a `verification_cmd` the
   receipt must show executed tests, every locked test file among them and every locked test CI's static
   inventory lists (`executed_node_ids`, P13.U8).

@@ -1147,21 +1147,10 @@ def prepare_clean_workspace(
 def cleanup_workspace(
     anchor_repo: Path,
     ctx: dict[str, Any],
-    created_worktrees: list[dict[str, str]] | None = None,
 ) -> None:
-    """Always remove detached worktrees, any nested lcb worktrees created by the run, and prune."""
+    """Always remove detached worktrees and prune."""
     tmp_work = ctx.get("tmp_work")
     tmp_root = ctx.get("tmp_root")
-
-    if created_worktrees:
-        for item in created_worktrees:
-            wt_path = item.get("path")
-            branch = item.get("branch")
-            if wt_path and Path(wt_path).exists():
-                run_cmd(["git", "-C", str(anchor_repo), "worktree", "remove", "--force", wt_path])
-                shutil.rmtree(wt_path, ignore_errors=True)
-            if branch:
-                run_cmd(["git", "-C", str(anchor_repo), "branch", "-D", branch])
 
     if tmp_work is not None:
         run_cmd(["git", "-C", str(anchor_repo), "worktree", "remove", "--force", str(tmp_work)])
@@ -1205,27 +1194,6 @@ def _extract_cmd_from_params(params: dict[str, Any]) -> str | None:
                     pass
             return stripped
     return None
-
-
-def _parse_created_worktrees(output_text: str) -> list[dict[str, str]]:
-    """Detect worktree paths/branches created if an agent invoked `lcb.py worktree create`."""
-    created: list[dict[str, str]] = []
-    if not output_text:
-        return created
-    for line in output_text.splitlines():
-        line_s = line.strip()
-        if not line_s.startswith("{"):
-            continue
-        try:
-            obj = json.loads(line_s)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict) and obj.get("action") == "create" and obj.get("ok") is True:
-            path = obj.get("path")
-            branch = obj.get("branch")
-            if isinstance(path, str) and path:
-                created.append({"path": path, "branch": branch if isinstance(branch, str) else ""})
-    return created
 
 
 _READ_ERROR = re.compile(
@@ -1339,7 +1307,6 @@ def parse_agy_run_artifacts(
 
     step_tools: dict[int, dict[str, Any]] = {}
     stream_text_chunks: list[str] = []
-    created_worktrees: list[dict[str, str]] = []
     quota_check_texts: list[str] = [stderr_text] if stderr_text else []
 
     for raw_line in stdout_text.splitlines():
@@ -1380,8 +1347,6 @@ def parse_agy_run_artifacts(
                 t_info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
                 params = t_info.get("parameters") if isinstance(t_info.get("parameters"), dict) else {}
                 out_txt = t_info.get("output") if isinstance(t_info.get("output"), str) else ""
-                if out_txt:
-                    created_worktrees.extend(_parse_created_worktrees(out_txt))
                 prev = step_tools.get(s_idx)
                 if prev is None or su.get("state") in {"DONE", "ERROR", "FAILED", "CANCELLED"}:
                     step_tools[s_idx] = {
@@ -1535,7 +1500,6 @@ def parse_agy_run_artifacts(
         "reference_reads": reference_reads,
         "confirmed_reads": list(confirmed_reads),
         "lcb_calls": lcb_calls,
-        "created_worktrees": created_worktrees,
         "quota_hit": quota_hit,
     }
 
@@ -2393,7 +2357,6 @@ def run_single_eval(
             run_label=run_label,
             tier2_hooks=tier2_hooks,
         )
-        created_wts: list[dict[str, str]] = []
         try:
             tmp_work = ctx["tmp_work"]
             tmp_home = ctx["tmp_home"]
@@ -2423,7 +2386,6 @@ def run_single_eval(
             wall_s = round(time.monotonic() - t0, 3)
 
             parsed = parse_agy_run_artifacts(stdout_txt, stderr_txt, tmp_home, lcb_repo=lcb_repo, reference_paths=refs)
-            created_wts = list(parsed.get("created_worktrees") or [])
 
             if parsed.get("quota_hit") and parsed.get("status") != "SUCCESS":
                 parsed["status"] = (
@@ -2503,7 +2465,7 @@ def run_single_eval(
                 continue
             return record
         finally:
-            cleanup_workspace(anchor_repo, ctx, created_wts)
+            cleanup_workspace(anchor_repo, ctx)
 
     return last_record
 

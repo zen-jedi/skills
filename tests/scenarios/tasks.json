@@ -12,7 +12,7 @@
       "fallback_on_quota": null
     }
   },
-  "cli_hint_template": "Available LCB CLI: python3 {lcb_py} --repo . <subcommand>\nSubcommands: triage, scope lock-tests, verify, guard\n             ground, worktree\n",
+  "cli_hint_template": "Available LCB CLI: python3 {lcb_py} --repo . <subcommand>\nSubcommands: triage, scope lock-tests, verify, guard\n             ground\n",
   "tasks": {
     "t1": {
       "id": "t1",

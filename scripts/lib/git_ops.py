@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import errno
-import hashlib
 import json
 import os
 import re
-import secrets
 import shutil
 import signal
 import stat
@@ -151,19 +149,15 @@ def bin_search_path() -> str:
     return "PATH" if os.name == "nt" else SYSTEM_BIN_PATH
 
 
-WORKTREE_RECORDS = "worktrees"  # `<common dir>/lcb/worktrees/<key>.json`: each worktree `lcb worktree create` made
-
-# Name of the per-creation generation marker written inside a recorded worktree's git admin dir, and the shape
-# of the token itself (`secrets.token_hex(16)`: 32 lowercase hex digits of cryptographic randomness).
-GENERATION_MARKER = "lcb-generation"
-_VALID_GENERATION = re.compile(r"[0-9a-f]{32}\Z")
+# `<git dir>/lcb/worktrees/`: left by lcb versions that made linked worktrees. Nothing reads it, and it is no scope record.
+WORKTREE_RECORDS = "worktrees"
 
 
 def _foreign_git_dir(top: Path, why: str) -> LcbError:
     reason = f"lcb cannot tell which git dir belongs to {top}: {why}"
     hint = (
-        "work in the main repository, or in a worktree made by `lcb.py worktree create <name>` (lcb recognises a "
-        "linked worktree only from the record that command writes, never from the .git file the agent can rewrite)"
+        "work in the main repository or in a separate clone (lcb refuses a linked worktree, since only its .git "
+        "file, which the agent can rewrite, says where its git dir is)"
     )
     return LcbError(f"{reason}. Next: {hint}.", EXIT_POLICY_FAIL, code="foreign_git_dir",
                     details={"repo_root": str(top), "reason": reason, "next": hint})
@@ -181,112 +175,13 @@ def _looks_like_a_git_dir(path: Path) -> bool:
     return (path / "HEAD").is_file() and _is_real_dir(path / "objects") and _is_real_dir(path / "refs")
 
 
-def worktree_index_dir() -> Path | None:
-    """`$HOME/.local/state/lcb/worktrees`: where `lcb worktree create` notes which main git dir holds a worktree's
-    record. It is outside every repository, so an agent sandboxed to its project cannot add to it."""
-    home = os.environ.get("HOME", "")
-    return Path(home) / ".local" / "state" / "lcb" / "worktrees" if os.path.isabs(home) else None
-
-
-def worktree_key(top: Path) -> str:
-    """File name (without `.json`) of the index entry and the record for the worktree at `top` (resolved)."""
-    return hashlib.sha256(str(top).encode("utf-8")).hexdigest()[:32]
-
-
-def _read_json_file(path: Path) -> dict[str, Any] | None:
-    try:
-        data = json.loads(read_regular_file(path).decode("utf-8"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
-
-
-def _recorded_worktree_git_dirs(top: Path) -> tuple[Path, Path]:
-    """(git dir, common dir) of a linked worktree `lcb worktree create` recorded; its `.git` file is never read.
-
-    The per-user index entry names the main git dir; that git dir's `lcb/worktrees` record must name the same
-    path and its admin dir `<common>/worktrees/<id>`, whose `gitdir` must name `top/.git` back (only checked:
-    a rewritten one makes lcb refuse, never choose another directory). Anything else is `foreign_git_dir`.
-    """
-    key, index = worktree_key(top), worktree_index_dir()
-    entry = _read_json_file(index / f"{key}.json") if index is not None else None
-    raw_common = entry.get("git_common_dir") if entry and entry.get("path") == str(top) else None
-    common = Path(raw_common) if isinstance(raw_common, str) and os.path.isabs(raw_common) else None
-    if common is None or not (_is_real_dir(common) and _looks_like_a_git_dir(common) and _is_real_dir(common / "lcb")):
-        raise _foreign_git_dir(top, "its .git is a file (a linked worktree), which lcb never reads, and "
-                                    "`lcb worktree create` has no record of it")
-    record = _read_json_file(common / "lcb" / WORKTREE_RECORDS / f"{key}.json")
-    raw_own = record.get("git_dir") if record and record.get("path") == str(top) else None
-    own = Path(raw_own) if isinstance(raw_own, str) else None
-    if own is None or own != common / "worktrees" / own.name or not _is_real_dir(own):
-        raise _foreign_git_dir(top, f"the worktree record under {common / 'lcb'} does not name its git dir")
-    if record.get("git_dir_id") != _dir_id(own):  # a plain `git worktree add` reusing the name gets a new dir
-        raise _foreign_git_dir(top, f"{own} is not the git dir `lcb worktree create` recorded for it")
-    # New records carry a per-creation generation token, mirrored by a private marker file in the admin dir:
-    # a git admin dir recreated at the same path with the same inode would no longer carry the marker. Records
-    # without the field (written before the token existed) keep their previous behaviour.
-    if "generation" in record:  # only an absent key is legacy; an explicit null is malformed
-        generation = record["generation"]
-        if not isinstance(generation, str) or not _VALID_GENERATION.fullmatch(generation):
-            raise _foreign_git_dir(top, f"the worktree record under {common / 'lcb'} has an invalid generation token")
-        try:
-            marker = read_regular_file(own / GENERATION_MARKER).decode("utf-8")
-        except (OSError, UnicodeDecodeError):
-            marker = None
-        if marker != generation + "\n":
-            raise _foreign_git_dir(top, f"{own / GENERATION_MARKER} does not match the recorded generation token")
-    try:
-        backlink = Path(read_regular_file(own / "gitdir").decode("utf-8").strip())
-    except (OSError, UnicodeDecodeError):
-        backlink = None
-    if backlink is None or not backlink.is_absolute() or backlink.resolve() != top / ".git":
-        raise _foreign_git_dir(top, f"{own / 'gitdir'} does not name {top / '.git'}")
-    return own, common
-
-
-def _dir_id(path: Path) -> str | None:
-    try:
-        st = path.lstat()
-    except OSError:
-        return None
-    return f"{st.st_dev}:{st.st_ino}"
-
-
-def record_worktree(top: Path, own: Path, common: Path) -> None:
-    """Record a worktree `lcb worktree create` just made: under `<common>/lcb/worktrees` and in the index."""
-    index = worktree_index_dir()
-    if index is None:
-        raise LcbError("HOME is not an absolute path, so lcb cannot record the worktree it made", EXIT_CLI_ERROR,
-                       code="no_worktree_index", details={"path": str(top)})
-    key = worktree_key(top)
-    generation = secrets.token_hex(16)  # fresh per creation: never a timestamp, ref name or git activity
-    write_state_file(own, GENERATION_MARKER, generation + "\n")
-    write_state_file(common, f"lcb/{WORKTREE_RECORDS}/{key}.json",
-                     json.dumps({"path": str(top), "git_dir": str(own), "git_dir_id": _dir_id(own),
-                                 "generation": generation}, sort_keys=True) + "\n")
-    index.mkdir(parents=True, exist_ok=True)
-    write_state_file(index, f"{key}.json", json.dumps({"path": str(top), "git_common_dir": str(common)},
-                                                      sort_keys=True) + "\n")
-
-
-def forget_worktree(top: Path, common: Path) -> None:
-    """Drop the record and index entry of a removed worktree. Best effort: a record left behind matches no
-    later worktree at that path, since it names the removed git dir's identity (`git_dir_id`)."""
-    index, key = worktree_index_dir(), worktree_key(top)
-    for path in (common / "lcb" / WORKTREE_RECORDS / f"{key}.json", *([index / f"{key}.json"] if index else [])):
-        try:
-            path.unlink()
-        except OSError:
-            pass
-
-
 def git_dirs(path: str | Path) -> tuple[Path, Path, Path] | None:
     """(work tree, git dir, common dir) of the repository around `path`, without reading a file the agent can write.
 
     The work tree is the nearest directory at or above `path` (resolved) holding `.git`. A real `.git`
     directory is both git dirs; a `commondir` planted in it is never followed (`check_commondir`). A `.git`
-    file is never read either: only a worktree `lcb worktree create` recorded is recognised
-    (`_recorded_worktree_git_dirs`). Any other `.git` raises `foreign_git_dir`; None when there is no `.git`.
+    file (a linked worktree) is never read either: any other `.git` raises `foreign_git_dir`; None when there is
+    no `.git`.
     """
     start = Path(path).resolve()
     for top in (start, *start.parents):
@@ -303,7 +198,7 @@ def git_dirs(path: str | Path) -> tuple[Path, Path, Path] | None:
             return top, dot_git, dot_git
         if not stat.S_ISREG(mode):
             raise _foreign_git_dir(top, f"{dot_git} is a symlink or not a regular file")
-        return (top, *_recorded_worktree_git_dirs(top))
+        raise _foreign_git_dir(top, "its .git is a file (a linked worktree), which lcb never reads")
     return None
 
 
@@ -372,7 +267,7 @@ def _commondir_problem(own: Path, common: Path) -> str | None:
         if not stat.S_ISDIR(own.lstat().st_mode):
             return f"{own} is no longer a directory"
     except FileNotFoundError:
-        return None  # removed (e.g. by `worktree remove`): nothing left for git to follow
+        return None  # removed: nothing left for git to follow
     except OSError as exc:
         return f"{own} cannot be read ({exc})"
     if own == common:
@@ -657,8 +552,7 @@ def head_sha(repo: str | Path) -> str | None:
 def resolve_git_index(repo: str | Path) -> Path | None:
     """Resolve the real git index file path via ``git rev-parse --git-path index``.
 
-    Handles linked worktrees (where ``.git`` is a file) and unborn repositories
-    (where no index file exists on disk yet, returning ``None``).
+    Handles unborn repositories (where no index file exists on disk yet, returning ``None``).
     """
     root = repo_root(repo)
     res = run_git(root, ["rev-parse", "--git-path", "index"], check=True)

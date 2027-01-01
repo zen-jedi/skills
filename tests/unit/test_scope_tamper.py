@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from lcb_worktree import lcb_worktree
 
 from conftest import SCRIPTS_DIR, git_run, init_git_repo
 from lib.git_ops import EXIT_OK, EXIT_STOP_FOR_HUMAN, LcbError, read_regular_file, write_state_file
@@ -323,26 +322,9 @@ def test_shell_reads_and_ordinary_edits_stay_allowed(tmp_path: Path, run_lcb: Ru
     assert decision == "allow", (command, reason)
 
 
-def test_worktree_record_lives_in_its_own_git_dir(temp_worktree: Path, run_lcb: Runner) -> None:
-    (temp_worktree / ".lcb-policy.json").write_text(json.dumps(POLICY) + "\n", encoding="utf-8")
-    git_run(temp_worktree, "add", "-A")
-    git_run(temp_worktree, "commit", "-qm", "policy")
-    _triage(run_lcb, temp_worktree.resolve())
-    record = _record(temp_worktree)
-    assert "worktrees" in record.parts and (record / "scope.json").is_file()
-    (temp_worktree / SCOPE).unlink()
-    assert _write(run_lcb, temp_worktree.resolve(), "src/app.py") == "deny"
-
-
 def test_lcb_writes_state_files_only_under_lcb(tmp_path: Path, run_lcb: Runner) -> None:
     repo = _repo(tmp_path)
     before = (repo / ".git" / "config").read_bytes()
     rc, out = _lcb(run_lcb, repo, "verify", "--receipt", ".git/config", "--", "pytest")
     assert rc != EXIT_OK and out["code"] == "invalid_path", out
     assert (repo / ".git" / "config").read_bytes() == before
-
-
-@pytest.fixture
-def temp_worktree(temp_repo: Path, clean_home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Overrides the shared fixture with a worktree lcb accepts (P1.U3, see `lcb_worktree`)."""
-    return lcb_worktree(monkeypatch, clean_home, temp_repo, "feature")

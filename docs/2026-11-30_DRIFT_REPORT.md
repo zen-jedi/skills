@@ -26,7 +26,7 @@ No drift detected.
 - **Missing public constant & fallback extractor coverage in `scripts/lib/ground.py`:**
   - Public extension constants defined in `scripts/lib/ground.py` (`PY_EXTENSIONS`, `TS_EXTENSIONS`, `TSX_EXTENSIONS`, `MD_EXTENSIONS`, `JSON_EXTENSIONS`, `SOURCE_EXTENSIONS`) are not referenced in `scripts/lib/README.md`.
   - `scripts/lib/README.md` (line 19) omits `_extract_regex_fallback_symbols`, which `_extract_symbols_for_text` invokes as its fifth symbol extractor for non-Python/TS/Markdown/JSON files.
-- **Incomplete CLI flag/choice coverage in `scripts/lib/guard.py`, `scripts/lib/worktree.py`, and `scripts/lib/pack.py`:**
+- **Incomplete CLI flag/choice coverage in `scripts/lib/guard.py`, `worktree.py` (same directory), and `scripts/lib/pack.py`:**
   - `scripts/lib/README.md` (line 15) omits flag lists for `scope lock-tests` (`--scope`, `--ref`, `--paths`/`--tests`), `scope show` (`--scope`), and positional `cmd` (`REMAINDER`) on `verify`.
   - `scripts/lib/README.md` (line 21) omits flags for `worktree` subcommands (`create`: positional `name` / `--name`, `--base`, `--path`; `status`: `--path`; `land-check` and `remove`: required `--path`, `--into`).
   - `scripts/lib/README.md` (line 23) omits explicit choices for `pack` (`--target`: `bare|antigravity|gemini|opencode|zcode|claude|codex|all`; `--format`: `dir|zip|tar.gz`), and line 34 omits `broken_symlink` validation plus `.json` parsing and embedded `"Use when"` frontmatter checks in `_validate_adapters_single_source`.

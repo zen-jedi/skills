@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 import pytest
-from p13_helpers import LCB, ROOT, clean_env, git, lcb, new_repo
+from p13_helpers import LCB, ROOT, clean_env, git, new_repo
 
 HOOKS = ROOT / "adapters/gemini/hooks/hooks.json"
 REFERENCE = ROOT / "docs/drafts/phase13-u24/before-tool.json"
@@ -96,15 +96,14 @@ def test_missing_or_conflicting_shell_data_is_refused(tmp_path):
 def test_worktree_record_survives_deleted_scope(tmp_path):
     repo = repo_at(tmp_path / "main")
     tree = tmp_path / "linked"
-    lcb(repo, "worktree", "create", "linked", "--path", tree, rc=0)
-    lcb(tree, "triage", "--targets", "src/app.py", "--verification-cmd", f"{sys.executable} -c pass", rc=0)
+    git(repo, "worktree", "add", "-q", "-b", "linked", str(tree))
     record = tree / git(tree, "rev-parse", "--git-path", "lcb")
-    assert record.is_dir() and record.resolve() != repo / ".git/lcb"
-    denied(invoke(tree, "write_file", {"file_path": "README.md"}), b"allowed_paths")
+    assert record.resolve() != repo / ".git/lcb"
+    denied(invoke(tree, "write_file", {"file_path": "README.md"}), b"cannot tell which git dir")
     git(tree, "rm", ".lcb-policy.json")
     git(tree, "commit", "-qm", "Only the worktree record remains")
-    (tree / ".lcb/scope.json").unlink()
-    denied(invoke(tree, "write_file", {"file_path": "src/app.py"}), b"scope")
+    record.mkdir()  # left by an lcb version that still worked in linked worktrees
+    denied(invoke(tree, "write_file", {"file_path": "src/app.py"}), b"cannot tell which git dir")
 
 
 def shim_env(tmp_path):

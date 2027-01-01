@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from lcb_worktree import lcb_worktree
 
 from conftest import SCRIPTS_DIR, git_run, init_git_repo
 from lib import policy as policy_mod
@@ -73,26 +72,6 @@ def test_profile_reads_the_policy_at_head_not_the_working_tree(tmp_path: Path) -
     assert sandbox.build_profile(repo) == before
     git_run(repo, "rm", "-q", "--cached", ".lcb-policy.json")  # staged deletion: still committed at HEAD
     assert sandbox.build_profile(repo) == before
-
-
-@pytest.fixture
-def make_worktree(clean_home: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., tuple[Path, Path]]:
-    """`make_worktree(repo)`: a linked worktree from `lcb worktree create`, and its git dir."""
-
-    def make(repo: Path, slug: str = "wt") -> tuple[Path, Path]:
-        wt = lcb_worktree(monkeypatch, clean_home, repo, slug)
-        return wt, (repo / ".git" / "worktrees" / wt.name).resolve()
-
-    return make
-
-
-def test_linked_worktree_denies_its_git_dir_by_absolute_path(tmp_path: Path, make_worktree: Callable[..., tuple[Path, Path]]) -> None:
-    repo = _repo(tmp_path)
-    wt, own = make_worktree(repo)
-    deny = sandbox.build_profile(wt)["permissions"]["deny"]
-    git_dir = own / "lcb"
-    assert f"Edit(/{git_dir}/**)" in deny, deny
-    assert not any(rule.startswith("Edit(./..") for rule in deny)
 
 
 @pytest.mark.parametrize("bad", ["/opt/my lcb/lcb.py", "/opt/*/lcb.py", "/opt/l;cb/lcb.py", "/opt/$(x)/lcb.py"])
@@ -369,17 +348,6 @@ def test_excluded_commands_refuse_a_gitfile_with_a_foreign_worktree(tmp_path: Pa
     assert (repo / ".lcb" / "scope.json").is_file() and (repo / ".git" / "lcb" / "scope.json").is_file()
 
 
-def test_linked_worktree_may_run_state_commands(tmp_path: Path, run_lcb: Runner, make_worktree: Callable[..., tuple[Path, Path]]) -> None:
-    repo = _repo(tmp_path)
-    wt, own = make_worktree(repo)
-    rc, out = _lcb(run_lcb, wt, "triage", "--targets", "src/app.py", "--verification-cmd", "pytest",
-                   "--allowed-paths", "src/**")
-    assert rc == 0, out
-    assert (own / "lcb" / "scope.json").is_file()
-    rc, out = _lcb(run_lcb, wt, "scope", "release")
-    assert rc == 0 and out.get("released") is True, out
-
-
 def test_a_worktree_elsewhere_is_refused(tmp_path: Path, run_lcb: Runner) -> None:
     # Its git dir could only come from its .git file, which the agent can rewrite.
     repo = _repo(tmp_path)
@@ -387,28 +355,18 @@ def test_a_worktree_elsewhere_is_refused(tmp_path: Path, run_lcb: Runner) -> Non
     git_run(repo, "worktree", "add", "-q", str(wt))
     rc, out = _lcb(run_lcb, wt, "scope", "show")
     assert rc == 3 and out.get("code") == "foreign_git_dir", out
-    assert "lcb.py worktree create" in out["error"] and "Next:" in out["error"], out
+    assert "separate clone" in out["error"] and "Next:" in out["error"], out
 
 
-def test_a_rewritten_worktree_gitfile_is_never_followed(tmp_path: Path, run_lcb: Runner, make_worktree: Callable[..., tuple[Path, Path]]) -> None:
+def test_a_rewritten_worktree_gitfile_is_never_followed(tmp_path: Path, run_lcb: Runner) -> None:
     repo, other = _repo(tmp_path), init_git_repo(tmp_path / "other", files={"x.txt": "x\n"})
-    wt, own = make_worktree(repo)
+    wt = tmp_path / "wt"
+    git_run(repo, "worktree", "add", "-q", str(wt))
     (wt / ".git").write_text(f"gitdir: {other / '.git'}\n", encoding="utf-8")
-    from lib.git_ops import git_dirs, run_git
-
-    assert git_dirs(wt) == (wt, own, (repo / ".git").resolve())  # the gitfile is not read
-    assert run_git(wt, ["rev-parse", "--absolute-git-dir"]).stdout.strip() == str(own)
     rc, out = _lcb(run_lcb, wt, "triage", "--targets", "src/app.py", "--verification-cmd", "pytest",
                    "--allowed-paths", "src/**")
-    assert rc == 0 and (own / "lcb" / "scope.json").is_file(), out
-
-
-def test_a_worktree_whose_admin_dir_names_another_gitfile_is_refused(tmp_path: Path, run_lcb: Runner, make_worktree: Callable[..., tuple[Path, Path]]) -> None:
-    repo = _repo(tmp_path)
-    wt, own = make_worktree(repo)
-    (own / "gitdir").write_text(f"{tmp_path / 'elsewhere' / '.git'}\n", encoding="utf-8")
-    rc, out = _lcb(run_lcb, wt, "scope", "show")
     assert rc == 3 and out.get("code") == "foreign_git_dir", out
+    assert not (other / ".git" / "lcb").exists() and not (wt / ".lcb").exists()
 
 
 def _armed_script(tmp_path: Path) -> tuple[Path, Path]:
@@ -541,33 +499,23 @@ def test_every_hook_mode_refuses_unsafe_config(
     assert not marker.exists()
 
 
-def test_profile_denies_git_config_of_a_linked_worktree(tmp_path: Path, make_worktree: Callable[..., tuple[Path, Path]]) -> None:
-    repo = _repo(tmp_path)
-    wt, own = make_worktree(repo)
-    common = (repo / ".git").resolve()
-    deny = sandbox.build_profile(wt)["permissions"]["deny"]
-    assert {f"Edit(/{common}/config)", f"Edit(/{common}/hooks/**)"} <= set(deny), deny
-    assert not any("config.worktree" in rule for rule in deny), deny  # missing: denying it breaks git (U3)
-    main = sandbox.build_profile(repo)["permissions"]["deny"]
-    assert {"Edit(./.git/config)", "Edit(./.git/hooks/**)"} <= set(main)
-    git_run(repo, "config", "extensions.worktreeConfig", "true")
-    git_run(wt, "config", "--worktree", "user.name", "wt")
-    git_run(repo, "config", "--worktree", "user.name", "main")
-    deny = sandbox.build_profile(wt)["permissions"]["deny"]
-    assert f"Edit(/{own}/config.worktree)" in deny, deny
-    assert "Edit(./.git/config.worktree)" in sandbox.build_profile(repo)["permissions"]["deny"]
-
-
-def test_profile_denies_what_decides_the_git_dir(tmp_path: Path, make_worktree: Callable[..., tuple[Path, Path]]) -> None:
+def test_profile_denies_what_decides_the_git_dir(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     deny = set(sandbox.build_profile(repo)["permissions"]["deny"])
     # Missing in a main git dir, so not denied (the sandbox would plant an unreadable file there); a planted
     # commondir is refused instead (`unexpected_commondir`).
     assert not deny & {"Edit(./.git/commondir)", "Edit(./.git/gitdir)"}, sorted(deny)
     assert "Edit(./.git)" not in deny  # a real .git directory: its files are listed one by one
-    wt, own = make_worktree(repo)
-    wt_deny = set(sandbox.build_profile(wt)["permissions"]["deny"])
-    assert {"Edit(./.git)", f"Edit(/{own}/commondir)", f"Edit(/{own}/gitdir)"} <= wt_deny, sorted(wt_deny)
+
+
+def test_profile_denies_git_config(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    deny = sandbox.build_profile(repo)["permissions"]["deny"]
+    assert {"Edit(./.git/config)", "Edit(./.git/hooks/**)"} <= set(deny)
+    assert not any("config.worktree" in rule for rule in deny), deny  # missing: denying it breaks git (U3)
+    git_run(repo, "config", "extensions.worktreeConfig", "true")
+    git_run(repo, "config", "--worktree", "user.name", "main")
+    assert "Edit(./.git/config.worktree)" in sandbox.build_profile(repo)["permissions"]["deny"]
 
 
 def test_every_git_call_disables_lazy_fetch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -13,7 +13,6 @@ from typing import Any
 
 import jsonschema
 import pytest
-from lcb_worktree import lcb_worktree
 
 from conftest import REPO_ROOT, SCHEMAS_DIR, git_run, init_git_repo
 from lib.git_ops import EXIT_CLI_ERROR, EXIT_MISSING_BINARY, EXIT_OK, EXIT_POLICY_FAIL, head_sha
@@ -91,36 +90,6 @@ def test_verify_receipt_pass_fail_missing_binary_and_mutation(temp_repo: Path, r
     mut_ok = run_lcb("--repo", str(temp_repo), "verify", "--allow-tree-mutation", "--", sys.executable, "-c", mut_allow_cmd)
     assert mut_ok.returncode == EXIT_OK
     assert json.loads(mut_ok.stdout)["passed"] is True
-
-
-def test_verify_and_guard_in_linked_worktree_and_1_byte_invalidation(temp_worktree: Path, run_lcb) -> None:
-    assert (temp_worktree / ".git").is_file()
-    _write_scope(
-        temp_worktree,
-        allowed_paths=["src/**"],
-        verification_cmd=f"{sys.executable} -c pass",
-    )
-    (temp_worktree / "src" / "app.py").write_text("def run():\n    return 10\n", encoding="utf-8")
-
-    # Verify passes in worktree.
-    v_res = run_lcb("--repo", str(temp_worktree), "verify", "--", sys.executable, "-c", "pass")
-    assert v_res.returncode == EXIT_OK
-
-    # Guard passes immediately after verify.
-    g_ok = run_lcb("--repo", str(temp_worktree), "guard", "--mode", "cli")
-    assert g_ok.returncode == EXIT_OK
-    g_ok_json = json.loads(g_ok.stdout)
-    _validate_schema("guard_result.schema.json", g_ok_json)
-    assert g_ok_json["verify_fresh"] is True
-
-    # 1-byte post-verify edit invalidates tree_hash and fails guard.
-    (temp_worktree / "src" / "app.py").write_text("def run():\n    return 11\n", encoding="utf-8")
-    g_stale = run_lcb("--repo", str(temp_worktree), "guard", "--mode", "cli")
-    assert g_stale.returncode == EXIT_POLICY_FAIL
-    g_stale_json = json.loads(g_stale.stdout)
-    _validate_schema("guard_result.schema.json", g_stale_json)
-    assert g_stale_json["verify_fresh"] is False
-    assert any(v["code"] == "stale_or_missing_verify_receipt" for v in g_stale_json["violations"])
 
 
 def test_scope_lock_tests_wave_flow_bug2(tmp_path: Path, run_lcb) -> None:
@@ -1621,9 +1590,3 @@ def test_hook_pretool_external_harness_memory_allowlist_and_security(
     _write_scope(temp_repo, allowed_paths=["src/**"], max_nontest_files=1, lane="stop_for_human")
     _assert_all_file_hooks_allow(allowed_memory_targets[0])
     _assert_all_file_hooks_deny("src/app.py")
-
-
-@pytest.fixture
-def temp_worktree(temp_repo: Path, clean_home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Overrides the shared fixture with a worktree lcb accepts (P1.U3, see `lcb_worktree`)."""
-    return lcb_worktree(monkeypatch, clean_home, temp_repo, "feature")

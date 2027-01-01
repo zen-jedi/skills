@@ -11,7 +11,7 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
 
 ## Subdirectories & System Boundaries
 
-- `scripts`: [`./scripts/README.md`](./scripts/README.md) — Top-level CLI dispatcher ([`scripts/lcb.py`](scripts/lcb.py), `[scripts/lcb.py:main]`) and [Python 3 standard-library modules](./scripts/lib/README.md) for Git operations, triage, guard decisions, grounding, worktrees and packaging.
+- `scripts`: [`./scripts/README.md`](./scripts/README.md) — Top-level CLI dispatcher ([`scripts/lcb.py`](scripts/lcb.py), `[scripts/lcb.py:main]`) and [Python 3 standard-library modules](./scripts/lib/README.md) for Git operations, triage, guard decisions, grounding and packaging.
 - `adapters`: [`./adapters/README.md`](./adapters/README.md) — Host integrations for `antigravity`, `claude`, `codex`, `gemini`, `opencode` and `zcode`, plus `git-hooks` and `github-actions`. The [Pi extension](SUPPORT.md#pausing-pi) handles pause and resume separately.
 - `skills/lcb-spec-plan`: [`./skills/lcb-spec-plan/SKILL.md`](./skills/lcb-spec-plan/SKILL.md) — Pre-code TBD interview, door marking, and wave slicing.
 - `skills/lcb-triage-gate`: [`./skills/lcb-triage-gate/SKILL.md`](./skills/lcb-triage-gate/SKILL.md) — Blast-radius triage & hard stop-criteria gate before reads/edits.
@@ -26,7 +26,7 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
 - **Stdlib-only & zero-fork discipline:** `[scripts/lib/pack.py:_validate_scripts_stdlib_only]` restricts `scripts/**/*.py` to Python stdlib plus internal `lib`/`scripts` imports; `[scripts/lib/pack.py:_validate_adapters_single_source]` forbids `SKILL.md` forks or copied 12-word skill prose anywhere under `adapters/`. `adapters/opencode` adds zero npm dependencies and exposes only `[adapters/opencode/index.mjs:lcbOpenCodePlugin]`.
 - **Containment, scope locks & hard `<=10` cap:** Target paths must resolve inside the repository root via `[scripts/lib/git_ops.py:realpath_in_repo]`; `[scripts/lib/triage.py:_handle_triage]` routes hard stop-criteria (`missing_oracle`, `mixed_tidy_and_fix`, `public_api_or_migration_seam`, `pre_pmf`) to `stop_for_human` (exit `4`); `[scripts/lib/guard.py:_evaluate_guard]` and `[scripts/lib/guard.py:_check_proposed_write]` cap non-test edits at `<= 10` per wave, protect locked baseline tests and `.lcb/` state, and verify hash-bound receipts (`[scripts/lib/guard.py:_check_verify_receipt]`).
 - **Fail-closed hooks with narrow external memory exception:** Git hooks (`pre-commit`, `pre-push`) and host tool and stop hooks (`hook-pretool`, `hook-stop`, `hook-claude-*`, `hook-codex-*`, `hook-gemini-*`, `hook-opencode-*`, `hook-zcode-*`) allow when `.lcb/scope.json` is absent, fail closed when active on writes they recognize or missing verification (reading a shell command is a hint, not a boundary: `docs/adr/0001-shell-writes.md`), and allow external harness memory writes only for structured file edit/patch tools via `[scripts/lib/guard.py:_is_allowed_external_write]` (never in `[scripts/lib/shell_guard.py:_check_run_command]`).
-- **Deterministic verification & packaging:** `[scripts/lib/worktree.py:handle_worktree_remove]` requires clean merged state (`land-check` `ok=True`) and never uses `--force`; `[scripts/lib/pack.py:handle_pack]` enforces strict validation, refuses target overwrites, gates unverified targets behind `--allow-unverified`, and checks output skill SHA-256 parity.
+- **Deterministic verification & packaging:** `[scripts/lib/pack.py:handle_pack]` enforces strict validation, refuses target overwrites, gates unverified targets behind `--allow-unverified`, and checks output skill SHA-256 parity.
 
 ### What each result establishes
 
@@ -48,7 +48,7 @@ a routing score or a cached analysis never replaces fresh acceptance.
 
 ## Global Side Effects
 
-- **Repository state & git object store:** `triage` (unless `--dry-run`), `scope lock-tests`, and `verify` create/update `.lcb/scope.json` and `.lcb/verify_receipt.json`; `[scripts/lib/git_ops.py:compute_tree_hash]` creates temporary index directories (`lcb-idx-`) and writes blob/tree objects to the git object store without modifying the real index; `worktree create`/`remove` create and delete branches (`lcb/<slug>`) and linked worktree directories (deleting `.lcb/` before removal).
+- **Repository state & git object store:** `triage` (unless `--dry-run`), `scope lock-tests`, and `verify` create/update `.lcb/scope.json` and `.lcb/verify_receipt.json`; `[scripts/lib/git_ops.py:compute_tree_hash]` creates temporary index directories (`lcb-idx-`) and writes blob/tree objects to the git object store without modifying the real index.
 - **Subprocesses & host hooks:** CLI subcommands spawn `git`, user verification commands (`shell=False`), and optional `tsc --noEmit`; POSIX Git hooks `exec` `lcb.py guard`; [OpenCode](adapters/opencode/README.md) uses `index.mjs` on 1.x and the `./server` export (`server.mjs`) on 2.x. Only the 1.x route supplies `LCB_ROOT` and `LCB_BIN` through `shell.env`.
 - **Bundle artifacts & stdio:** `[scripts/lib/pack.py:handle_pack]` writes bundle directories or reproducible `zip`/`tar.gz` archives with `pack_manifest.json`; all CLI commands emit JSON to stdout (`[scripts/lib/git_ops.py:json_emit]`) and diagnostics to stderr (`[scripts/lib/git_ops.py:diag]`).
 
@@ -96,7 +96,6 @@ python3 scripts/lcb.py scope lock-tests --paths "tests/*.spec.ts"
 python3 scripts/lcb.py verify -- pytest -v
 python3 scripts/lcb.py guard --mode cli
 python3 scripts/lcb.py ground --citations src/foo.py:bar --check-links
-python3 scripts/lcb.py worktree status
 python3 scripts/lcb.py validate --strict --require-skills --builtin-collisions
 python3 scripts/lcb.py pack --target antigravity --format dir --output /tmp/lcb-ag
 python3 scripts/lcb.py pack --target zcode --format dir --output /tmp/lcb-zcode --allow-unverified
@@ -342,7 +341,7 @@ On Linux the adapter runs under the system Python in a fresh Bubblewrap namespac
 | `0` | Pass / safe |
 | `1` | Unexpected internal or I/O error |
 | `2` | CLI usage, missing config, or schema/JSON error |
-| `3` | Policy / verification / grounding / worktree gate failure |
+| `3` | Policy / verification / grounding gate failure |
 | `4` | Stop-criteria triggered (`stop_for_human`) |
 | `5` | Required external binary missing (`verify` command or `tsc` with `--require-tsc`) or project-check infrastructure error (`observer_pin_mismatch`) |
 

@@ -9,7 +9,6 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from lcb_worktree import lcb_worktree
 
 from conftest import git_run, init_git_repo
 from lib import sandbox
@@ -49,21 +48,6 @@ def test_disabled_profile_neither_creates_nor_denies_a_missing_file(repo: Path, 
     settings = sandbox.build_profile(repo)
     assert not os.path.lexists(repo / ".git/config.worktree")
     assert "Edit(./.git/config.worktree)" not in settings["permissions"]["deny"]
-
-
-def test_linked_profile_protects_its_own_and_the_common_config(
-    repo: Path, clean_home: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    wt = lcb_worktree(monkeypatch, clean_home, repo, "topic")
-    git_run(repo, "config", "extensions.worktreeConfig", "true")
-    own = Path(git_run(wt, "rev-parse", "--absolute-git-dir").stdout.strip())
-    common = repo / ".git"
-    assert own != common
-    deny = sandbox.build_profile(wt)["permissions"]["deny"]
-    for directory in (own, common):
-        assert f"Edit(/{directory}/config.worktree)" in deny
-        assert (directory / "config.worktree").read_bytes() == b""
-    assert git_run(wt, "rev-parse", "HEAD").stdout == git_run(repo, "rev-parse", "HEAD").stdout
 
 
 def test_existing_worktree_config_is_preserved_in_place(repo: Path) -> None:

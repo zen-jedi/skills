@@ -244,41 +244,28 @@ def test_receipt_records_executed_test_files(tmp_path: Path) -> None:
     assert out_true["executed_test_files"] is None, out_true
 
 
-# --- D5b: one command matcher for guard and worktree land-check -------------------------------------------
-
-
-def _land_repo(tmp_path: Path) -> tuple[Path, Path]:
-    repo = _repo(tmp_path)
-    wt = tmp_path / "wt"
-    _, out = lcb(repo, "worktree", "create", "feat", "--path", str(wt), rc=0)
-    return repo, Path(out.get("path", wt))
+# --- D5b: the command matcher of guard --------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("shell", ["bash", "sh"])
-def test_land_check_accepts_the_shell_c_receipt_guard_accepts(tmp_path: Path, shell: str) -> None:
-    repo, wt = _land_repo(tmp_path)
+def test_guard_accepts_a_shell_c_receipt(tmp_path: Path, shell: str) -> None:
+    repo = _repo(tmp_path)
     compound = f"{PYTEST_CMD} && {PY} -c pass"
-    lcb(wt, "triage", "--targets", "src/app.py", "--allowed-paths", "src/**", "tests/**",
+    lcb(repo, "triage", "--targets", "src/app.py", "--allowed-paths", "src/**", "tests/**",
         "--verification-cmd", compound, rc=0)
-    lcb(wt, "verify", "--", shell, "-c", compound, rc=0)
-    rc_g, out_g = lcb(wt, "guard")
+    lcb(repo, "verify", "--", shell, "-c", compound, rc=0)
+    rc_g, out_g = lcb(repo, "guard")
     assert rc_g == 0 and out_g.get("verify_fresh") is True, out_g
-    rc, out = lcb(repo, "worktree", "land-check", "--path", str(wt))
-    assert out["scope_present"] is True and out["verify_fresh"] is True, out
-    assert "verify_receipt_cmd_mismatch" not in out["reasons"], out
-    assert rc == 0 and out["ok"] is True, out
 
 
-def test_land_check_and_guard_both_refuse_a_receipt_for_another_command(tmp_path: Path) -> None:
-    repo, wt = _land_repo(tmp_path)
+def test_guard_refuses_a_receipt_for_another_command(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
     compound = f"{PYTEST_CMD} && {PY} -c pass"
-    lcb(wt, "triage", "--targets", "src/app.py", "--allowed-paths", "src/**", "tests/**",
+    lcb(repo, "triage", "--targets", "src/app.py", "--allowed-paths", "src/**", "tests/**",
         "--verification-cmd", compound, rc=0)
-    lcb(wt, "verify", "--", "bash", "-c", f"{PY} -c pass", rc=0)
-    rc_g, out_g = lcb(wt, "guard")
+    lcb(repo, "verify", "--", "bash", "-c", f"{PY} -c pass", rc=0)
+    rc_g, out_g = lcb(repo, "guard")
     assert rc_g == 3 and "stale_or_missing_verify_receipt" in _violations(out_g), out_g
-    rc, out = lcb(repo, "worktree", "land-check", "--path", str(wt))
-    assert rc == 3 and out["reasons"] == ["verify_receipt_cmd_mismatch"], out
 
 
 # --- D5c: scope.json is validated against the schema's lane enum and cap minimum -------------------------

@@ -111,7 +111,7 @@ _NOT_SCOPE_RECORD = frozenset({WORKTREE_RECORDS, "stop_block.json"})
 def _read_record(record_dir: Path) -> tuple[bool, bytes | None, str | None]:
     """(recorded, record bytes, problem). An existing record directory without its file is a missing
     record (tampered); only `clear_scope_record` removes the directory itself. A directory that holds only
-    `lcb worktree create`'s worktree records (and the Claude Stop record) has no scope recorded. A sandbox
+    old worktree records (and the Claude Stop record) has no scope recorded. A sandbox
     placeholder (`is_sandbox_placeholder`) stands for a missing directory; any other non-directory is unusable."""
     if is_sandbox_placeholder(record_dir.parent, record_dir.name):
         return False, None, None
