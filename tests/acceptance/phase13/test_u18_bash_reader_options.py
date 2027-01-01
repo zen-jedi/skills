@@ -177,7 +177,7 @@ def test_recursive_check_and_shared_budget(repos, option, monkeypatch):
 
     def check(budget):
         return shell_guard._check_run_command(
-            repo, repo, None, command, set(), POLICY, check_write=guard._check_proposed_write,
+            repo, repo, None, command, POLICY, check_write=guard._check_proposed_write,
             _work_budget=budget,
         )
 

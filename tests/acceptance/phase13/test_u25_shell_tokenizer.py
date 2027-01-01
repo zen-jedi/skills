@@ -285,7 +285,7 @@ def test_one_reader_serves_the_live_guard(monkeypatch, repos):
 
     def check(source):
         return shell_guard._check_run_command(
-            repo, repo, None, source, set(), POLICY, check_write=guard._check_proposed_write,
+            repo, repo, None, source, POLICY, check_write=guard._check_proposed_write,
         )
 
     line = READS["trace-read"]

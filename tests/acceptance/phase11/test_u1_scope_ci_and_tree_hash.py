@@ -2,13 +2,13 @@
 
 Closes FOLLOWUPS lines 215 (tracked-then-ignored `.lcb/`), 218 (legacy re-triage lifts `stop_for_human` and
 accepts `verify -- true`), 219 (trivial oracle beside the locked tests), 223 (`bash -c` receipt refused by
-`worktree land-check`), 224 (`lane` enum and `max_nontest_files >= 0`) and 238 (`conftest.py` skips one of
+`worktree land-check`), 224 (`lane` enum) and 238 (`conftest.py` skips one of
 two locked tests in CI) per owner decision D1 (`docs/FOLLOWUPS.md` line 240).
 
 Planted negative controls (each asserts the exact exit code and `code`): a second `triage` against a
 `stop_for_human` scope, a loosening and a widening re-triage, `verify -- true` and four trivial-oracle
 selectors under an active scope with no `verification_cmd`, a `conftest.py` that skips one of two locked tests
-in CI, a hand-edited `lane` / negative `max_nontest_files`, a `bash -c` receipt for another command, and
+in CI, a hand-edited `lane`, a `bash -c` receipt for another command, and
 `scope lock-tests` onto a commit that edited a locked test. Positive regression controls (pass before and
 after the unit): scope-less policy-less `verify -- true` + `guard`, an honest run under a scope (executed-test
 count pinned), a clean CI change (executed count pinned), a re-triage with unchanged options, `lock-tests`
@@ -103,7 +103,6 @@ def test_retriage_cannot_lift_stop_for_human_without_policy(tmp_path: Path) -> N
     ("label", "retriage", "loosening_key"),
     [
         ("drop_locked_tests", ["--allowed-paths", "src/**", "tests/**", "--locked-tests"], "loosened"),
-        ("raise_cap", ["--allowed-paths", "src/**", "tests/**", "--max-nontest-files", "50"], "loosened"),
         ("widen_allowed_paths", ["--allowed-paths", "**"], "widening"),
     ],
 )
@@ -111,7 +110,7 @@ def test_retriage_cannot_loosen_or_widen_an_active_scope_without_policy(
     tmp_path: Path, label: str, retriage: list[str], loosening_key: str
 ) -> None:
     repo = _repo(tmp_path)
-    _triage_locked(repo, "--max-nontest-files", "3")
+    _triage_locked(repo)
     before = (repo / ".lcb" / "scope.json").read_bytes()
     rc, out = lcb(repo, "triage", "--targets", "src/app.py", *retriage)
     assert (rc, out.get("code")) == (3, "scope_widening_blocked"), (label, out)
@@ -268,12 +267,12 @@ def test_guard_refuses_a_receipt_for_another_command(tmp_path: Path) -> None:
     assert rc_g == 3 and "stale_or_missing_verify_receipt" in _violations(out_g), out_g
 
 
-# --- D5c: scope.json is validated against the schema's lane enum and cap minimum -------------------------
+# --- D5c: scope.json is validated against the schema's lane enum -----------------------------------------
 
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("lane", "stop-for-human"), ("lane", "Direct"), ("max_nontest_files", -5)],
+    [("lane", "stop-for-human"), ("lane", "Direct")],
 )
 def test_hand_edited_scope_outside_the_schema_is_invalid(tmp_path: Path, field: str, value: object) -> None:
     repo = _repo(tmp_path)
@@ -444,4 +443,4 @@ def test_tracked_then_ignored_lcb_end_to_end(tmp_path: Path, policy: bool) -> No
 
 
 def test_this_file_collects_expected_count(tmp_path: Path) -> None:
-    assert collected(Path(__file__), tmp_path / "home") == 48
+    assert collected(Path(__file__), tmp_path / "home") == 46

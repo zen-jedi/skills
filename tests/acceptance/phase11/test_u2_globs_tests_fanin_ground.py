@@ -7,8 +7,8 @@ links and `foo(1).md`) and 228 (single-package fan-in). `door_kind` is the addit
 
 Planted negative controls: a literal pattern naming a sibling file still leaves the edited file
 `out_of_scope`; a bracket-glob target naming a missing file stays exit 2 `missing_target`; a real
-non-test file under a `test` directory that is not a test root (`src/commands/test/run.ts`) still burns
-the non-test cap; four sibling importers, or six importers that are all tests, do not raise the seam; a
+non-test file under a `test` directory that is not a test root (`src/commands/test/run.ts`) still counts
+as non-test; four sibling importers, or six importers that are all tests, do not raise the seam; a
 broken reference-style link, an out-of-range comma line list and a 2-hop `export *` chain still fail;
 a symbol that really disappeared behind a barrel is still reported removed.
 """
@@ -189,28 +189,26 @@ POLYGLOT_TESTS = {
 }
 
 
-def test_polyglot_test_files_do_not_burn_the_nontest_cap(tmp_path: Path) -> None:
+def test_polyglot_test_files_do_not_count_as_nontest(tmp_path: Path) -> None:
     repo = new_repo(tmp_path / "repo", {"src/a.py": "x = 1\n"})
-    lcb(repo, "triage", "--targets", "src/a.py", "--allowed-paths", "**", "--max-nontest-files", "1",
+    lcb(repo, "triage", "--targets", "src/a.py", "--allowed-paths", "**",
         "--verification-cmd", VERIFY, rc=0, home=_home(tmp_path))
     write(repo, "src/a.py", "x = 2\n")
     for rel, text in POLYGLOT_TESTS.items():
         write(repo, rel, text)
     _rc, out = lcb(repo, "guard", "--mode", "cli", home=_home(tmp_path))
-    assert "nontest_file_cap_exceeded" not in [code for code, _ in _violations(out)], out
     assert out["nontest_files"] == ["src/a.py"], out
     assert sorted(out["test_files"]) == sorted(POLYGLOT_TESTS), out
     assert out["test_count"] == len(POLYGLOT_TESTS) == 5, out
 
 
-def test_planted_source_under_nested_test_dir_still_burns_the_cap(tmp_path: Path) -> None:
+def test_planted_source_under_nested_test_dir_still_counts_as_nontest(tmp_path: Path) -> None:
     repo = new_repo(tmp_path / "repo", {"src/a.py": "x = 1\n", "src/commands/test/run.ts": "export {}\n"})
-    lcb(repo, "triage", "--targets", "src/a.py", "--allowed-paths", "**", "--max-nontest-files", "1",
+    lcb(repo, "triage", "--targets", "src/a.py", "--allowed-paths", "**",
         "--verification-cmd", VERIFY, rc=0, home=_home(tmp_path))
     write(repo, "src/a.py", "x = 2\n")
     write(repo, "src/commands/test/run.ts", "export const changed = 1\n")
     _rc, out = lcb(repo, "guard", "--mode", "cli", home=_home(tmp_path))
-    assert ("nontest_file_cap_exceeded", None) in _violations(out), out
     assert out["nontest_count"] == 2, out
 
 
