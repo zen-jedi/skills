@@ -15,7 +15,6 @@ from pathlib import Path
 if __name__ == "__main__" and (
     "review" in sys.argv[1:]
     or any(a.split("=", 1)[0] == "--compact" for a in sys.argv[1:])
-    or ("goldfish" in sys.argv[1:] and any(a.split("=", 1)[0] == "--ref" for a in sys.argv[1:]))
 ):
     sys.dont_write_bytecode = True
 
@@ -108,12 +107,12 @@ def _root_parser() -> tuple[LcbArgumentParser, argparse._SubParsersAction]:
 
 def build_parser() -> LcbArgumentParser:
     """Construct the root CLI parser and register all subsystem subparsers."""
-    from lib import goldfish, ground, guard, pack, review, worktree
+    from lib import ground, guard, pack, review, worktree
     from lib import project_commands as project
     from lib import run_commands as run
 
     parser, subparsers = _root_parser()
-    for module in (triage, guard, ground, worktree, pack, goldfish, sandbox, run, review, project):
+    for module in (triage, guard, ground, worktree, pack, sandbox, run, review, project):
         module.register_subparsers(subparsers)
 
     _attach_global_options(parser, is_root=True)

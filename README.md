@@ -6,8 +6,7 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
 
 ### Tier Architecture
 
-- **Tier 0 (Bare Host)**: Python 3 stdlib-only CLI ([`scripts/lcb.py`](scripts/lcb.py)), 15 JSON schemas ([`schemas/`](schemas/)), POSIX Git hooks ([`adapters/git-hooks/`](adapters/git-hooks/)), CI workflow ([`adapters/github-actions/lcb-guard.yml`](adapters/github-actions/lcb-guard.yml)), and canonical [`skills/lcb-*/SKILL.md`](skills/). Requires only `python3` (`3.11+`), `git`, and POSIX `sh`.
-- **Tier 1 (Portable Goldfish)**: File-mediated `.lcb/goldfish_bundle.json` handoffs and grounded `[file:symbol]` / `[file:line]` verification via `lcb.py ground`. Fails closed (`GOLDFISH_UNAVAILABLE` / `NOT_RUN`) when no fresh-context child spawn exists, and never relies on host instruction exclusion (`#237`).
+- **Tier 0 (Bare Host)**: Python 3 stdlib-only CLI ([`scripts/lcb.py`](scripts/lcb.py)), 14 JSON schemas ([`schemas/`](schemas/)), POSIX Git hooks ([`adapters/git-hooks/`](adapters/git-hooks/)), CI workflow ([`adapters/github-actions/lcb-guard.yml`](adapters/github-actions/lcb-guard.yml)), and canonical [`skills/lcb-*/SKILL.md`](skills/). Requires only `python3` (`3.11+`), `git`, and POSIX `sh`.
 - **Tier 2 (Host Hook Enforcement)**: Thin host-specific wrappers under [`adapters/`](adapters/) backed by Tier 0 `lcb.py guard` (`PreToolUse` / `BeforeTool` / `Stop`). See [`SUPPORT.md`](SUPPORT.md) for live-probed vs `UNVERIFIED` hosts.
 
 ## Subdirectories & System Boundaries
@@ -53,11 +52,10 @@ a routing score or a cached analysis never replaces fresh acceptance.
 - **Subprocesses & host hooks:** CLI subcommands spawn `git`, user verification commands (`shell=False`), and optional `tsc --noEmit`; POSIX Git hooks `exec` `lcb.py guard`; [OpenCode](adapters/opencode/README.md) uses `index.mjs` on 1.x and the `./server` export (`server.mjs`) on 2.x. Only the 1.x route supplies `LCB_ROOT` and `LCB_BIN` through `shell.env`.
 - **Bundle artifacts & stdio:** `[scripts/lib/pack.py:handle_pack]` writes bundle directories or reproducible `zip`/`tar.gz` archives with `pack_manifest.json`; all CLI commands emit JSON to stdout (`[scripts/lib/git_ops.py:json_emit]`) and diagnostics to stderr (`[scripts/lib/git_ops.py:diag]`).
 
-Generated JSON follows the [scope][output:.lcb/scope.json], [receipt][output:.lcb/verify_receipt.json] and [bundle][output:.lcb/goldfish_bundle.json] schemas.
+Generated JSON follows the [scope][output:.lcb/scope.json] and [receipt][output:.lcb/verify_receipt.json] schemas.
 
 [output:.lcb/scope.json]: schemas/scope.schema.json
 [output:.lcb/verify_receipt.json]: schemas/verify_receipt.schema.json
-[output:.lcb/goldfish_bundle.json]: schemas/goldfish_bundle.schema.json
 
 ## Skills (`skills/`)
 
@@ -97,7 +95,6 @@ python3 scripts/lcb.py --repo /path/to/repo triage --targets src/foo.py
 python3 scripts/lcb.py scope lock-tests --paths "tests/*.spec.ts"
 python3 scripts/lcb.py verify -- pytest -v
 python3 scripts/lcb.py guard --mode cli
-python3 scripts/lcb.py goldfish pack
 python3 scripts/lcb.py ground --citations src/foo.py:bar --check-links
 python3 scripts/lcb.py worktree status
 python3 scripts/lcb.py validate --strict --require-skills --builtin-collisions
@@ -289,16 +286,15 @@ python3 tests/scenarios/run_opencode_build.py --case recovery --server http://12
 
 `python3 scripts/lcb.py --repo /path/to/project review start --ref HEAD` prints a JSON map. Save the returned `sha` and pass it to `--ref` to reproduce the map with the same LCB version, Python runtime and available Git history. Output goes to stdout. For a limited survey, add `--budget 20`. The budget counts the supported source files (Python, JavaScript and TypeScript within the size limit) whose evidence the map reports, parse failures included. The inventory still names every tracked path, and `remaining` lists files deferred by the budget. Deferred files carry no evidence, and edges found in them are left out.
 
-For a short handoff, add `--compact FILE` to either snapshot command. Choose a new file in an existing directory outside the checkout. Relative paths start at the caller's working directory.
+For a short handoff, add `--compact FILE` to `review start`. Choose a new file in an existing directory outside the checkout. Relative paths start at the caller's working directory.
 
 ```bash
 python3 scripts/lcb.py --repo /path/to/project review start --ref HEAD --compact /tmp/review-map.json
-python3 scripts/lcb.py --repo /path/to/project goldfish pack --ref HEAD --compact /tmp/goldfish-map.json
 ```
 
 The file contains the exact full UTF-8 JSON for the same options, including `--pretty`. Publication requires hard-link support and never replaces an existing file. Standard output is a `review-summary-v1` object of at most 50,000 bytes. It gives the commit, coverage, counts by reason and edge kind, up to ten priority areas and the file's absolute path, byte count and SHA-256 in `full_json`. Use the file for consumers that expect a map. Compact mode changes only delivery. To reduce inspection, use the review budget or shard options.
 
-Read `counts.remaining` (budget), `counts.shard_excluded` (other shards) and `counts.polyglot_pending` separately. A selected shard can be `inventoried` while other shards are still excluded. The summary counts the selected shard's `blob_reads` list and otherwise copies the map's polyglot read counter. Goldfish scope bundles and `--spec` packets do not accept `--compact`.
+Read `counts.remaining` (budget), `counts.shard_excluded` (other shards) and `counts.polyglot_pending` separately. A selected shard can be `inventoried` while other shards are still excluded. The summary counts the selected shard's `blob_reads` list and otherwise copies the map's polyglot read counter.
 
 Each area carries its Git object ID, package, status, reason, and incoming consumers found in the snapshot. The Python analyzer records candidate calls, literal handler registrations, dynamic dispatch, and queue handoffs with source lines. A handoff links two called functions when their queue operations use positional parameters and the caller passes the same named argument. Runtime routing, mutable registrations and outside callers require further investigation. JavaScript and TypeScript files have import-level coverage, including committed relative dependencies. Submodules, symlinks and sources larger than 1 MiB have explicit coverage boundaries. Other languages stay at the `no_source_analyzer` boundary unless you pass `--polyglot`.
 
@@ -324,7 +320,7 @@ Every area's `priority` comes from a static pass over the whole snapshot, whatev
 
 ### Independently check findings
 
-`goldfish pack --ref HEAD` emits the Stage C snapshot map on stdout and works in a repository without a scope. Give a trusted reviewer adapter and a contract pinned to that map's SHA to `review check`. The output directory must be outside the reviewed checkout and must not exist yet, with one exception: when it already holds a complete result for the same resolved SHA, contract and reviewer file, `review check` prints the saved report and writes nothing, so a run that died after publishing can retry the same argv. A saved `partial` result is neither reused nor replaced; remove the directory or name a new one.
+Give a trusted reviewer adapter and a contract pinned to the SHA of the `review start` map to `review check`. The output directory must be outside the reviewed checkout and must not exist yet, with one exception: when it already holds a complete result for the same resolved SHA, contract and reviewer file, `review check` prints the saved report and writes nothing, so a run that died after publishing can retry the same argv. A saved `partial` result is neither reused nor replaced; remove the directory or name a new one.
 
 ```sh
 python3 scripts/lcb.py --repo "$project" review check --ref HEAD \
@@ -333,7 +329,7 @@ python3 scripts/lcb.py --repo "$project" review replay --ref "$sha" \
   --contract "$evidence/contract.json" --case reads
 ```
 
-Each contract case names a component, claim, impact, contractual requirement and suspected cause. A runtime case supplies argv and two JSON observations: expected behavior and a specific counterexample. A dependency rule supplies `forbid_edge` with a source, target and edge kind. Optional `entry` requires a connected trace from that symbol to the component. See the [delivery contract](tests/scenarios/phase_d/queue_contract.json) and its [standalone reviewer](tests/scenarios/phase_d/queue_reviewer.py). That contract is pinned to the Stage A review stand (`3e88e0c9786ce76a602299dd99ee495b24236c20`, the `fixture_commit` in `tests/scenarios/results/phase_a_baseline.jsonl`); run against any other SHA it correctly gives `partial` with `stale_contract`. Like every other command, `review check`, `review replay` and `goldfish pack --ref` refuse a shallow clone (exit 3 `unexpected_shallow`) before anything is written; run `git fetch --unshallow` first.
+Each contract case names a component, claim, impact, contractual requirement and suspected cause. A runtime case supplies argv and two JSON observations: expected behavior and a specific counterexample. A dependency rule supplies `forbid_edge` with a source, target and edge kind. Optional `entry` requires a connected trace from that symbol to the component. See the [delivery contract](tests/scenarios/phase_d/queue_contract.json) and its [standalone reviewer](tests/scenarios/phase_d/queue_reviewer.py). That contract is pinned to the Stage A review stand (`3e88e0c9786ce76a602299dd99ee495b24236c20`, the `fixture_commit` in `tests/scenarios/results/phase_a_baseline.jsonl`); run against any other SHA it correctly gives `partial` with `stale_contract`. Like every other command, `review check` and `review replay` refuse a shallow clone (exit 3 `unexpected_shallow`) before anything is written; run `git fetch --unshallow` first.
 
 On Linux the adapter runs under the system Python in a fresh Bubblewrap namespace with a read-only copy of committed files, a private temporary directory and no network. It reads a JSON request containing the map and the case identifiers, components and contracts. Its stdout supplies the snapshot SHA and proposals with a case ID, file:line citations and optional map edges in traversal order. LCB validates their sources, checks the cross-component chain and independently executes the trusted contract commands in fresh namespaces. Before the reviewer runs, LCB starts a no-op in the same kind of namespace: if Bubblewrap is missing or cannot create it (for example inside an outer sandbox that forbids nesting), the review is partial with `isolation_unavailable` and nothing runs. Each process has its own timeout. The result directory preserves the contract, snapshot, reviewer output with adapter digest, and final findings.
 

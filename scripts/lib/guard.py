@@ -135,7 +135,6 @@ from .scope_rules import (
     resolve_audit_base,
     verify_report_args,
 )
-from .scope_rules import commands_match as _commands_match  # noqa: F401  (goldfish imports it from here)
 from .scope_rules import validate_scope as _validate_scope
 from .shell_guard import (
     _NEXT_LCB_STATE,

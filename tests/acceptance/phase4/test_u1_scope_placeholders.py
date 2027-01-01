@@ -58,11 +58,9 @@ def test_a_required_scope_is_missing_not_stopped(tmp_path: Path, place: str) -> 
 
 
 @pytest.mark.parametrize("place", PLACES)
-def test_guard_and_goldfish_see_no_scope(tmp_path: Path, place: str) -> None:
+def test_guard_sees_no_scope(tmp_path: Path, place: str) -> None:
     repo = _repo(tmp_path)
     rc, out = h.lcb_with(repo, _placeholders(repo, place), "guard", "--mode", "cli")
-    assert (rc, out.get("code")) == (2, "missing_scope"), out
-    rc, out = h.lcb_with(repo, _placeholders(repo, place), "goldfish", "pack")
     assert (rc, out.get("code")) == (2, "missing_scope"), out
 
 

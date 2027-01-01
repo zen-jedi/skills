@@ -730,7 +730,7 @@ def test_lcb_subcommands_review_fixes(cmd: str, expected: list[str]) -> None:
 
 def test_lcb_known_subcommands_come_from_this_repos_parser() -> None:
     known = run_eval.lcb_known_subcommands()
-    assert {"triage", "scope", "verify", "guard", "prove-test", "goldfish", "review", "project"} <= known
+    assert {"triage", "scope", "verify", "guard", "prove-test", "review", "project"} <= known
     assert not {"help", "lock-tests", "frobnicate"} & known
 
 

@@ -35,9 +35,9 @@ Cover the entire task with `lcb.py --repo . ground --diff <base>..<tip> --check-
 
 Ratchet the doc-budget manifest down, keeping **`>=5%` headroom**: `(ceiling - words) / ceiling >= 0.05`.
 
-## 4. Verification & Tier 1 Goldfish
+## 4. Verification
 
-Run repo doc-budget, link/reference, type, export-doc, and package/doc test gates via `lcb.py --repo . verify -- <cmd> && lcb.py --repo . guard`. A wrapped command must be in `verify_commands` and skips the empty-oracle check. When pruning `AGENTS.md` by `>20%`, run `lcb.py --repo . goldfish pack` (never hand-write `goldfish_bundle`) for fresh-context checks or record `GOLDFISH_UNAVAILABLE` / `NOT_RUN`.
+Run repo doc-budget, link/reference, type, export-doc, and package/doc test gates via `lcb.py --repo . verify -- <cmd> && lcb.py --repo . guard`. A wrapped command must be in `verify_commands` and skips the empty-oracle check.
 
 ## Red Flags
 

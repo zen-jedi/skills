@@ -419,7 +419,7 @@ def _analyse(root, path, oid, files, packages, area, *, discovery=False, index=N
 
 
 def snapshot_map(root, ref, budget=None, *, analyse=_analyse, polyglot=False, shard_paths=None, read_counter=None):
-    """Map the committed snapshot `ref` resolves to; `review start`, `goldfish pack --ref` and `review check` share it.
+    """Map the committed snapshot `ref` resolves to; `review start` and `review check` share it.
 
     `polyglot=True` (the opt-in `review start --polyglot` mode) additionally reads C/Go/Rust/Java/SQL
     sources and emits direct, unambiguous in-project call edges for them. The default output and

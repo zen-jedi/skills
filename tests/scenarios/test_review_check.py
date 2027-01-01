@@ -71,7 +71,7 @@ def test_independent_delivery_check_and_saved_failure(tmp_path, sandbox):
     git_run(repo, "add", "worker.py")
     (repo / "worker.py").write_text("dirty")
     before = checkout(repo)
-    bundle = cli(repo, "goldfish", "pack", "--ref", sha)
+    bundle = cli(repo, "review", "start", "--ref", sha)
     dest = tmp_path / "report"
     result = check(repo, dest, change_contract(tmp_path / "input.json", sha))
     assert result["sha"] == sha and result["status"] == "complete"

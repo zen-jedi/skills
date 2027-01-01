@@ -204,9 +204,8 @@ used the `skills` Git tree `6350792c0687c9f9430ebc70bd361a3c9906a686` from
 1. For each row run two series. Give each series a private bubblewrap
    namespace with loopback only, a fresh home and a synthetic Git repository.
    Copy the seven skills into the indicated project directory. Put distinct
-   markers in the project instruction file, a parent prompt and the file
-   `.lcb/goldfish_bundle.json`. Use a minimal JSON marker fixture, without
-   inferring bundle schema validity. Share the home and project across the
+   markers in the project instruction file, a parent prompt and a JSON
+   file under `.lcb/`. Use a minimal JSON marker fixture. Share the home and project across the
    three processes in a series. Do not resume a previous session.
 2. Use a local scripted endpoint with placeholder credentials. Select
    Anthropic Messages for Claude, a custom Responses provider for Codex,
@@ -753,9 +752,3 @@ with simulated events. Separate offline CLI checks used a local provider
 that could propose a file write. They verified zero provider requests on
 wait, cancellation while streaming, shell denial, pause restoration and
 a successful write after an explicit resume.
-
-## Generated files
-
-The [Goldfish bundle][output:.lcb/goldfish_bundle.json] schema describes this worktree output.
-
-[output:.lcb/goldfish_bundle.json]: ../schemas/goldfish_bundle.schema.json

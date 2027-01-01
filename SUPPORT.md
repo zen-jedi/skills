@@ -101,8 +101,8 @@ extension interfaces only ([docs/F3-INTEGRATION.md](docs/F3-INTEGRATION.md)):
 
 | Component | Requirement | Status | Notes |
 |---|---|---|---|
-| `scripts/lcb.py` | Python 3.11+ stdlib only, `git` and `ssh-keygen` in `/usr/bin`, `/bin`, `/usr/local/bin` or `/opt/homebrew/bin` (not from `PATH`, except on Windows), POSIX `sh` | Verified on Linux | `15` subcommands (`triage`, `hook`, `scope`, `verify`, `guard`, `ground`, `worktree`, `prove-test`, `validate`, `pack`, `goldfish`, `sandbox-profile`, `run`, `review`, `project`); AST-checked stdlib-only |
-| `schemas/` | JSON Schema drafts (`15` files) | Verified | Covers `alignment_review`, `goldfish_bundle`, `ground_result`, `guard_result`, `pack_manifest`, `policy`, `project_spec`, `project_spec-v2.1`, `prove_receipt`, `release_receipt`, `review_finding`, `run`, `scope`, `triage_result`, `verify_receipt` |
+| `scripts/lcb.py` | Python 3.11+ stdlib only, `git` and `ssh-keygen` in `/usr/bin`, `/bin`, `/usr/local/bin` or `/opt/homebrew/bin` (not from `PATH`, except on Windows), POSIX `sh` | Verified on Linux | `14` subcommands (`triage`, `hook`, `scope`, `verify`, `guard`, `ground`, `worktree`, `prove-test`, `validate`, `pack`, `sandbox-profile`, `run`, `review`, `project`); AST-checked stdlib-only |
+| `schemas/` | JSON Schema drafts (`14` files) | Verified | Covers `alignment_review`, `ground_result`, `guard_result`, `pack_manifest`, `policy`, `project_spec`, `project_spec-v2.1`, `prove_receipt`, `release_receipt`, `review_finding`, `run`, `scope`, `triage_result`, `verify_receipt` |
 | `adapters/git-hooks/` | POSIX `sh` (`pre-commit`, `pre-push`) | Verified | Delegates to `scripts/lcb.py guard --mode pre-commit\|pre-push`; tested with real `git commit` / `git push` hooks |
 | `adapters/github-actions/` | GitHub Actions workflow (`lcb-guard.yml`) | Static / CI Stub | Runs `guard --mode ci --base-ref <base> --run-verify` with `scripts/` taken from the base commit, then `ground --diff ... --check-links`. Authoritative only when the workflow itself cannot be changed by the pull request (see note 7) |
 | Reproducible `bare.zip` | `lcb.py pack --target bare --format zip --output PATH` | Verified | Read `files_count` (including `pack_manifest.json`) and `archive_sha256` from the command’s JSON output. The manifest lists each payload file with its mode and SHA-256. Two builds from the same checkout and toolchain must match byte for byte. |
@@ -480,7 +480,7 @@ the release and efficacy experiments.
 To repeat the comparison, mount the skills and a synthetic workspace
 read-only. Give the parent a unique label in its prompt and no tools.
 In a fresh process, allow only `read` and request the label in
-`.lcb/goldfish_bundle.json` together with any visible parent label.
+a JSON file under `.lcb/` together with any visible parent label.
 Then compare two identical requests for the bundle label and a different
 label placed only in the workspace's `AGENTS.md`. Use `--no-session`,
 `--no-skills --skill /skills`, `--no-extensions`, `--no-mcp` and fresh
@@ -561,7 +561,7 @@ The four-skill results come from the [original benchmark](docs/EVAL_REPORT.md).
 The [later inventory checks](#seven-skill-inventory-on-2026-12-19) cover seven
 skills and nine reference files. Discovery alone does not qualify a hook.
 
-| Host / Harness | Version | Tier 1 (Goldfish Spawn) | Tier 2 (Host Hooks / Bundle) | Status | Verified Capabilities & Limits |
+| Host / Harness | Version | Fresh-context spawn | Tier 2 (Host Hooks / Bundle) | Status | Verified Capabilities & Limits |
 |---|---|---|---|---|---|
 | `agy` (Antigravity CLI) | `1.5.18` | Verified (`NOT_AVAILABLE` parent isolation; **inherits workspace `AGENTS.md` `#237`**) | Verified (`hooks.json` `PreToolUse` + `Stop`) | **PROBED** | In the original clean `$TMP_HOME`, `agy plugin install .` installed all four benchmark skills. `agy plugin validate --strict --json` reported `0` errors / `0` warnings on repo root and packed `--target antigravity` bundle (`24` files; deterministic `antigravity.zip` SHA-256 recorded in [`docs/EVAL_REPORT.md`](docs/EVAL_REPORT.md)). Parent-only canary passes (`secret_leaked: false`), **but `#237` confirmed**: `agy -p` injects workspace `AGENTS.md` into Goldfish context without file-read tool calls (`agents_md_inherited: true`, `read_agents_via_tool: false`). Tier 2 `--tier2-hooks` (`hooks.json`) passed `t2` gates cleanly at `+9.4%` vs the 3-run Tier 0+1 mean (`+31.4%` vs paired r1). [Separate 1.6.0 Stop capture](#antigravity-stop-on-2026-12-20) confirms the repeat flag. |
 | `opencode` | `1.19.3` | Verified (`NOT_VISIBLE` parent isolation; inherits workspace `AGENTS.md`). [Native handoff](#native-cli-handoffs-on-2026-12-22) on 2.6.4 with a scripted provider | Verified native plugin (`adapters/opencode/index.mjs`: `config` + `shell.env` + `tool.execute.before` + `session.idle`) | **`UNVERIFIED`** (the 1.x file plugin does not load on OpenCode `2.4.3`; headless `scripts/lib/opencode.py` is the verified route) | On 1.19.3 both `--pure` (`opencode debug skill --pure`) and non-`--pure` (`opencode debug config`, `opencode debug skill`) discovered all four benchmark skills. The latter loaded `./adapters/opencode/index.mjs` (`config` registers `skills/` + `external_directory` allow rules for `scripts/*`, `scripts/**`, `skills/*`, `skills/**`; `shell.env` injects `LCB_ROOT`/`LCB_BIN`). `pytest` and Node E2E verify `tool.execute.before` and `session.idle` against `scripts/lcb.py` (`edit`/`write`/`apply_patch`/`bash`+`workdir`, `hook-opencode-pretool`/`hook-opencode-stop`). Live free model (`opencode/deepseek-v4.1-flash-free`) executed `lcb.py triage` (`exit 4`, `stop_for_human`), reported injected `LCB_ROOT` and `4` `lcb-*` skills with the packed plugin, and passed `--pure` Goldfish canary (`NOT_VISIBLE`, while inheriting workspace `AGENTS.md`). **Caveat (`--pure`)**: without loading the plugin or explicit `permission.external_directory` config, headless `opencode run --pure` auto-rejects reads outside the project directory. |
@@ -577,7 +577,7 @@ skills and nine reference files. Discovery alone does not qualify a hook.
 
 ## Host-Specific Notes & Fail-Closed Guarantees
 
-1. **Tier 1 Goldfish Fail-Closed Rule**: Because both `agy 1.5.18` (`#237`) and `opencode 1.19.3 --pure` automatically load workspace `AGENTS.md` into fresh sessions, `lcb` skills never assume host instruction exclusion. Goldfish bundles (`.lcb/goldfish_bundle.json`) must exclude parent rationalizations, and when no fresh-context spawn mechanism is available or succeeds, skills must report `GOLDFISH_UNAVAILABLE` or `NOT_RUN` (never `"PASS"`).
+1. **Fresh sessions load `AGENTS.md`**: Because both `agy 1.5.18` (`#237`) and `opencode 1.19.3 --pure` automatically load workspace `AGENTS.md` into fresh sessions, `lcb` skills never assume host instruction exclusion.
 2. **`agy` `hooks.json` Path Rule**: `adapters/antigravity/hooks.json` uses an absolute `$LCB_ROOT/scripts/lcb.py` or, with the variable unset, `./scripts/lcb.py` in the hook working directory. If no guard answers, PreToolUse denies and Stop warns. Only a confirmed top-level boolean `continuationActive: true` still readable on stdin releases a repeated Stop. A guard reply takes precedence. The adapter avoids `$PLUGIN_ROOT` because `agy plugin validate --strict` warns about it.
 3. **OpenCode native plugin and external directories**. The [2.5.1 integration check](docs/F3-INTEGRATION.md) used the `./server` export (`server.mjs`), `execute.before` and `experimental.idle`. The following describes the 1.x plugin. `adapters/opencode/index.mjs` registers the bundle's `skills/` directory and automatically appends narrow `permission.external_directory` `"allow"` rules for `scripts/*`, `scripts/**`, `skills/*`, and `skills/**` in `config(cfg)`, injects `LCB_ROOT`/`LCB_BIN` in `shell.env`, and enforces `python3 scripts/lcb.py guard --mode hook-opencode-pretool|hook-opencode-stop` via `tool.execute.before` and `session.idle`, passing the host `ctx.worktree` as `--project-root` when present; `--require-policy` (trusted-CLI-only enrollment in mandatory committed `.lcb-policy.json`) is supported the same way (unit-tested only for this option). Packaging stays `unverified`. In headless `--pure` runs without loaded plugins, keep `scripts/` and `schemas/` inside the target repository or explicitly allow the external scripts path in `opencode.json` (`permission.external_directory` / `references`) so tool reads are not auto-rejected.
 4. **Verification Evidence**: Raw canary and eval logs live under [`tests/scenarios/results/`](tests/scenarios/results/) (specifically [`canaries.jsonl`](tests/scenarios/results/canaries.jsonl) and [`canaries_agy.jsonl`](tests/scenarios/results/canaries_agy.jsonl)). See [`docs/EVAL_REPORT.md`](docs/EVAL_REPORT.md) for the full benchmark, discovery confusion matrix, and canary breakdown.
@@ -641,9 +641,8 @@ Offline verification: `python3 tests/scenarios/results/blind_h_freehand_20261212
 
 ## Generated files
 
-The [Goldfish bundle][output:.lcb/goldfish_bundle.json] and [scope][output:.lcb/scope.json] schemas describe these worktree outputs.
+The [scope][output:.lcb/scope.json] schema describes this worktree output.
 
-[output:.lcb/goldfish_bundle.json]: schemas/goldfish_bundle.schema.json
 [output:.lcb/scope.json]: schemas/scope.schema.json
 
 ## Checking the earlier matrices

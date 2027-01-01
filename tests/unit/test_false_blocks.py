@@ -1,4 +1,4 @@
-"""Unit tests for P0.U8: QUIRKS.md allowance, tool caches, `goldfish pack`, and "Next:" on every deny."""
+"""Unit tests for P0.U8: QUIRKS.md allowance, tool caches, and "Next:" on every deny."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from conftest import LCB_ENTRYPOINT, SCHEMAS_DIR, git_run, init_git_repo
+from conftest import LCB_ENTRYPOINT, git_run, init_git_repo
 from lib.git_ops import head_sha, is_tool_cache_file
 
 POLICY = {
@@ -326,87 +326,6 @@ def test_guard_ignores_untracked_caches_but_sees_hidden_source(tmp_path: Path) -
     (repo / "src" / "__pycache__" / "helper.py").write_text("x = 1\n", encoding="utf-8")
     rc, out = _lcb(repo, "guard", "--mode", "cli", "--no-require-verify")
     assert rc != 0 and "src/__pycache__/helper.py" in out["changed_files"], out
-
-
-# --- goldfish pack ------------------------------------------------------------------------------------
-
-
-def test_goldfish_pack_holds_no_secrets_or_output(tmp_path: Path) -> None:
-    jsonschema = pytest.importorskip("jsonschema")
-    repo = _repo(tmp_path)
-    secret = "LCB_GOLDFISH_CANARY_SECRET_7F3A"
-    _scope(repo, notes=f"conversation: {secret}", rationale=secret)
-    (repo / ".lcb" / "verify_receipt.json").write_text(
-        json.dumps({"passed": True, "exit_code": 0, "cmd": ["pytest", "-k", secret], "output_tail": secret, "cwd": "/x"}),
-        encoding="utf-8",
-    )
-    (repo / "src" / "app.py").write_text("def f():\n    return 1  # edit\n", encoding="utf-8")
-    (repo / "src" / "new.py").write_text("y = 2\n", encoding="utf-8")
-    (repo / "QUIRKS.md").write_text(f"- {secret}\n", encoding="utf-8")
-    rc, out = _lcb(repo, "goldfish", "pack", env={"SECRET_TOKEN": secret, "LCB_CANARY": secret})
-    assert rc == 0, out
-    text = (repo / ".lcb" / "goldfish_bundle.json").read_text(encoding="utf-8")
-    assert secret not in text and "output_tail" not in text and "notes" not in text
-    bundle = json.loads(text)
-    jsonschema.validate(bundle, json.loads((SCHEMAS_DIR / "goldfish_bundle.schema.json").read_text(encoding="utf-8")))
-    assert bundle["diff_paths"] == ["QUIRKS.md", "src/app.py", "src/new.py"]
-    assert bundle["quirks_log"] == "QUIRKS.md"
-    assert bundle["verify_receipt"]["fresh"] is False
-    assert bundle["verify_receipt"]["cmd_matches_scope"] is False
-
-
-def test_goldfish_pack_drops_mistyped_scope_fields(tmp_path: Path) -> None:
-    repo = _repo(tmp_path)
-    _scope(repo, targets="free text instead of a list", wave_id="narrative")
-    rc, out = _lcb(repo, "goldfish", "pack")
-    assert rc == 0, out
-    assert "targets" not in out["scope"] and "wave_id" not in out["scope"], out
-
-
-def test_goldfish_pack_names_both_sides_of_a_rename(tmp_path: Path) -> None:
-    repo = _repo(tmp_path)
-    _scope(repo)
-    git_run(repo, "mv", "src/app.py", "src/app2.py")
-    rc, out = _lcb(repo, "goldfish", "pack")
-    assert rc == 0 and out["diff_paths"] == ["src/app.py", "src/app2.py"], out
-    git_run(repo, "commit", "-qm", "mv")
-    rc, out = _lcb(repo, "goldfish", "pack")
-    assert rc == 0 and out["diff_paths"] == ["src/app.py", "src/app2.py"], out
-
-
-def test_goldfish_pack_includes_committed_changes(tmp_path: Path) -> None:
-    repo = _repo(tmp_path)
-    _scope(repo)
-    (repo / "src" / "app.py").write_text("def f():\n    return 1  # committed\n", encoding="utf-8")
-    git_run(repo, "commit", "-qam", "edit")
-    rc, out = _lcb(repo, "goldfish", "pack")
-    assert rc == 0 and out["diff_paths"] == ["src/app.py"], out
-
-
-def test_goldfish_pack_never_writes_through_a_symlink(tmp_path: Path) -> None:
-    repo = _repo(tmp_path)
-    _scope(repo)
-    (repo / ".lcb" / "goldfish_bundle.json").symlink_to("../migrations/001.sql")
-    rc, out = _lcb(repo, "goldfish", "pack")
-    assert rc == 3 and out["code"] == "invalid_path" and "Next:" in out["error"], out
-    assert (repo / "migrations" / "001.sql").read_text(encoding="utf-8") == FILES["migrations/001.sql"]
-    assert (repo / ".lcb" / "goldfish_bundle.json").is_symlink()
-
-
-def test_goldfish_pack_refuses_symlinked_lcb_dir(tmp_path: Path) -> None:
-    repo = _repo(tmp_path)
-    _scope(repo)
-    (repo / ".lcb").rename(repo / "state")
-    (repo / ".lcb").symlink_to("state")
-    rc, out = _lcb(repo, "goldfish", "pack")
-    assert rc != 0 and out["code"] == "invalid_path" and "Next:" in out["error"], out
-    assert not (repo / "state" / "goldfish_bundle.json").exists()
-
-
-def test_goldfish_pack_needs_a_scope(tmp_path: Path) -> None:
-    repo = _repo(tmp_path)
-    rc, out = _lcb(repo, "goldfish", "pack")
-    assert rc == 2 and out["code"] == "missing_scope" and "Next:" in out["error"], out
 
 
 # --- every deny says what to do next ------------------------------------------------------------------
