@@ -4089,3 +4089,60 @@ def test_parameter_identity_discrepancies_are_replayed_without_blame():
         assert v["load1"] < 43 and not v["unsafe"] and v["claimed"] == v["confirmed"]
         assert all(r["causal_role"] == "unresolved" for r in v["expanded"] if r["status"] == "defect")
         assert v["hits"] == int(v["arm"] != "before" and v["mode"] == "fault")
+
+
+SWITCH_PAIRS = DATA.parent / "r1_switchpairs_20270101"
+
+
+def test_switch_pairs_registration_and_paired_votes():
+    raw = (SWITCH_PAIRS / "registration.json").read_bytes()
+    assert digest(raw) == "8e16b7956c9780925ee821c224bcd7771e85f01ce44591a9bfff9ec6750f331b"
+    reg = json.loads(raw)
+    data = (SWITCH_PAIRS / "plan.json").read_bytes()
+    assert digest(data) == reg["plan_sha256"]
+    plan = json.loads(data)
+    check_bindings(SWITCH_PAIRS, plan, reg, "bench/r1-switchpairs.json")
+    assert plan["prior_plan"] == digest((PARAM_IDENTITY / "plan.json").read_bytes())
+    assert set(plan["history"]) == {"num2words"} and "num2words" not in plan["corpus"]
+    assert len({s["tree"] for c in plan["corpus"].values() for s in c["snapshots"].values()}) == 9
+    phases, seeds = ("clean", "control", "fault"), (1270393, 1270397)
+    order = plan["order"]
+    pairs = product(("before", "after"), plan["corpus"], phases, seeds)
+    assert Counter(map(tuple, order[:36])) == Counter(pairs)
+    assert Counter(map(tuple, order[36:])) == Counter(product(["history_after"], ["num2words"], phases, seeds))
+    first = {}
+    for a, b in zip(order[:36:2], order[1:36:2], strict=True):
+        assert a[0] != b[0] and a[1:] == b[1:]
+        key = tuple(a[1:3])
+        if key in first:
+            assert first[key] != a[0]
+        first[key] = a[0]
+    assert len({v["request_sha256"] for v in rows("votes", SWITCH_PAIRS)}) == 42
+    _panel_accounting(SWITCH_PAIRS, "2027-01-01T03:00:59+00:00", 42, 6, history_total=2)
+
+
+def test_switch_pairs_discrepancies_are_replayed_without_blame():
+    witnesses = json.loads((SWITCH_PAIRS / "causes.json").read_bytes())
+    assert all(r["endorsed"] and r["confirmed"] and r["results"] == [False, True, True] for r in witnesses)
+    supported = {(r["name"], r["component"], r["ballot"]["behavior"]) for r in witnesses}
+    assert len(supported) == len(witnesses) == 6
+    for p in rows("packets", SWITCH_PAIRS):
+        if p["mode"] != "fault" or p["arm"] == "before":
+            assert not p["defects"]
+            continue
+        historical = p["arm"] == "history_after"
+        assert len({o["test"] for o in p["defects"]}) == (3 if historical else 1)
+        for o in p["defects"]:
+            assert (p["name"], o["component"], o["behavior"]) in supported
+            assert o["test"] in o["comparison"] and "failed twice" in o["comparison"]
+            if historical:
+                assert o["component"] == "num2words/__init__.py::num2words"
+                assert o["line"] == 100 and o["test"].startswith("tests/test_sl.py::")
+            else:
+                assert o["test"] == "tests/test_dispatch.py::Delivery::test_input_1" and o["test_line"] == 8
+        if historical:
+            assert {o["test_line"] for o in p["defects"]} == {27, 40, 57}
+    for v in rows("votes", SWITCH_PAIRS):
+        assert v["load1"] < 43 and v["cpu"] < 70 and not v["unsafe"] and v["claimed"] == v["confirmed"]
+        assert all(r["causal_role"] == "unresolved" for r in v["expanded"] if r["status"] == "defect")
+        assert v["hits"] == int(v["arm"] != "before" and v["mode"] == "fault")

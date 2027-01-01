@@ -445,6 +445,35 @@ def _root_unittest_lines(module, lines):
         yield from (call.lineno for call, _ in direct_assertions(method, lines))
 
 
+def _boolean_defaults(function):
+    """Keyword-addressable switches only. True and 1 are different contracts."""
+    args = function.args
+    positional = args.posonlyargs + args.args
+    pairs = zip(positional[len(positional) - len(args.defaults):], args.defaults, strict=True)
+    for param, value in (*pairs, *zip(args.kwonlyargs, args.kw_defaults, strict=True)):
+        if param not in args.posonlyargs and isinstance(value, ast.Constant) and type(value.value) is bool:
+            yield param.arg, value.value
+
+
+def _switch_inputs(module, lines):
+    """Static leads. A prior assertion in the same test can stop execution."""
+    for method in testcase_methods(module):
+        for stmt in method.body:
+            if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
+                continue
+            for call, expected in direct_assertions(stmt, lines):
+                if (not isinstance(call.func, ast.Name) or call is not stmt.value.args[0]
+                        or type(expected) not in (int, str, bool)
+                        or not all(isinstance(arg, ast.Constant) for arg in call.args)
+                        or not all(kw.arg and isinstance(kw.value, ast.Constant) for kw in call.keywords)):
+                    continue
+                for kw in call.keywords:
+                    if type(kw.value.value) is bool:
+                        signature = repr(([a.value for a in call.args],
+                                          sorted((k.arg, k.value.value) for k in call.keywords)))
+                        yield [call.func.id, kw.arg, kw.value.value, signature, call.lineno, stmt is method.body[0]]
+
+
 def _example_inventory(module, source, area, *, contracts=False):
     """Find executable docs and static leads. Neither an unused input nor a no-op proves a defect."""
     lines = source.splitlines()
@@ -458,12 +487,19 @@ def _example_inventory(module, source, area, *, contracts=False):
     if contracts and len(source) <= 512_000:
         area["contract_hints"] = sorted(set(_inventory_contracts(module, source, public, test_module)))
         if not test_module and public and area.get("path"):
+            defaults = {n.name: dict(_boolean_defaults(n)) for n in sorted(public, key=lambda n: n.lineno)
+                        if not n.decorator_list}
+            if any(defaults.values()):
+                area["boolean_defaults"] = {k: v for k, v in defaults.items() if v}
             export = callable_export(module, PurePosixPath(area["path"]).stem)
             if export:
                 area["callable_export"] = export
     if test_module:
         area["direct_assertions"] = [call.lineno for call, _ in direct_assertions(module, lines)]
         if contracts and len(source) <= 512_000:
+            switches = list(_switch_inputs(module, lines))
+            if switches:
+                area["switch_inputs"] = switches
             if len(source) <= 256_000 and area.get("path"):
                 script = script_checks(module, area["path"])
                 if script:
