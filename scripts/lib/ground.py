@@ -1743,6 +1743,8 @@ def _doc_relative_path(doc: str, path: str, head_sha: str | None) -> str | None:
 
 def _mentions_removed_symbol(line: str, doc_rel: str, old_path: str, sym: str) -> str | None:
     """How `line` mentions `sym`: the whole `path:sym` citation of `old_path`, the bare name, or None."""
+    if sym not in line:  # both patterns need the name itself, and compiling them per line takes minutes
+        return None
     escaped = re.escape(sym)
     for m in re.finditer(rf"([\w./\\-]+):{escaped}(?![\w.$-])", line):
         path = m.group(1).replace("\\", "/")
