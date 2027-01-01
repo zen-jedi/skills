@@ -170,7 +170,7 @@ def test_an_all_absolute_path_prints_todays_profile(tmp_path: Path) -> None:
     assert out["settings"] == plain["settings"], out
     lcb_path, root = str(LCB.resolve()), str(repo)
     assert sorted(out["settings"]["sandbox"]["excludedCommands"]) == sorted(
-        f"python3 {lcb_path} --repo {root} {sub} *" for sub in ("triage", "scope", "run start", "run resume")
+        f"python3 {lcb_path} --repo {root} {sub} *" for sub in ("triage", "scope")
     )
     assert marker.exists(), "the safe stand-in was probed (the probe starts the found interpreter)"
 

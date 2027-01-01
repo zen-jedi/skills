@@ -182,7 +182,7 @@ def test_an_interpreter_outside_the_repo_leaves_the_profile_unchanged(tmp_path: 
     assert out["settings"] == plain["settings"], out
     lcb_path, root = str(LCB.resolve()), str(repo)
     assert sorted(out["settings"]["sandbox"]["excludedCommands"]) == sorted(
-        f"python3 {lcb_path} --repo {root} {sub} *" for sub in ("triage", "scope", "run start", "run resume")
+        f"python3 {lcb_path} --repo {root} {sub} *" for sub in ("triage", "scope")
     )
 
 

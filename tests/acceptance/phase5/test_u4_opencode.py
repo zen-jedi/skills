@@ -1,27 +1,26 @@
-"""P5.U4: the tests of 0be12d3:tests/scenarios/test_opencode_build.py and test_opencode_delivery.py."""
+"""P5.U4: the tests of 0be12d3:tests/scenarios/test_opencode_build.py. Those of test_opencode_delivery.py drove the
+removed `run drive`; `tests/unit/test_build_journal.py` tests the same recovery on `project build`."""
 
+import argparse
 import json
-import os
-import signal
-import sys
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 
 import jsonschema
 import pytest
-from p5_helpers import CASES, CLI, CONTROL, REPO_ROOT, call, exercise, git_run, init_git_repo
+from p5_helpers import CONTROL, REPO_ROOT, git_run
 
 import lcb
-from lib import build, coordinator
+from lib import build, coordinator, run
 
 
-# From test_opencode_build.py.
 def invoke(repo, capsys, *args, rc=0):
     code = lcb.main(["--repo", str(repo), *map(str, args)])
     result = json.loads(capsys.readouterr().out)
     assert code == rc, result
     return result
+
+
+def journal(repo):
+    return run.transition(argparse.Namespace(repo=repo, id="default", operation="status"))
 
 
 def install_host(monkeypatch, deliveries):
@@ -62,7 +61,7 @@ def test_recovers_verified_candidate_and_accepted_wave(tmp_path, capsys, monkeyp
     selected = "build-after-fast-forward"
     with pytest.raises(PowerLoss):
         invoke(repo, capsys, *args)
-    landed = invoke(repo, capsys, "run", "status")
+    landed = journal(repo)
     assert landed["next"] == {"action": "land", "task": "persist"}
     claim = landed["run"]["claim"]
     first = git_run(repo, "rev-parse", "HEAD").stdout.strip()
@@ -70,7 +69,7 @@ def test_recovers_verified_candidate_and_accepted_wave(tmp_path, capsys, monkeyp
     selected = "opencode-after-integration"
     with pytest.raises(PowerLoss):
         invoke(repo, capsys, *args)
-    checkpoint = invoke(repo, capsys, "run", "status")
+    checkpoint = journal(repo)
     assert checkpoint["next"] == {"action": "claim", "task": "validate"} and len(sessions) == 1
     selected = None
     final = invoke(repo, capsys, *args)
@@ -167,165 +166,3 @@ def save(path, rows):
     assert final["status"] == "accepted"
     assert (repo / "storage.py").read_text() == store + "\n" + merge
     assert invoke(repo, capsys, *args)["run"] == final["run"]
-
-
-# From test_opencode_delivery.py.
-
-
-@pytest.fixture
-def host():
-    sessions = {}
-    options = {"answer": "73", "failure": False, "drop_ack": False, "prompt_posts": 0}
-
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
-
-        def reply(self, payload):
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(json.dumps(payload).encode())
-
-        def do_POST(self):
-            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            if self.path == "/api/session":
-                s = sessions.setdefault(body["id"], {"info": body})
-                self.reply({"data": s["info"]})
-                return
-            _, _, _, sid, endpoint = self.path.split("/")
-            s = sessions[sid]
-            if endpoint == "interrupt":
-                s["outcome"] = "interrupted"
-                self.reply({"interrupted": True})
-                return
-            assert endpoint == "prompt"
-            options["prompt_posts"] += 1
-            assert s.setdefault("user", {**body, "type": "user"})["id"] == body["id"]
-            s["outcome"] = "failed" if options["failure"] else "succeeded"
-            s["answer"] = options["answer"]
-            if options["drop_ack"]:
-                options["drop_ack"] = False
-                self.close_connection = True
-                return
-            self.reply({"data": {"id": body["id"], "sessionID": sid}})
-
-        def do_GET(self):
-            sid = self.path.split("/")[3]
-            s = sessions[sid]
-            messages = []
-            if user := s.get("user"):
-                messages.append(user)
-                if "type=user" not in self.path and not options.get("pending"):
-                    if s["outcome"] == "succeeded":
-                        messages.append(
-                            {
-                                "type": "assistant",
-                                "id": "msg_answer_" + sid,
-                                "model": s["info"]["model"],
-                                "finish": "stop",
-                                "content": [{"type": "text", "text": s["answer"]}],
-                            }
-                        )
-                    messages.append({"type": "idle", "outcome": s["outcome"]})
-            if "order=desc" in self.path:
-                messages.reverse()
-            self.reply({"data": messages})
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}", options, sessions
-    finally:
-        server.shutdown()
-        thread.join()
-        server.server_close()
-
-
-@pytest.mark.parametrize("case", CASES)
-def test_process_recovery(host, tmp_path, case):
-    url, options, _ = host
-    evidence = exercise(case, url, tmp_path)
-    assert evidence["status"] == "accepted"
-    assert options["prompt_posts"] == (1 if case == "lost-reply" else 2)
-
-
-@pytest.mark.parametrize(
-    ("case", "reason", "status"),
-    [
-        ("invalid", "reply_rejected", "partial"),
-        ("owner", "owner_input_required", "waiting_for_input"),
-        ("budget", "host_budget_exhausted", "partial"),
-        ("lost-ack", None, "accepted"),
-    ],
-)
-def test_second_wave(host, tmp_path, case, reason, status):
-    url, options, sessions = host
-    repo = init_git_repo(tmp_path / "repo")
-    oracle = [sys.executable, "-c", "import sys; assert sys.stdin.read() == '73'"]
-    plan = {
-        "mode": "review",
-        "goal": "Check inventory",
-        "opencode": {"server": url, "max_attempts": 2},
-        "tasks": [
-            {"id": name, "prompt": name, "verify": oracle, "depends_on": deps}
-            for name, deps in (("first", []), ("second", ["first"]))
-        ],
-    }
-    path = tmp_path / "plan.json"
-    path.write_text(json.dumps(plan))
-    cli = [sys.executable, str(CLI), "--repo", str(repo), "run"]
-    call([*cli, "start", "--plan", str(path)], repo)
-    call(
-        [*cli, "drive"],
-        repo,
-        dict(os.environ, LCB_TEST_HOOKS="1", LCB_CRASH_AT="opencode-after-integration"),
-        -signal.SIGKILL,
-    )
-    proof = json.loads(call([*cli, "status"], repo))["run"]["completed"]["first"]
-    options.update(
-        answer={"invalid": "74", "owner": '{"status":"needs_input","question":"Which version?"}'}.get(case, "73"),
-        failure=case == "budget",
-        drop_ack=case == "lost-ack",
-    )
-    rc = 0 if status == "accepted" else 4
-    final = json.loads(call([*cli, "drive"], repo, expected=rc))
-    assert final["status"] == status and final["reason"] == reason
-    assert final["run"]["completed"]["first"] == proof
-    assert len(sessions) == (3 if case == "budget" else 2)
-    assert options["prompt_posts"] == len(sessions)
-    assert final["remaining_tasks"] == ([] if status == "accepted" else ["second"])
-    assert json.loads(call([*cli, "drive"], repo, expected=rc))["run"] == final["run"]
-    jsonschema.validate(final["run"], json.loads((Path(CLI).parents[1] / "schemas/run.schema.json").read_text()))
-
-
-def test_wait_budget_retains_the_same_attempt(host, tmp_path):
-    url, options, sessions = host
-    options["pending"] = True
-    repo = init_git_repo(tmp_path / "repo")
-    cli = [sys.executable, str(CLI), "--repo", str(repo), "run"]
-    plan = {
-        "mode": "review",
-        "goal": "Check input",
-        "opencode": {"server": url, "max_attempts": 1},
-        "tasks": [
-            {
-                "id": "one",
-                "prompt": "answer",
-                "verify": [sys.executable, "-c", "import sys; assert sys.stdin.buffer.read() == b'73\\r\\n'"],
-            }
-        ],
-    }
-    options["answer"] = "73\r\n"
-    path = tmp_path / "plan.json"
-    path.write_text(json.dumps(plan))
-    call([*cli, "start", "--plan", str(path)], repo)
-    paused = json.loads(call([*cli, "drive", "--wait-seconds", "2"], repo, expected=4))
-    assert paused["remaining_tasks"] == ["one"]
-    assert paused["status"] == "running" and paused["reason"] == "wait_timeout"
-    attempt = paused["run"]["claim"]["attempts"][0]
-    assert attempt["last_wait"] == "wait_timeout"
-    options["pending"] = False
-    final = json.loads(call([*cli, "drive"], repo))
-    assert final["run"]["completed"]["one"]["attempts"][0]["session"] == attempt["session"]
-    assert options["prompt_posts"] == len(sessions) == 1

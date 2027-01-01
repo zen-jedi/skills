@@ -78,7 +78,7 @@ def _step(out: dict[str, Any]) -> tuple[Any, Any, Any]:
 
 
 def _status(repo: Path) -> tuple[int, dict[str, Any]]:
-    rc, out = h.lcb(repo, "run", "status")
+    rc, out = h.journal(repo, "status")
     out.pop("_stderr", None)
     return rc, out
 
@@ -131,7 +131,7 @@ def test_run_goes_on_over_an_empty_policy_file(tmp_path: Path, mode: int) -> Non
     _policy_placeholder(repo, mode)
     rc, out = _status(repo)
     assert (rc, _step(out)) == (0, CLAIM), "an empty .lcb-policy.json is not a working-tree change"
-    rc, claimed = h.lcb(repo, "run", "resume", "--worker", "w1")
+    rc, claimed = h.journal(repo, "claim")
     assert rc == 0 and claimed.get("event") == "claimed", claimed
 
 
@@ -147,11 +147,9 @@ def test_triage_takes_its_lane_and_leaves_the_empty_policy_file_alone(tmp_path: 
 
 
 def test_a_scope_and_its_receipt_stay_good_over_an_empty_policy_file(tmp_path: Path) -> None:
-    repo = _repo(tmp_path, with_policy=False)
+    repo = _repo(tmp_path, run=False, with_policy=False)
     _verified(repo)
     _policy_placeholder(repo)
-    rc, out = _status(repo)
-    assert (rc, _step(out)) == (0, CLAIM), out
     for mode in ("cli", "ci"):
         rc, out = h.lcb(repo, "guard", "--mode", mode)
         assert rc == 0 and h.violation_codes(out) == set(), out
@@ -200,11 +198,9 @@ def test_run_goes_on_over_the_policy_paths(tmp_path: Path, mode: int) -> None:
 
 
 def test_a_recorded_scope_and_its_receipt_stay_good_over_the_policy_paths(tmp_path: Path) -> None:
-    repo = _repo(tmp_path)
+    repo = _repo(tmp_path, run=False)
     _verified(repo)
     _policy_paths(repo)
-    rc, out = _status(repo)
-    assert (rc, _step(out)) == (0, CLAIM), out
     for mode in ("cli", "ci"):
         rc, out = h.lcb(repo, "guard", "--mode", mode)
         assert rc == 0 and h.violation_codes(out) == set(), out

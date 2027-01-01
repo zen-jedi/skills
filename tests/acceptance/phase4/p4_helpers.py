@@ -9,9 +9,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "phase1"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "phase2"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "phase3"))
 
+from p1_helpers import lcb_at  # noqa: E402
 from p2_helpers import in_namespace, namespaces_work  # noqa: E402
 from p3_helpers import (  # noqa: E402
     LCB,
@@ -29,6 +31,7 @@ from p3_helpers import (  # noqa: E402
 )
 
 __all__ = [
+    "JOURNAL_CLI",
     "LCB",
     "PY",
     "PYTEST",
@@ -37,6 +40,7 @@ __all__ = [
     "commit_all",
     "git",
     "git_dir",
+    "journal",
     "lcb",
     "lcb_timeout",
     "lcb_with",
@@ -48,12 +52,15 @@ __all__ = [
     "write",
 ]
 
-PLAN = {
+JOURNAL_CLI = Path(__file__).resolve().with_name("journal_cli.py")
+PLAN = {  # the shape `build.plan` gives a `project build`
     "goal": "Add two modules",
     "mode": "build",
+    "budget": 2,
+    "opencode": {"server": "http://127.0.0.1:9", "max_attempts": 1},
     "tasks": [
-        {"id": "first", "verify": [*PYTEST, "tests/test_app.py"]},
-        {"id": "second", "depends_on": ["first"], "verify": [*PYTEST, "tests/test_app.py"]},
+        {"id": "first", "prompt": "Add one.", "verify": [*PYTEST, "tests/test_app.py"], "depends_on": []},
+        {"id": "second", "prompt": "Add two.", "verify": [*PYTEST, "tests/test_app.py"], "depends_on": ["first"]},
     ],
 }
 
@@ -62,11 +69,16 @@ def git_dir(repo: Path) -> Path:
     return Path(git(repo, "rev-parse", "--absolute-git-dir").stdout.strip())
 
 
+def journal(repo: Path, *args: str) -> tuple[int, dict[str, Any]]:
+    """One journal operation of `project build` (`start`, `status` or `claim`; see journal_cli.py)."""
+    return lcb_at(JOURNAL_CLI, repo, *args)
+
+
 def start_run(repo: Path, tmp_path: Path) -> dict[str, Any]:
-    """Start the two-task build run above on `repo` (no scope); the plan lives outside the checkout."""
+    """Start the journal of the two-task build above on `repo` (no scope); the plan lives outside the checkout."""
     plan = tmp_path / "plan.json"
     plan.write_text(json.dumps(PLAN), encoding="utf-8")
-    rc, out = lcb(repo, "run", "start", "--plan", str(plan))
+    rc, out = journal(repo, "start", "--plan", str(plan))
     assert rc == 0 and out.get("event") == "started", out
     return out
 
@@ -76,6 +88,7 @@ def lcb_with(
     placeholders: list[Path],
     *args: str,
     source: str = os.devnull,
+    lcb_py: Path = LCB,
     extra_env: dict[str, str] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Run lcb with `source` bound over each path in `placeholders`, as the Linux sandbox binds /dev/null over a
@@ -90,7 +103,7 @@ def lcb_with(
     env = clean_env(repo.parent / "home")
     env.update(extra_env or {})
     try:
-        proc = in_namespace({p: source for p in placeholders}, PY, str(LCB), "--repo", str(repo), *args,
+        proc = in_namespace({p: source for p in placeholders}, PY, str(lcb_py), "--repo", str(repo), *args,
                             cwd=repo, env=env)
     finally:
         for path in made:
@@ -103,10 +116,11 @@ def lcb_with(
     return proc.returncode, data
 
 
-def lcb_timeout(repo: Path, *args: str, timeout: float = 30) -> subprocess.CompletedProcess[str] | None:
+def lcb_timeout(repo: Path, *args: str, timeout: float = 30,
+                lcb_py: Path = LCB) -> subprocess.CompletedProcess[str] | None:
     """Run lcb with a timeout; None when it did not finish (it blocked)."""
     try:
-        return subprocess.run([PY, str(LCB), "--repo", str(repo), *args], cwd=repo,
+        return subprocess.run([PY, str(lcb_py), "--repo", str(repo), *args], cwd=repo,
                               env=clean_env(repo.parent / "home"), capture_output=True, text=True,
                               timeout=timeout, check=False)
     except subprocess.TimeoutExpired:

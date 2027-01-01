@@ -44,16 +44,8 @@ def lcb_raw(repo: Path, *args: str) -> tuple[int, dict[str, Any], bytes]:
     return proc.returncode, one_object(proc.stdout), proc.stderr
 
 
-def _review(tmp_path: Path, server: str) -> tuple[Path, Path]:
-    """A one-task review whose verifier records that it ran and accepts only `73`."""
-    marker = tmp_path / "verifier-ran"
-    verify = [h.PY, "-c", f"import pathlib, sys; pathlib.Path({str(marker)!r}).touch(); "
-                          "assert sys.stdin.read() == '73'"]
-    repo = h.make_repo(tmp_path, with_policy=h.review_policy())
-    rc, out = h.lcb(repo, "run", "start", "--plan", str(h.review_plan(tmp_path / "review.json", server,
-                                                                       verify=verify)))
-    assert rc == 0 and out["event"] == "started", out
-    return repo, marker
+def _build(repo: Path, server: str, *args: str) -> tuple[int, dict[str, Any]]:
+    return h.project_cli(repo, "build", "--server", server, "--wait-seconds", "20", *args, no_runner=False)
 
 
 def _journal(repo: Path) -> dict[str, Any]:
@@ -71,20 +63,19 @@ def _raw_bytes(host: h.FakeOpenCode) -> None:
     host.server.RequestHandlerClass.reply = reply  # type: ignore[attr-defined]
 
 
-def _assert_blocked(repo: Path, marker: Path, out: dict[str, Any], point: str) -> dict[str, Any]:
+def _assert_blocked(repo: Path, out: dict[str, Any], point: str) -> dict[str, Any]:
     assert out["ok"] is False and out["status"] == "waiting_for_input" and out["reason"] == REASON, out
-    assert out["next"] == {"action": "stop", "reason": REASON, "task": "only"}, out
+    assert out["next"] == {"action": "stop", "reason": REASON, "task": "persist"}, out
     attempt = out["run"]["claim"]["attempts"][-1]
     assert attempt["status"] == "blocked" and attempt["reason"] == REASON, attempt
     assert attempt["error"] == _error(point), attempt
     assert "text" not in attempt and "reply_id" not in attempt and "tokens" not in attempt, \
         "nothing from the defective reply is saved"
     assert out["run"]["stop_reason"] == REASON
-    assert not marker.exists(), "the verifier did not run"
-    assert not (repo / ".lcb" / "verify_receipt.json").exists(), "no receipt"
+    assert "candidate" not in out["run"]["claim"], "no candidate was made or checked"
     assert out["run"]["completed"] == {} and out["run"]["integrated_sha"] == out["run"]["base_sha"], \
         "nothing is integrated"
-    assert _journal(repo) == out["run"], "the journal holds exactly what the drive printed"
+    assert _journal(repo) == out["run"], "the journal holds exactly what the build printed"
     return attempt
 
 
@@ -97,10 +88,10 @@ def _assert_blocked(repo: Path, marker: Path, out: dict[str, Any], point: str) -
 def test_a_reply_with_an_escaped_lone_surrogate_blocks_the_attempt(tmp_path: Path, answer: str, point: str) -> None:
     with h.FakeOpenCode().running() as host:
         host.options["answer"] = answer
-        repo, marker = _review(tmp_path, host.url)
-        code, out = h.drive(repo, "--wait-seconds", "20")
+        repo, _ = h.make_project(tmp_path)
+        code, out = _build(repo, host.url)
         assert code == 4, out
-        _assert_blocked(repo, marker, out, point)
+        _assert_blocked(repo, out, point)
         assert host.options["prompt_posts"] == 1
 
 
@@ -109,51 +100,47 @@ def test_a_reply_with_lone_surrogate_bytes_blocks_the_attempt(tmp_path: Path) ->
     _raw_bytes(host)
     with host.running():
         host.options["answer"] = "7\ud8003"
-        repo, marker = _review(tmp_path, host.url)
-        code, out = h.drive(repo, "--wait-seconds", "20")
+        repo, _ = h.make_project(tmp_path)
+        code, out = _build(repo, host.url)
         assert code == 4, out
-        _assert_blocked(repo, marker, out, "U+D800")
+        _assert_blocked(repo, out, "U+D800")
 
 
 def test_a_needs_input_reply_with_a_lone_surrogate_is_blocked_not_a_question(tmp_path: Path) -> None:
     with h.FakeOpenCode().running() as host:
         host.options["answer"] = json.dumps({"status": "needs_input", "question": "Which \ud800?"},
                                             ensure_ascii=False)
-        repo, marker = _review(tmp_path, host.url)
-        code, out = h.drive(repo, "--wait-seconds", "20")
+        repo, _ = h.make_project(tmp_path)
+        code, out = _build(repo, host.url)
         assert code == 4, out
-        _assert_blocked(repo, marker, out, "U+D800")
+        _assert_blocked(repo, out, "U+D800")
 
 
 def test_the_blocked_run_reads_back_as_one_json_object_and_stays_stopped(tmp_path: Path) -> None:
     with h.FakeOpenCode().running() as host:
         host.options["answer"] = "7\ud8003"
-        repo, marker = _review(tmp_path, host.url)
-        code, first = h.drive(repo, "--wait-seconds", "20")
+        repo, _ = h.make_project(tmp_path)
+        code, first = _build(repo, host.url)
         assert code == 4, first
         journal = h.rev(repo, h.JOURNAL)
 
-        rc, status, _err = lcb_raw(repo, "run", "status")
-        assert rc == 4 and status["reason"] == REASON and status["status"] == "waiting_for_input", status
-        assert status["run"] == first["run"], status
-
-        rc, again, _err = lcb_raw(repo, "run", "drive", "--id", "default", "--wait-seconds", "5")
+        rc, again, _err = lcb_raw(repo, "project", "build", "--server", host.url, "--wait-seconds", "5")
+        assert again["status"] == "waiting_for_input" and again["run"] == first["run"], again
         assert rc == 4 and again["reason"] == REASON and again["next"]["action"] == "stop", again
         assert h.rev(repo, h.JOURNAL) == journal, "a stopped run is not written again"
         assert host.options["prompt_posts"] == 1, "no second prompt"
-    assert not marker.exists()
 
 
-def test_a_surrogate_pair_is_text_and_is_verified_as_sent(tmp_path: Path) -> None:
+def test_a_surrogate_pair_is_text_and_is_judged_as_sent(tmp_path: Path) -> None:
     """`"\\ud83d\\ude00"` is one character (U+1F600), not a lone surrogate: unchanged behaviour."""
     with h.FakeOpenCode().running() as host:
         host.options["answer"] = "7\U0001F6003"
-        repo, marker = _review(tmp_path, host.url)
-        code, out = h.drive(repo, "--wait-seconds", "20")
-    assert code == 4 and out["reason"] == "reply_rejected", out
+        repo, _ = h.make_project(tmp_path)
+        code, out = _build(repo, host.url, "--max-attempts", "1")
+    assert code == 4 and out["reason"] == "host_budget_exhausted", out
     attempt = out["run"]["claim"]["attempts"][-1]
     assert attempt["text"] == "7\U0001F6003", "saved exactly as sent"
-    assert marker.exists(), "the verifier ran on it"
+    assert attempt["reason"] == "invalid_source_reply", "read as a reply, which holds no source file"
 
 
 # A file name that is not UTF-8 (`verify` and `guard --mode ci`).

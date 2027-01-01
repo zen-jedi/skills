@@ -14,7 +14,6 @@ from p9_helpers import (
     commit,
     fixture_spec,
     git,
-    invoke,
     new_repo,
     owner_context,
     packed_installation,
@@ -32,21 +31,12 @@ def test_empty_to_release_and_replay(p9_owner, tmp_path, domain):
     p9_owner.cli(repo, "init", rc=3)
     git(repo, "config", "user.name", "Fixture")
     git(repo, "config", "user.email", "fixture@example.invalid")
-    plan = p9_owner.cli(repo, "slice")
-    path = tmp_path / "plan.json"
-    path.write_text(json.dumps(plan))
-    invoke(p9_owner.bin, repo, "run", "start", "--plan", path)
     program = MATH if domain == "math" else CATALOG
     first = program.replace("int(a) * int(b)", "0") if domain == "math" else program.replace("sorted(tags)", "tags")
-    for task, text in zip(plan["tasks"], (first, program), strict=True):
-        claim = invoke(p9_owner.bin, repo, "run", "resume", "--worker", "developer")["run"]["claim"]
+    for wave, text in (("first", first), ("second", program)):
         (repo / "app.py").write_text(text)
-        git(repo, "add", "app.py")
-        git(repo, "commit", "-qm", "Wave", "-m", "LCB-Wave: " + claim["token"])
-        invoke(p9_owner.bin, repo, "verify", "--", *task["verify"])
-        result = invoke(p9_owner.bin, repo, "run", "resume", "--token", claim["token"])
-        assert result["event"] == "integrated"
-        if task["id"] == "first":
+        commit(repo, "Wave")
+        if wave == "first":
             intermediate = p9_owner.cli(repo, "check", rc=3)
             assert intermediate["status"] == "red"
             assert {r["id"] for r in intermediate["checks"] if not r["passed"]} == {spec["claims"][1]["id"]}
@@ -72,6 +62,7 @@ def test_empty_to_release_and_replay(p9_owner, tmp_path, domain):
     assert {"observer.py", "project_spec.schema.json", "project_cli.py"} <= receipt["checker_files"].keys()
     observer = p9_owner.install / "profiles/cli-json-v1/observer.py"
     assert receipt["checker_files"]["observer.py"] == hashlib.sha256(observer.read_bytes()).hexdigest()
+    path = tmp_path / "receipt.json"
     path.write_text(json.dumps(receipt))
     (repo / "app.py").write_text("raise SystemExit(1)\n")
     replay = p9_owner.cli(repo, "accept", "--ref", receipt["artifact"]["commit"], "--receipt", path)

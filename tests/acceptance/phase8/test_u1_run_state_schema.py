@@ -1,18 +1,16 @@
 """P8.U1: a run checkpoint that does not match its schema is refused cleanly. See docs/specs/phase-8.md.
 
-Every reader is driven through the CLI (`run status`, `run resume`, `run drive`, `project build`); the shared runs
-and the replays call lcb in this process, with a subprocess's clean environment. Checkpoints are planted from the
-host as `p6_helpers.rewrite_journal` does, but with raw bytes. The validator's own cases call
-`lib.schema_check` in-process and compare it with `jsonschema` (a test-only dependency). Loopback networking only:
-phase 6's fake OpenCode server, no live server or model.
+The readers are `project build` and the journal operations it performs, one at a time (`phase4/journal_cli.py`).
+Checkpoints are planted from the host as `p6_helpers.rewrite_journal` does, but with raw bytes. The validator's own
+cases call `lib.schema_check` in-process and compare it with `jsonschema` (a test-only dependency). Loopback
+networking only: phase 6's fake OpenCode server, no live server or model. The builds that reach a reply need
+bubblewrap for the red baseline.
 """
 
 from __future__ import annotations
 
-import contextlib
 import copy
 import hashlib
-import io
 import json
 import os
 import shutil
@@ -32,26 +30,25 @@ import p6_helpers as h  # noqa: E402
 
 SCHEMA_PATH = h.LCB_ROOT / "schemas" / "run.schema.json"
 README = h.LCB_ROOT / "scripts" / "lib" / "README.md"
-VERIFY = [h.PY, "-c", "from pathlib import Path; assert Path('value').read_text() == 'one'"]
-PASSWORD = "p8-secret-password"
+VERIFY = [*h.policy()["verify_commands"][0], "tests/test_app.py"]
+STORE = "import json\n\ndef load(path):\n    return json.loads(path.read_text()) if path.exists() else []\n\n" \
+        "def save(path, rows):\n    path.write_text(json.dumps(rows))\n"
 ASTRAL = "\U0001f600"  # one code point outside the BMP, two UTF-16 units
 IDENTITY = {"GIT_AUTHOR_NAME": "LCB", "GIT_AUTHOR_EMAIL": "lcb@localhost",
             "GIT_COMMITTER_NAME": "LCB", "GIT_COMMITTER_EMAIL": "lcb@localhost"}
 SENTENCES = [
-    "Every command that reads a run checkpoint (`run status`, `run resume`, `run drive` and a resumed "
-    "`project build`) checks its `state.json` against `schemas/run.schema.json` with "
+    "A resumed `project build` checks the `state.json` of its checkpoint against `schemas/run.schema.json` with "
     "`[scripts/lib/schema_check.py:first_failure]` before it acts on that state; a checkpoint that is not one strict "
-    "JSON "
-    "document in UTF-8, does not match, or names another run in `run_id` is exit 3 `invalid_run_state` with the JSON "
-    "pointer of the first failure in `details.pointer`, and nothing is written.",
+    "JSON document in UTF-8, does not match, or names another run in `run_id` is exit 3 `invalid_run_state` with the "
+    "JSON pointer of the first failure in `details.pointer`, and nothing is written.",
     "`[scripts/lib/schema_check.py:check_schema]` refuses a schema that uses any keyword outside "
     "`[scripts/lib/schema_check.py:KEYWORDS]` and `[scripts/lib/schema_check.py:ANNOTATIONS]` before it looks at "
     "a checkpoint: at load time that is exit 1 `run_schema_unsupported`, and `validate` reports the same code.",
-    "`run start` refuses a plan whose first checkpoint would not read back (exit 2 `invalid_run_plan`), and "
-    "`[scripts/lib/run.py:_save]` reads the exact text of every other checkpoint back as a reader would and refuses "
-    "one that would not read back (exit 3 `unsavable_run_state`) before it writes any Git object, so lcb never "
-    "publishes a checkpoint it would refuse to read.",
+    "`[scripts/lib/run.py:_save]` reads the exact text of every checkpoint back as a reader would and refuses one "
+    "that would not read back (exit 3 `unsavable_run_state`) before it writes any Git object, so lcb never publishes "
+    "a checkpoint it would refuse to read.",
 ]
+
 
 def _schema() -> dict[str, Any]:
     return json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
@@ -140,41 +137,54 @@ def _refused(rc: int, out: dict[str, Any], repo: Path, commit: str, pointer: str
     return details["reason"][len(prefix):]
 
 
-# Two runs to edit, made once per worker and copied for each case.
+# A run to edit, made once per worker and copied for each case.
+
+
+def _read(repo: Path, *args: str) -> tuple[int, dict[str, Any]]:
+    """One journal operation of `project build`: `status` unless `args` says otherwise."""
+    return h.journal(repo, *(args or ("status",)))
 
 
 @pytest.fixture(scope="module")
-def bases(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
-    """`build`: a manual two-wave build run with `first` integrated and `second` claimed (plan order: `second`,
-    `first`). `review`: an OpenCode review run just started (no host contacted)."""
+def base(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A two-wave build with `first` integrated and `second` claimed (plan order: `second`, `first`)."""
+    from lib.git_ops import compute_tree_hash, forget_git_dirs
+
     build = tmp_path_factory.mktemp("build")
     repo = h.make_repo(build)
     plan = {"goal": "Deliver two verified waves", "mode": "build", "budget": 2,
-            "tasks": [{"id": "second", "depends_on": ["first"], "verify": VERIFY}, {"id": "first", "verify": VERIFY}]}
+            "opencode": {"server": "http://127.0.0.1:9", "max_attempts": 1},
+            "tasks": [{"id": "second", "prompt": "Then.", "depends_on": ["first"], "verify": VERIFY},
+                      {"id": "first", "prompt": "Do.", "depends_on": [], "verify": VERIFY}]}
     (build / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
-    assert _main(repo, "run", "start", "--plan", str(build / "plan.json"))[0] == 0
-    rc, out = _main(repo, "run", "resume", "--worker", "alice")
-    assert rc == 0 and out["event"] == "claimed", out
-    token = out["run"]["claim"]["token"]
-    h.write(repo, "value", "one")
-    h.git(repo, "add", "value")
-    h.git(repo, "commit", "-q", "-m", "Wave", "-m", f"LCB-Wave: {token}")
-    assert _main(repo, "verify", "--", *VERIFY)[0] == 0
-    rc, out = _main(repo, "run", "resume", "--token", token)
-    assert rc == 0 and out["event"] == "integrated", out
-    rc, out = _main(repo, "run", "resume", "--worker", "alice")
-    assert rc == 0 and out["event"] == "claimed" and out["run"]["claim"]["task"] == "second", out
-
-    review = tmp_path_factory.mktemp("review")
-    repo = h.make_repo(review, with_policy=h.review_policy())
-    rc, out = _main(repo, "run", "start", "--plan", str(h.review_plan(review / "review.json", "http://127.0.0.1:9")))
+    rc, out = _read(repo, "start", "--plan", str(build / "plan.json"))
     assert rc == 0 and out["event"] == "started", out
-    return {"build": build, "review": review}
+    rc, out = _read(repo, "claim")
+    assert rc == 0 and out["event"] == "claimed" and out["run"]["claim"]["task"] == "first", out
+    h.write(repo, "value", "one")
+    h.commit_all(repo, "Wave")
+    head = _git(repo, "rev-parse", "HEAD")
+    forget_git_dirs()
+    tree = compute_tree_hash(repo)
+    forget_git_dirs()
+
+    def integrate(state: dict[str, Any]) -> None:
+        claim, state["claim"] = state["claim"], None
+        state["integrated_sha"] = head
+        state["completed"]["first"] = {
+            "commit": head, "tree_hash": tree, "receipt_sha256": "e" * 64, "worker": claim["worker"],
+            "token": claim["token"], "verification": {"cmd": VERIFY, "passed": True, "tests_executed": 1,
+                                                      "finished_at": "2026-12-06T00:00:00+00:00"}}
+
+    _mutate(repo, integrate)
+    rc, out = _read(repo, "claim")
+    assert rc == 0 and out["event"] == "claimed" and out["run"]["claim"]["task"] == "second", out
+    return build
 
 
-def _copy(bases: dict[str, Path], name: str, tmp_path: Path) -> Path:
-    shutil.copytree(bases[name], tmp_path / name, symlinks=True)
-    repo = tmp_path / name / "repo"
+def _copy(base: Path, tmp_path: Path) -> Path:
+    shutil.copytree(base, tmp_path / "build", symlinks=True)
+    repo = tmp_path / "build" / "repo"
     h.git(repo, "status", "--porcelain")  # refresh the copied index once, so later reads do not rewrite it
     return repo
 
@@ -182,51 +192,19 @@ def _copy(bases: dict[str, Path], name: str, tmp_path: Path) -> Path:
 # Real journals still read back.
 
 
-def _main(repo: Path, *args: str) -> tuple[int, dict[str, Any]]:
-    """lcb in this process, with the environment `p0_helpers.clean_env` gives a subprocess: the shared runs and the
-    replays make many calls."""
-    import lcb
-
-    out = io.StringIO()
-    with mock.patch.dict(os.environ, h.clean_env(repo.parent / "home"), clear=True), \
-            contextlib.redirect_stdout(out):
-        code = lcb.main(["--repo", str(repo), *args])
-    return code, json.loads(out.getvalue())
-
-
 def _replay(repo: Path) -> list[str]:
-    """Point the journal at each checkpoint lcb wrote, oldest first, and read it with `run status`."""
+    """Point the journal at each checkpoint lcb wrote, oldest first, and read it."""
     schema = _schema()
     final = h.rev(repo, h.JOURNAL)
     checkpoints = _checkpoints(repo)
     for sha in checkpoints:
         jsonschema.validate(_state(repo, sha), schema)
         _git(repo, "update-ref", h.JOURNAL, sha)
-        rc, out = _main(repo, "run", "status")
+        rc, out = _read(repo)
         assert rc in (0, 4) and "code" not in out, (sha, out)
         assert h.rev(repo, h.JOURNAL) == sha, "status never writes"
     _git(repo, "update-ref", h.JOURNAL, final)
     return checkpoints
-
-
-def test_every_checkpoint_of_a_manual_build_run_reads_back(bases: dict[str, Path], tmp_path: Path) -> None:
-    """The shared build run: started, `first` claimed, `first` integrated, `second` claimed."""
-    repo = _copy(bases, "build", tmp_path)
-    checkpoints = _replay(repo)
-    assert len(checkpoints) == 4, checkpoints
-    assert _state(repo, checkpoints[2])["completed"]["first"]["verification"]["passed"] is True
-
-
-def test_every_checkpoint_of_an_opencode_review_run_reads_back(tmp_path: Path) -> None:
-    with h.FakeOpenCode().running() as host:
-        repo = h.make_repo(tmp_path, with_policy=h.review_policy())
-        rc, out = h.lcb(repo, "run", "start", "--plan", str(h.review_plan(tmp_path / "review.json", host.url)))
-        assert rc == 0, out
-        rc, out = h.drive(repo, env={"OPENCODE_SERVER_PASSWORD": PASSWORD})
-        assert rc == 0 and out["status"] == "accepted", out
-    assert out["run"]["completed"]["only"]["attempts"][0]["text"] == "73"
-    checkpoints = _replay(repo)
-    assert len(checkpoints) >= 4, checkpoints
 
 
 def test_a_resumed_project_build_refuses_an_edited_checkpoint(tmp_path: Path) -> None:
@@ -252,61 +230,60 @@ def _task(state: dict[str, Any], index: int) -> dict[str, Any]:
     return state["plan"]["tasks"][index]
 
 
-KEYWORD_CASES: list[tuple[str, str, Callable[[dict[str, Any]], Any], str, str]] = [
-    ("type", "build", lambda s: s.update(remaining_budget="1"), "/remaining_budget", "type"),
-    ("type, a list", "build", lambda s: s["completed"]["first"]["verification"].update(tests_executed="3"),
+KEYWORD_CASES: list[tuple[str, Callable[[dict[str, Any]], Any], str, str]] = [
+    ("type", lambda s: s.update(remaining_budget="1"), "/remaining_budget", "type"),
+    ("type, a list", lambda s: s["completed"]["first"]["verification"].update(tests_executed="3"),
      "/completed/first/verification/tests_executed", "type"),
-    ("type, the top level", "build", lambda s: [], "", "type"),
-    ("const", "build", lambda s: s["completed"]["first"]["verification"].update(passed=False),
+    ("type, the top level", lambda s: [], "", "type"),
+    ("const", lambda s: s["completed"]["first"]["verification"].update(passed=False),
      "/completed/first/verification/passed", "const"),
-    ("enum", "build", lambda s: s["plan"].update(mode="deploy"), "/plan/mode", "enum"),
-    ("pattern", "build", lambda s: s.update(branch="main"), "/branch", "pattern"),
-    ("$ref", "build", lambda s: s.update(run_id="-x"), "/run_id", "pattern"),
-    ("minLength", "build", lambda s: s["plan"].update(goal=""), "/plan/goal", "minLength"),
-    ("maxLength", "review", lambda s: s["plan"]["opencode"].update(packet_variant="v" * 65),
+    ("enum", lambda s: s["plan"].update(mode="deploy"), "/plan/mode", "enum"),
+    ("pattern", lambda s: s.update(branch="main"), "/branch", "pattern"),
+    ("$ref", lambda s: s.update(run_id="-x"), "/run_id", "pattern"),
+    ("minLength", lambda s: s["plan"].update(goal=""), "/plan/goal", "minLength"),
+    ("maxLength", lambda s: s["plan"]["opencode"].update(packet_variant="v" * 65),
      "/plan/opencode/packet_variant", "maxLength"),
-    ("minimum", "build", lambda s: s.update(remaining_budget=-1), "/remaining_budget", "minimum"),
-    ("maximum", "review", lambda s: s["plan"]["opencode"].update(max_attempts=21), "/plan/opencode/max_attempts",
+    ("minimum", lambda s: s.update(remaining_budget=-1), "/remaining_budget", "minimum"),
+    ("maximum", lambda s: s["plan"]["opencode"].update(max_attempts=21), "/plan/opencode/max_attempts",
      "maximum"),
-    ("minItems", "build", lambda s: _task(s, 1).update(verify=[]), "/plan/tasks/1/verify", "minItems"),
-    ("uniqueItems", "build", lambda s: _task(s, 0).update(depends_on=["first", "first"]),
+    ("minItems", lambda s: _task(s, 1).update(verify=[]), "/plan/tasks/1/verify", "minItems"),
+    ("uniqueItems", lambda s: _task(s, 0).update(depends_on=["first", "first"]),
      "/plan/tasks/0/depends_on", "uniqueItems"),
-    ("required", "build", lambda s: s["plan"].__delitem__("goal"), "/plan", "required"),
-    ("required, the top level", "build", lambda s: s.__delitem__("stop_reason"), "", "required"),
-    ("properties", "build", lambda s: s["claim"].update(worker=""), "/claim/worker", "minLength"),
-    ("additionalProperties: false", "build", lambda s: s.update(owner="x"), "", "additionalProperties"),
-    ("additionalProperties: a schema", "build", lambda s: s["completed"]["first"].update(commit="zz"),
+    ("required", lambda s: s["plan"].__delitem__("goal"), "/plan", "required"),
+    ("required, the top level", lambda s: s.__delitem__("stop_reason"), "", "required"),
+    ("properties", lambda s: s["claim"].update(worker=""), "/claim/worker", "minLength"),
+    ("additionalProperties: false", lambda s: s.update(owner="x"), "", "additionalProperties"),
+    ("additionalProperties: a schema", lambda s: s["completed"]["first"].update(commit="zz"),
      "/completed/first/commit", "pattern"),
-    ("propertyNames", "build", lambda s: s["completed"].update({"bad id": s["completed"].pop("first")}),
+    ("propertyNames", lambda s: s["completed"].update({"bad id": s["completed"].pop("first")}),
      "/completed", "pattern"),
-    ("items", "build", lambda s: _task(s, 1)["verify"].append(7), "/plan/tasks/1/verify/3", "type"),
-    ("prefixItems", "build", lambda s: _task(s, 1)["verify"].__setitem__(0, ""), "/plan/tasks/1/verify/0",
+    ("items", lambda s: _task(s, 1)["verify"].append(7), "/plan/tasks/1/verify/4", "type"),
+    ("prefixItems", lambda s: _task(s, 1)["verify"].__setitem__(0, ""), "/plan/tasks/1/verify/0",
      "minLength"),
-    ("allOf, if, then", "review", lambda s: _task(s, 0).__delitem__("prompt"), "/plan/tasks/0", "required"),
-    ("allOf, if, else, not", "build", lambda s: _task(s, 1).update(prompt="x"), "/plan/tasks/1", "not"),
-    ("anyOf", "build", lambda s: s.update(base_sha=5), "/base_sha", "anyOf"),
-    ("anyOf, one form takes the type", "build", lambda s: s.update(base_sha="abc"), "/base_sha", "pattern"),
+    ("allOf, if, then", lambda s: _task(s, 0).__delitem__("prompt"), "/plan/tasks/0", "required"),
+    ("allOf, if, else, not", lambda s: s["plan"].__delitem__("opencode"), "/plan/tasks/0", "not"),
+    ("anyOf", lambda s: s.update(base_sha=5), "/base_sha", "anyOf"),
+    ("anyOf, one form takes the type", lambda s: s.update(base_sha="abc"), "/base_sha", "pattern"),
 ]
 
 
-@pytest.mark.parametrize(("base", "change", "pointer", "keyword"), [c[1:] for c in KEYWORD_CASES],
+@pytest.mark.parametrize(("change", "pointer", "keyword"), [c[1:] for c in KEYWORD_CASES],
                          ids=[c[0] for c in KEYWORD_CASES])
 def test_an_edit_against_each_keyword_is_refused_at_its_pointer(
-        bases: dict[str, Path], tmp_path: Path, base: str, change: Callable[[dict[str, Any]], Any], pointer: str,
-        keyword: str) -> None:
-    repo = _copy(bases, base, tmp_path)
+        base: Path, tmp_path: Path, change: Callable[[dict[str, Any]], Any], pointer: str, keyword: str) -> None:
+    repo = _copy(base, tmp_path)
     commit = _mutate(repo, change)
     before = _written(repo)
-    rc, out = h.lcb(repo, "run", "status")
+    rc, out = _read(repo)
     out.pop("_stderr")
     _refused(rc, out, repo, commit, pointer, keyword)
     assert _written(repo) == before
 
 
-def test_the_whole_message_names_the_value_and_the_repair(bases: dict[str, Path], tmp_path: Path) -> None:
-    repo = _copy(bases, "build", tmp_path)
+def test_the_whole_message_names_the_value_and_the_repair(base: Path, tmp_path: Path) -> None:
+    repo = _copy(base, tmp_path)
     commit = _mutate(repo, lambda s: s["plan"].update(goal=""))
-    rc, out = h.lcb(repo, "run", "status")
+    rc, out = _read(repo)
     out.pop("_stderr")
     _refused(rc, out, repo, commit, "/plan/goal", "minLength")
     assert out["error"] == (
@@ -318,36 +295,6 @@ def test_the_whole_message_names_the_value_and_the_repair(bases: dict[str, Path]
 
 
 # What lcb writes, it reads.
-
-
-def _variant_plan(tmp_path: Path, variant: str) -> Path:
-    plan = {"goal": "Review", "mode": "review",
-            "opencode": {"server": "http://127.0.0.1:9", "max_attempts": 1, "packet_only": True,
-                         "packet_variant": variant},
-            "tasks": [{"id": "only", "prompt": "Reply 73.", "verify": [h.PY, "-c", "pass"]}]}
-    path = tmp_path / "variant.json"
-    path.write_text(json.dumps(plan), encoding="utf-8")
-    return path
-
-
-@pytest.mark.parametrize(("variant", "started"), [
-    (" " + "v" * 63, True), (" " + "v" * 64, False), (ASTRAL * 64, True), (ASTRAL * 65, False), ("v" * 64, True),
-], ids=["64 with a leading space", "65 with a leading space", "64 outside the BMP", "65 outside the BMP", "64"])
-def test_run_start_writes_only_a_checkpoint_run_status_reads(tmp_path: Path, variant: str, started: bool) -> None:
-    """`packet_variant` is at most 64 code points as written (`maxLength`), not after `strip()`: `run start` then
-    `run status`, back to back. A refused start writes nothing."""
-    repo = h.make_repo(tmp_path, with_policy=h.review_policy())
-    before = _written(repo)
-    rc, out = h.lcb(repo, "run", "start", "--plan", str(_variant_plan(tmp_path, variant)))
-    if started:
-        assert rc == 0 and out["event"] == "started", out
-        rc, out = h.lcb(repo, "run", "status")
-        assert rc == 0 and out["run"]["plan"]["opencode"]["packet_variant"] == variant, out
-        return
-    assert rc == 2 and out["code"] == "invalid_run_plan", out
-    assert _written(repo) == before
-    rc, out = h.lcb(repo, "run", "status")
-    assert rc == 2 and out["code"] == "run_not_found", out
 
 
 INVALID = "invalid_run_state"
@@ -380,14 +327,14 @@ SAVE_CASES: list[tuple[str, Callable[[dict[str, Any]], Any], str, str, str | Non
 @pytest.mark.parametrize(("change", "code", "pointer", "keyword", "problem"), [c[1:] for c in SAVE_CASES],
                          ids=[c[0] for c in SAVE_CASES])
 def test_lcb_refuses_to_save_a_checkpoint_it_would_refuse_to_read(
-        bases: dict[str, Path], tmp_path: Path, change: Callable[[dict[str, Any]], Any], code: str, pointer: str,
+        base: Path, tmp_path: Path, change: Callable[[dict[str, Any]], Any], code: str, pointer: str,
         keyword: str | None, problem: str) -> None:
     """`run._save` reads back the exact text it would write to journal `default`, with the reader's own check, before
-    it writes a single object; the refusal names what `run status` would answer."""
+    it writes a single object; the refusal names what the reader would answer."""
     from lib import run
     from lib.git_ops import LcbError, forget_git_dirs
 
-    repo = _copy(bases, "build", tmp_path)
+    repo = _copy(base, tmp_path)
     old = h.rev(repo, h.JOURNAL)
     state = _state(repo)
     change(state)
@@ -435,37 +382,29 @@ def _depth(value: Any) -> int:
     return 0
 
 
-def _review_drive(tmp_path: Path, tokens: str) -> tuple[Path, int, dict[str, Any]]:
+def _build(tmp_path: Path, tokens: str) -> tuple[Path, int, dict[str, Any]]:
+    """`project build` of a records project against a host that answers every wave with the storage wave's file."""
     host = h.FakeOpenCode()
+    host.options["answer"] = STORE
     _reply_tokens(host, tokens)
     with host.running():
-        repo = h.make_repo(tmp_path, with_policy=h.review_policy())
-        rc, out = h.lcb(repo, "run", "start", "--plan", str(h.review_plan(tmp_path / "review.json", host.url)))
-        assert rc == 0, out
-        rc, out = h.drive(repo, "--wait-seconds", "20")
-        assert host.options["prompt_posts"] == 1, "the prompt reached the host"
+        repo, _ = h.make_project(tmp_path)
+        rc, out = h.project_cli(repo, "build", "--server", host.url, "--wait-seconds", "60", no_runner=False)
+        assert host.options["prompt_posts"] >= 1, "the prompt reached the host"
     return repo, rc, out
 
 
-def test_a_drive_blocks_an_unsavable_reply_where_it_is_read_and_stays_recoverable(tmp_path: Path) -> None:
-    """OpenCode answers with `1e400` in `tokens`. `run drive` refuses the reply where it is read (a blocked attempt
+def test_a_build_blocks_an_unsavable_reply_where_it_is_read_and_stays_recoverable(tmp_path: Path) -> None:
+    """OpenCode answers with `1e400` in `tokens`. `project build` refuses the reply where it is read (a blocked attempt
     with `invalid_opencode_response` and an `error` naming Infinity), saves that checkpoint, publishes nothing from
-    the defective reply, and the next `run status` reads the saved journal and stays stopped."""
+    the defective reply, and the next read of the saved journal stays stopped."""
     from lib import schema_check
 
-    host = h.FakeOpenCode()
-    _reply_tokens(host, '{"input": 1e400}')
-    with host.running():
-        repo = h.make_repo(tmp_path, with_policy=h.review_policy())
-        rc, out = h.lcb(repo, "run", "start", "--plan",
-                        str(h.review_plan(tmp_path / "review.json", host.url)))
-        assert rc == 0 and out["event"] == "started", out
-        rc, out = h.drive(repo, "--wait-seconds", "20")
-        assert host.options["prompt_posts"] == 1, "the prompt reached the host"
+    repo, rc, out = _build(tmp_path, '{"input": 1e400}')
     assert (rc, out.get("code")) == (4, None), out
     assert out["ok"] is False and out["status"] == "waiting_for_input", out
     assert out["reason"] == out["next"]["reason"] == out["run"]["stop_reason"] == "invalid_opencode_response", out
-    assert out["next"]["action"] == "stop" and out["next"]["task"] == "only", out
+    assert out["next"]["action"] == "stop" and out["next"]["task"] == "persist", out
     attempt = out["run"]["claim"]["attempts"][-1]
     assert attempt["status"] == "blocked" and attempt["reason"] == "invalid_opencode_response", attempt
     assert attempt["error"] == ("The OpenCode reply holds Infinity, which is not JSON, so the run journal cannot "
@@ -479,43 +418,43 @@ def test_a_drive_blocks_an_unsavable_reply_where_it_is_read_and_stays_recoverabl
         jsonschema.validate(schema_check.load_json(data), _schema())
     journal = h.rev(repo, h.JOURNAL)
     state = json.loads(h.git(repo, "show", f"{journal}:state.json").stdout)
-    assert state == out["run"], "the journal holds exactly what the drive printed"
-    rc, out = h.lcb(repo, "run", "status")
+    assert state == out["run"], "the journal holds exactly what the build printed"
+    rc, out = _read(repo)
     assert rc == 4 and "code" not in out, out
     assert out["next"]["action"] == "stop" and out["reason"] == "invalid_opencode_response", out
     assert out["run"]["claim"]["attempts"][-1]["status"] == "blocked", out
     assert h.rev(repo, h.JOURNAL) == journal, "a stopped run is not written again"
 
 
-# In a review drive the reply's `tokens` sit 5 levels down in the claim (root, `claim`, `attempts`, the attempt,
-# `tokens`) and 6 once the task is completed (root, `completed`, `only`, `attempts`, the attempt, `tokens`), so a
+# In a build the reply's `tokens` sit 5 levels down in the claim (root, `claim`, `attempts`, the attempt,
+# `tokens`) and 6 once the task is completed (root, `completed`, `persist`, `attempts`, the attempt, `tokens`), so a
 # reply of at most 64 minus 6 = 58 nesting levels inside `tokens` fits every published position and one deeper
 # fits none: the completed record is the limit lcb refuses at observation, before verification (TD-13 revision).
 @pytest.mark.parametrize(("levels", "kept"), [(57, True), (58, True), (59, False)], ids=["63 levels", "64 levels",
                                                                                         "65 levels"])
-def test_a_drive_saves_64_levels_and_both_int64_ends_and_refuses_65_at_observation(
+def test_a_build_saves_64_levels_and_both_int64_ends_and_refuses_65_at_observation(
         tmp_path: Path, levels: int, kept: bool) -> None:
     """The fake OpenCode's `tokens` hold nested arrays and the two ends of the signed 64-bit range. When the deepest
-    published position (the completed attempt, 64 levels with the reply) fits, the drive is accepted and every
+    published position (the completed attempt, 64 levels with the reply) fits, the wave is delivered and every
     checkpoint reads back with the values as sent; one level deeper lcb refuses the reply where it is read: a
     blocked attempt with `invalid_opencode_response` naming the depth, nothing saved or verified from it, and the
-    next `run status`/`run drive` stays stopped without asking the host again."""
+    next read of the journal stays stopped."""
     from lib import schema_check
 
     tokens = {"meta": _nested(levels), "low": -(2**63), "high": 2**63 - 1}
-    repo, rc, out = _review_drive(tmp_path, json.dumps(tokens))
+    repo, rc, out = _build(tmp_path, json.dumps(tokens))
     depths = [_depth(schema_check.load_json(_git_bytes(repo, "show", f"{sha}:state.json")))
               for sha in _checkpoints(repo)]
     if kept:
-        assert rc == 0 and out["status"] == "accepted", out
+        assert list(out["run"]["completed"]) == ["persist"], out  # the second wave's same answer is rejected
         assert max(depths) <= 64, depths
-        assert _state(repo)["completed"]["only"]["attempts"][-1]["tokens"] == tokens
-        _replay(repo)
+        assert _state(repo)["completed"]["persist"]["attempts"][-1]["tokens"] == tokens
+        assert len(_replay(repo)) >= 6, "both waves"
         return
     assert (rc, out.get("code")) == (4, None), out
     assert out["ok"] is False and out["status"] == "waiting_for_input", out
     assert out["reason"] == out["next"]["reason"] == out["run"]["stop_reason"] == "invalid_opencode_response", out
-    assert out["next"]["action"] == "stop" and out["next"]["task"] == "only", out
+    assert out["next"]["action"] == "stop" and out["next"]["task"] == "persist", out
     attempt = out["run"]["claim"]["attempts"][-1]
     assert attempt["status"] == "blocked" and attempt["reason"] == "invalid_opencode_response", attempt
     assert attempt["error"] == ("The OpenCode reply nests arrays and objects more than 64 deep, so the run journal "
@@ -528,8 +467,8 @@ def test_a_drive_saves_64_levels_and_both_int64_ends_and_refuses_65_at_observati
         jsonschema.validate(schema_check.load_json(data), _schema())
     journal = h.rev(repo, h.JOURNAL)
     state = json.loads(h.git(repo, "show", f"{journal}:state.json").stdout)
-    assert state == out["run"], "the journal holds exactly what the drive printed"
-    rc, out = h.lcb(repo, "run", "status")
+    assert state == out["run"], "the journal holds exactly what the build printed"
+    rc, out = _read(repo)
     assert rc == 4 and "code" not in out, out
     assert out["next"]["action"] == "stop" and out["reason"] == "invalid_opencode_response", out
     assert out["run"]["claim"]["attempts"][-1]["status"] == "blocked", out
@@ -539,13 +478,13 @@ def test_a_drive_saves_64_levels_and_both_int64_ends_and_refuses_65_at_observati
 # A reply deep enough for the active claim (root, `claim`, `attempts`, the attempt: 64 levels) but not for the
 # completed record (65) is refused at observation too: the deepest position lcb will publish decides.
 def test_a_reply_that_fits_the_active_claim_but_not_the_completed_record_is_refused(tmp_path: Path) -> None:
-    """`tokens` nested 59 levels sit at 64 in the active claim and 65 once completed; `run drive` refuses the reply
+    """`tokens` nested 59 levels sit at 64 in the active claim and 65 once completed; `project build` refuses the reply
     where it is read (blocked, `invalid_opencode_response`, the depth problem), publishes nothing from it, and the
     journal stays readable and stopped."""
     from lib import schema_check
 
     tokens = {"meta": _nested(59)}
-    repo, rc, out = _review_drive(tmp_path, json.dumps(tokens))
+    repo, rc, out = _build(tmp_path, json.dumps(tokens))
     assert (rc, out.get("code")) == (4, None), out
     assert out["reason"] == "invalid_opencode_response" and out["next"]["action"] == "stop", out
     attempt = out["run"]["claim"]["attempts"][-1]
@@ -553,22 +492,22 @@ def test_a_reply_that_fits_the_active_claim_but_not_the_completed_record_is_refu
     assert attempt["error"].startswith("The OpenCode reply nests arrays and objects more than 64 deep"), attempt
     for sha in _checkpoints(repo):
         assert _depth(schema_check.load_json(_git_bytes(repo, "show", f"{sha}:state.json"))) <= 64, sha
-    rc, out = h.lcb(repo, "run", "status")
+    rc, out = _read(repo)
     assert rc == 4 and "code" not in out and out["next"]["action"] == "stop", out
 
 
 @pytest.mark.parametrize("depth", [64, 65])
-def test_a_checkpoint_nests_at_most_64_levels(bases: dict[str, Path], tmp_path: Path, depth: int) -> None:
-    """The review run with a failed attempt claimed whose free-form `error` is nested arrays (the attempt sits 4
+def test_a_checkpoint_nests_at_most_64_levels(base: Path, tmp_path: Path, depth: int) -> None:
+    """The build with a failed attempt claimed whose free-form `error` is nested arrays (the attempt sits 4
     levels down). The reader counts the levels itself, before parsing, so every Python gives this answer. Brackets
     and an escaped quote inside the attempt's `prompt`, which comes first, are text and count for nothing."""
-    repo = _copy(bases, "review", tmp_path)
+    repo = _copy(base, tmp_path)
     state = _state(repo)
     attempt = {**_ATTEMPTS[0], "prompt": "[{" * 40 + '"\\', "error": _nested(depth - 4)}
-    state["claim"] = {**REVIEW_STATE["claim"], "attempts": [attempt]}
+    state["claim"]["attempts"] = [attempt]
     assert _depth(state) == depth
     commit = _plant(repo, json.dumps(state).encode())
-    rc, out = h.lcb(repo, "run", "status")
+    rc, out = _read(repo)
     if depth == 64:
         jsonschema.validate(state, _schema())
         assert rc in (0, 4) and "code" not in out, out
@@ -584,38 +523,16 @@ BUDGETS = [("700 digits", "9" * 700, False), ("2**63", str(2**63), False), ("2**
 @pytest.mark.parametrize("limit", ["640", "4300"])
 @pytest.mark.parametrize(("literal", "kept"), [b[1:] for b in BUDGETS], ids=[b[0] for b in BUDGETS])
 def test_a_checkpoint_integer_is_a_signed_64_bit_integer_under_any_digit_limit(
-        tmp_path: Path, limit: str, literal: str, kept: bool) -> None:
-    """`run start` then `run status`, under Python's smallest digit limit and its default: a budget outside the
-    signed 64-bit range is refused before anything is written (by the argument reader when the limit is below its
-    length, by the read-back otherwise); the largest one starts and reads back under both."""
-    plan = tmp_path / "plan.json"
-    plan.write_text(json.dumps({**h.PLAN, "budget": "B"}).replace('"B"', literal), encoding="utf-8")
-    repo = h.make_repo(tmp_path)
-    before = _written(repo)
+        base: Path, tmp_path: Path, limit: str, literal: str, kept: bool) -> None:
+    """The reader counts the digits itself: under Python's smallest digit limit and its default, a budget outside the
+    signed 64-bit range is the same refusal, and the largest one reads back."""
+    repo = _copy(base, tmp_path)
+    commit = _plant(repo, json.dumps({**_state(repo), "remaining_budget": "B"}).replace('"B"', literal).encode())
     with mock.patch.dict(os.environ, {"PYTHONINTMAXSTRDIGITS": limit}):
-        rc, out = h.lcb(repo, "run", "start", "--plan", str(plan))
-        if kept:
-            assert rc == 0 and out["event"] == "started", out
-            rc, out = h.lcb(repo, "run", "status")
-            assert rc == 0 and out["run"]["remaining_budget"] == int(literal), out
-            return
-        assert rc == 2 and out["code"] == "invalid_run_plan", out
-        if len(literal) <= int(limit):
-            assert out["details"] == {"reader_code": INVALID, "pointer": "", "keyword": None}, out
-            assert "state.json holds an integer outside the signed 64-bit range" in out["error"], out
-        assert _written(repo) == before
-        rc, out = h.lcb(repo, "run", "status")
-        assert rc == 2 and out["code"] == "run_not_found", out
-
-
-@pytest.mark.parametrize("limit", ["640", "4300"])
-def test_a_long_integer_in_a_checkpoint_is_refused_the_same_under_any_digit_limit(
-        bases: dict[str, Path], tmp_path: Path, limit: str) -> None:
-    """The reader counts the digits itself: a 700-digit budget is the same refusal whatever Python's limit."""
-    repo = _copy(bases, "build", tmp_path)
-    commit = _plant(repo, json.dumps({**_state(repo), "remaining_budget": "B"}).replace('"B"', "9" * 700).encode())
-    with mock.patch.dict(os.environ, {"PYTHONINTMAXSTRDIGITS": limit}):
-        rc, out = h.lcb(repo, "run", "status")
+        rc, out = _read(repo)
+    if kept:
+        assert rc == 0 and out["run"]["remaining_budget"] == int(literal), out
+        return
     out.pop("_stderr")
     assert _refused(rc, out, repo, commit, "", None) == "state.json holds an integer outside the signed 64-bit range"
 
@@ -623,13 +540,13 @@ def test_a_long_integer_in_a_checkpoint_is_refused_the_same_under_any_digit_limi
 @pytest.mark.parametrize(("run_id", "shown"), [("other", '"other"'), ("Default", '"Default"'),
                                             ("default\n", '"default\\n"')],
                          ids=["another id", "another case", "a trailing newline"])
-def test_a_checkpoint_of_another_run_is_refused(bases: dict[str, Path], tmp_path: Path, run_id: str,
+def test_a_checkpoint_of_another_run_is_refused(base: Path, tmp_path: Path, run_id: str,
                                                 shown: str) -> None:
     """The comparison is exact; `default\\n` matches the id pattern (`$` matches before a final newline)."""
-    repo = _copy(bases, "build", tmp_path)
+    repo = _copy(base, tmp_path)
     commit = _mutate(repo, lambda s: s.update(run_id=run_id))
     before = _written(repo)
-    rc, out = h.lcb(repo, "run", "status")
+    rc, out = _read(repo)
     out.pop("_stderr")
     assert _refused(rc, out, repo, commit, "/run_id", None) == f'`/run_id` names run {shown}, not "default"'
     assert _written(repo) == before
@@ -652,11 +569,11 @@ ORDER_CASES: list[tuple[str, Callable[[dict[str, Any]], Any], str]] = [
 
 
 @pytest.mark.parametrize(("change", "problem"), [c[1:] for c in ORDER_CASES], ids=[c[0] for c in ORDER_CASES])
-def test_the_first_of_two_failures_is_reported(bases: dict[str, Path], tmp_path: Path,
+def test_the_first_of_two_failures_is_reported(base: Path, tmp_path: Path,
                                                 change: Callable[[dict[str, Any]], Any], problem: str) -> None:
-    repo = _copy(bases, "build", tmp_path)
+    repo = _copy(base, tmp_path)
     commit = _mutate(repo, change)
-    rc, out = h.lcb(repo, "run", "status")
+    rc, out = _read(repo)
     out.pop("_stderr")
     assert _refused(rc, out, repo, commit, out["details"]["pointer"], out["details"]["keyword"]) == problem
 
@@ -692,40 +609,40 @@ DECODE_CASES: list[tuple[str, Callable[[dict[str, Any]], bytes], str]] = [
 
 @pytest.mark.parametrize(("build", "problem"), [c[1:] for c in DECODE_CASES], ids=[c[0] for c in DECODE_CASES])
 def test_bytes_that_are_not_one_strict_json_document_are_refused(
-        bases: dict[str, Path], tmp_path: Path, build: Callable[[dict[str, Any]], bytes], problem: str) -> None:
-    repo = _copy(bases, "build", tmp_path)
+        base: Path, tmp_path: Path, build: Callable[[dict[str, Any]], bytes], problem: str) -> None:
+    repo = _copy(base, tmp_path)
     commit = _plant(repo, build(_state(repo)))
     before = _written(repo)
-    rc, out = h.lcb(repo, "run", "status")
+    rc, out = _read(repo)
     out.pop("_stderr")
     assert _refused(rc, out, repo, commit, "", None) == problem
     assert _written(repo) == before
 
 
-def test_bytes_that_are_not_utf8_are_refused_at_their_offset(bases: dict[str, Path], tmp_path: Path) -> None:
-    repo = _copy(bases, "build", tmp_path)
+def test_bytes_that_are_not_utf8_are_refused_at_their_offset(base: Path, tmp_path: Path) -> None:
+    repo = _copy(base, tmp_path)
     data = _not_utf8(_state(repo))
     offset = data.index(b"\xff")
     commit = _plant(repo, data)
-    rc, out = h.lcb(repo, "run", "status")
+    rc, out = _read(repo)
     out.pop("_stderr")
     assert _refused(rc, out, repo, commit, "", None) == f"state.json is not UTF-8 text (byte {offset})"
 
 
 @pytest.mark.parametrize("data", [b'{"schema_version": "1.0",', b"", b"{} {}", b"\xef\xbb\xbf{}"],
                          ids=["truncated", "empty", "two documents", "a byte order mark"])
-def test_text_that_is_not_json_is_refused(bases: dict[str, Path], tmp_path: Path, data: bytes) -> None:
-    repo = _copy(bases, "build", tmp_path)
+def test_text_that_is_not_json_is_refused(base: Path, tmp_path: Path, data: bytes) -> None:
+    repo = _copy(base, tmp_path)
     commit = _plant(repo, data)
-    rc, out = h.lcb(repo, "run", "status")
+    rc, out = _read(repo)
     out.pop("_stderr")
     assert _refused(rc, out, repo, commit, "", None).startswith("state.json is not one JSON document (")
 
 
-def test_a_checkpoint_without_state_json_is_refused(bases: dict[str, Path], tmp_path: Path) -> None:
-    repo = _copy(bases, "build", tmp_path)
+def test_a_checkpoint_without_state_json_is_refused(base: Path, tmp_path: Path) -> None:
+    repo = _copy(base, tmp_path)
     commit = _plant(repo, json.dumps(_state(repo)).encode(), name="other.json")
-    rc, out = h.lcb(repo, "run", "status")
+    rc, out = _read(repo)
     out.pop("_stderr")
     assert _refused(rc, out, repo, commit, "", None) == "the commit has no state.json"
 
@@ -733,58 +650,55 @@ def test_a_checkpoint_without_state_json_is_refused(bases: dict[str, Path], tmp_
 # Nothing is written, whichever command reads the checkpoint.
 
 
-def test_no_reader_writes_anything_on_a_refusal(bases: dict[str, Path], tmp_path: Path) -> None:
-    """The build run made idle with `remaining_budget: -1`: without the check, `run resume --worker` would claim
+def test_no_reader_writes_anything_on_a_refusal(base: Path, tmp_path: Path) -> None:
+    """The build made idle with `remaining_budget: -1`: without the check, the coordinator would claim
     `second` and save a budget of -2."""
-    repo = _copy(bases, "build", tmp_path)
-    token = _state(repo)["claim"]["token"]
+    repo = _copy(base, tmp_path)
     commit = _mutate(repo, lambda s: s.update(claim=None, remaining_budget=-1))
     before = _written(repo)
     answers = []
-    for args in (["run", "status"], ["run", "resume"], ["run", "resume", "--worker", "bob"],
-                 ["run", "resume", "--token", token], ["run", "drive", "--wait-seconds", "1"]):
-        rc, out = h.lcb(repo, *args)
+    for operation in ("status", "claim"):
+        rc, out = _read(repo, operation)
         out.pop("_stderr")
         _refused(rc, out, repo, commit, "/remaining_budget", "minimum")
         answers.append(out)
-        assert _written(repo) == before, args
+        assert _written(repo) == before, operation
     assert all(answer == answers[0] for answer in answers)
 
 
 # What does not change.
 
 
-def test_another_schema_version_is_still_unsupported_run_version(bases: dict[str, Path], tmp_path: Path) -> None:
-    repo = _copy(bases, "build", tmp_path)
+def test_another_schema_version_is_still_unsupported_run_version(base: Path, tmp_path: Path) -> None:
+    repo = _copy(base, tmp_path)
     commit = _mutate(repo, lambda s: s.update(schema_version="2.0", owner="a newer lcb"))
-    rc, out = h.lcb(repo, "run", "status")
+    rc, out = _read(repo)
     assert rc == 3 and out["code"] == "unsupported_run_version", out
     assert out["error"] == "Unsupported run state version." and h.rev(repo, h.JOURNAL) == commit
 
 
-def test_run_start_on_an_existing_run_is_still_run_exists(bases: dict[str, Path], tmp_path: Path) -> None:
-    repo = _copy(bases, "build", tmp_path)
+def test_a_start_on_an_existing_run_is_still_run_exists(base: Path, tmp_path: Path) -> None:
+    repo = _copy(base, tmp_path)
     commit = _mutate(repo, lambda s: s["plan"].update(goal=""))
-    (tmp_path / "plan.json").write_text(json.dumps(h.PLAN), encoding="utf-8")
-    rc, out = h.lcb(repo, "run", "start", "--plan", str(tmp_path / "plan.json"))
+    rc, out = _read(repo, "start", "--plan", str(tmp_path / "build" / "plan.json"))
     assert rc == 3 and out["code"] == "run_exists", out
     assert h.rev(repo, h.JOURNAL) == commit
 
 
-def test_json_white_space_around_the_document_still_reads(bases: dict[str, Path], tmp_path: Path) -> None:
+def test_json_white_space_around_the_document_still_reads(base: Path, tmp_path: Path) -> None:
     """RFC 8259 allows space, tab, line feed and carriage return before and after the value."""
-    repo = _copy(bases, "build", tmp_path)
+    repo = _copy(base, tmp_path)
     commit = _plant(repo, b" \t\r\n" + json.dumps(_state(repo), indent=1).encode() + b"\n \t\r")
-    rc, out = h.lcb(repo, "run", "status")
+    rc, out = _read(repo)
     assert rc == 0 and "code" not in out and out["run"]["claim"]["task"] == "second", out
     assert h.rev(repo, h.JOURNAL) == commit
 
 
-def test_a_rewrite_the_schema_allows_still_reads(bases: dict[str, Path], tmp_path: Path) -> None:
+def test_a_rewrite_the_schema_allows_still_reads(base: Path, tmp_path: Path) -> None:
     """The schema is the contract: a value it allows reads back, even one lcb would not write."""
-    repo = _copy(bases, "review", tmp_path)
+    repo = _copy(base, tmp_path)
     commit = _mutate(repo, lambda s: s.update(stop_reason="anything", remaining_budget=7))
-    rc, out = h.lcb(repo, "run", "status")
+    rc, out = _read(repo)
     assert rc == 0 and out["run"]["remaining_budget"] == 7, out
     assert h.rev(repo, h.JOURNAL) == commit
 
@@ -918,13 +832,16 @@ def _lcb_copy(tmp_path: Path, schema: dict[str, Any] | None) -> Path:
     (root / "schemas").mkdir()
     if schema is not None:
         (root / "schemas" / "run.schema.json").write_text(json.dumps(schema), encoding="utf-8")
-    return root / "scripts" / "lcb.py"
+    script = root / "tests" / "acceptance" / "phase4" / h.JOURNAL_CLI.name  # it imports the `scripts/` above it
+    script.parent.mkdir(parents=True)
+    shutil.copyfile(h.JOURNAL_CLI, script)
+    return script
 
 
 @pytest.mark.parametrize("case", ["unchanged", "format", "missing"])
 def test_lcb_reads_the_schema_next_to_its_scripts_and_refuses_one_it_cannot_use(
-        bases: dict[str, Path], tmp_path: Path, case: str) -> None:
-    repo = _copy(bases, "build", tmp_path)
+        base: Path, tmp_path: Path, case: str) -> None:
+    repo = _copy(base, tmp_path)
     schema: dict[str, Any] | None = _schema()
     if case == "format":
         assert schema is not None
@@ -933,14 +850,14 @@ def test_lcb_reads_the_schema_next_to_its_scripts_and_refuses_one_it_cannot_use(
         schema = None
     script = _lcb_copy(tmp_path, schema)
     before = _written(repo)
-    proc = subprocess.run([h.PY, str(script), "--repo", str(repo), "run", "status"], cwd=repo,
+    proc = subprocess.run([h.PY, str(script), "--repo", str(repo), "status"], cwd=repo,
                           env=h.clean_env(repo.parent / "home"), capture_output=True, text=True, check=False)
     out = json.loads(proc.stdout)
     if case == "unchanged":
         assert proc.returncode == 0 and out["run"]["claim"]["task"] == "second", out
         return
     assert proc.returncode == 1 and out["code"] == "run_schema_unsupported", out
-    assert str(script.parents[1] / "schemas" / "run.schema.json") in out["error"], out
+    assert str(script.parents[3] / "schemas" / "run.schema.json") in out["error"], out
     assert _written(repo) == before
 
 

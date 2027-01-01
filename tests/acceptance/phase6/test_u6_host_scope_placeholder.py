@@ -57,11 +57,12 @@ def _host_placeholder(repo: Path, mode: int = 0o444) -> Path:
     return path
 
 
-def _host_lcb(repo: Path, *args: str, env: dict[str, str] | None = None, stdin: str | None = None) -> tuple[int, dict[str, Any]]:
+def _host_lcb(repo: Path, *args: str, env: dict[str, str] | None = None, stdin: str | None = None,
+              lcb_py: Path = h.LCB) -> tuple[int, dict[str, Any]]:
     """lcb as a plain host process (no namespace), with extra environment."""
     full = h.clean_env(repo.parent / "home")
     full.update(env or {})
-    proc = subprocess.run([h.PY, str(h.LCB), "--repo", str(repo), *args], cwd=repo, env=full, input=stdin,
+    proc = subprocess.run([h.PY, str(lcb_py), "--repo", str(repo), *args], cwd=repo, env=full, input=stdin,
                           capture_output=True, text=True, check=False)
     try:
         data = json.loads(proc.stdout) if proc.stdout.strip() else {}
@@ -103,28 +104,28 @@ def _triage(repo: Path) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize("mode", MODES)
-def test_run_status_and_resume_go_on(tmp_path: Path, mode: int) -> None:
+def test_the_journal_status_and_claim_go_on(tmp_path: Path, mode: int) -> None:
     repo = _repo(tmp_path)
-    rc, before = h.lcb(repo, "run", "status")
+    rc, before = h.journal(repo, "status")
     assert rc == 0 and _step(before) == CLAIM, before
 
     _host_placeholder(repo, mode)
-    rc, during = h.lcb(repo, "run", "status")
+    rc, during = h.journal(repo, "status")
     assert (rc, _step(during)) == (0, CLAIM), "an empty scope file on the host is no scope"
     assert during["run"]["stop_reason"] is None, during
 
-    rc, claimed = h.lcb(repo, "run", "resume", "--worker", "w1")
+    rc, claimed = h.journal(repo, "claim")
     assert rc == 0 and claimed.get("event") == "claimed", claimed
 
 
 def test_the_live_sequence_never_stops(tmp_path: Path) -> None:
     """Absent, then the placeholder while a sandboxed command runs, then absent again: `claim` throughout."""
     repo = _repo(tmp_path)
-    answers = [h.lcb(repo, "run", "status")]
+    answers = [h.journal(repo, "status")]
     path = _host_placeholder(repo)
-    answers.append(h.lcb(repo, "run", "status"))
+    answers.append(h.journal(repo, "status"))
     path.unlink()
-    answers.append(h.lcb(repo, "run", "status"))
+    answers.append(h.journal(repo, "status"))
     assert [(rc, _step(out)) for rc, out in answers] == [(0, CLAIM)] * 3, answers
 
 
@@ -132,10 +133,10 @@ def test_a_required_scope_is_missing_not_stopped(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     required = {"LCB_REQUIRE_SCOPE": "1"}
     missing = {"action": "stop", "reason": "missing_scope"}
-    rc, absent = _host_lcb(repo, "run", "status", env=required)
+    rc, absent = _host_lcb(repo, "status", env=required, lcb_py=h.JOURNAL_CLI)
     assert rc == 4 and absent["next"] == missing, absent
     _host_placeholder(repo)
-    rc, during = _host_lcb(repo, "run", "status", env=required)
+    rc, during = _host_lcb(repo, "status", env=required, lcb_py=h.JOURNAL_CLI)
     assert (rc, during["next"]) == (4, missing), during
 
 
@@ -210,7 +211,7 @@ def test_any_other_unreadable_content_still_stops(tmp_path: Path, content: str) 
     """Only zero bytes count; whitespace, an empty object and a NUL byte are present but unusable scopes."""
     repo = _repo(tmp_path)
     _scope(repo).write_text(content, encoding="utf-8")
-    rc, out = h.lcb(repo, "run", "status")
+    rc, out = h.journal(repo, "status")
     assert rc == 4 and out["next"] == {"action": "stop", "reason": "stop_for_human"}, out
 
 
@@ -220,7 +221,7 @@ def test_a_symlink_to_an_empty_file_still_stops(tmp_path: Path) -> None:
     empty = repo / ".lcb" / "empty"
     empty.write_bytes(b"")
     _scope(repo).symlink_to(empty)
-    rc, out = h.lcb(repo, "run", "status")
+    rc, out = h.journal(repo, "status")
     assert rc == 4 and out["next"] == {"action": "stop", "reason": "stop_for_human"}, out
 
 
@@ -229,7 +230,7 @@ def test_a_hard_linked_empty_file_still_stops(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     _scope(repo).write_bytes(b"")
     os.link(_scope(repo), repo / ".lcb" / "second-name")
-    rc, out = h.lcb(repo, "run", "status")
+    rc, out = h.journal(repo, "status")
     assert rc == 4 and out["next"] == {"action": "stop", "reason": "stop_for_human"}, out
 
 
@@ -239,7 +240,7 @@ def test_an_empty_file_lcb_cannot_read_still_stops(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     _host_placeholder(repo, 0o000)
     try:
-        rc, out = h.lcb(repo, "run", "status")
+        rc, out = h.journal(repo, "status")
     finally:
         _scope(repo).chmod(0o644)
     assert rc == 4 and out["next"] == {"action": "stop", "reason": "stop_for_human"}, out
@@ -274,7 +275,7 @@ def test_a_file_swapped_after_the_read_is_not_taken_for_the_placeholder(tmp_path
 def test_a_fifo_still_stops_and_never_blocks(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     os.mkfifo(_scope(repo))
-    proc = h.lcb_timeout(repo, "run", "status")
+    proc = h.lcb_timeout(repo, "status", lcb_py=h.JOURNAL_CLI)
     assert proc is not None, "reading a FIFO at .lcb/scope.json must never block"
     assert proc.returncode == 4 and '"reason":"stop_for_human"' in proc.stdout.replace(" ", ""), proc.stdout
 
@@ -289,7 +290,7 @@ def test_an_empty_scope_file_under_a_record_stays_tampered(tmp_path: Path, mode:
     scope.write_bytes(b"")
     scope.chmod(mode)
 
-    rc, status = h.lcb(repo, "run", "status")
+    rc, status = h.journal(repo, "status")
     assert status["next"] == {"action": "stop", "reason": "stop_for_human"}, status
     rc, guarded = h.lcb(repo, "guard", "--mode", "cli")
     assert rc == 3 and "scope_state_tampered" in h.violation_codes(guarded), guarded
@@ -323,9 +324,9 @@ def test_the_sandbox_side_placeholder_is_unchanged(tmp_path: Path) -> None:
     if not h.namespaces_work(tmp_path):
         pytest.skip("needs unprivileged user and mount namespaces to imitate the sandbox")
     repo = _repo(tmp_path)
-    rc, host = h.lcb(repo, "run", "status")
+    rc, host = h.journal(repo, "status")
     assert (rc, _step(host)) == (0, CLAIM), host
-    rc, sandboxed = h.lcb_with(repo, [_scope(repo)], "run", "status")
+    rc, sandboxed = h.lcb_with(repo, [_scope(repo)], "status", lcb_py=h.JOURNAL_CLI)
     assert (rc, _step(sandboxed)) == (0, CLAIM), sandboxed
     assert not os.path.lexists(_scope(repo))
 

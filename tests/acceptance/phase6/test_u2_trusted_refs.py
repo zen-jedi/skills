@@ -42,17 +42,16 @@ def _plant(repo: Path, ref: str, how: str, other: str) -> str:
 
 
 @pytest.mark.parametrize("how", PACKED)
-@pytest.mark.parametrize("args", [["run", "status"], ["run", "resume", "--worker", "w1"],
-                                  ["run", "resume", "--token", "0" * 32], ["run", "start", "--plan", "PLAN"]])
+@pytest.mark.parametrize("args", [["status"], ["claim"], ["start", "--plan", "PLAN"]])
 def test_any_packed_entry_for_the_journal_stops_every_reader(tmp_path: Path, args: list[str], how: str) -> None:
     repo = h.make_repo(tmp_path, with_policy=h.policy())
     h.start_run(repo, tmp_path)
-    rc, status = h.lcb(repo, "run", "status")
+    rc, status = h.journal(repo, "status")
     assert rc == 0, "with only the loose journal lcb wrote, nothing changes"
     value = _plant(repo, h.JOURNAL, how, h.rev(repo, "HEAD"))
-    args = [str(h.run_plan_file(tmp_path / "again.json")) if a == "PLAN" else a for a in args]
+    args = [str(tmp_path / "plan.json") if a == "PLAN" else a for a in args]  # the plan `start_run` wrote
 
-    rc, out = h.lcb(repo, *args)
+    rc, out = h.journal(repo, *args)
     _assert_not_adopted(rc, out, (how, args))
     assert h.rev(repo, h.JOURNAL) == value, "the journal is not moved"
     assert h.loose_ref(h.git_dir(repo), h.JOURNAL).exists() == (how != "packed-only"), "nor made loose"
@@ -87,16 +86,16 @@ MANGLED = ["symbolic", "garbage", "symlinked-file", "symlinked-directory"]
 
 
 @pytest.mark.parametrize("how", MANGLED)
-@pytest.mark.parametrize("args", [["run", "status"], ["run", "resume", "--worker", "w1"]])
-def test_a_journal_that_is_not_a_direct_object_id_in_a_real_directory_is_refused(tmp_path: Path, args: list[str],
+@pytest.mark.parametrize("operation", ["status", "claim"])
+def test_a_journal_that_is_not_a_direct_object_id_in_a_real_directory_is_refused(tmp_path: Path, operation: str,
                                                                                  how: str) -> None:
     repo = h.make_repo(tmp_path, with_policy=h.policy())
     rc, out = h.profile(repo)
     assert rc == 0, out
     h.start_run(repo, tmp_path)
     _mangle(repo, h.JOURNAL, how)
-    rc, out = h.lcb(repo, *args)
-    assert rc == 3 and out.get("code") == "run_changed", (how, args, out)
+    rc, out = h.journal(repo, operation)
+    assert rc == 3 and out.get("code") == "run_changed", (how, operation, out)
 
 
 @pytest.mark.parametrize("how", MANGLED)
@@ -121,23 +120,11 @@ def test_a_planted_packed_journal_for_a_new_id_is_not_adopted(tmp_path: Path) ->
     h.plant_packed(_common(repo), "refs/worktree/lcb-runs/forged", real)
     assert h.rev(repo, "refs/worktree/lcb-runs/forged") == real
 
-    for args in (["run", "status", "--id", "forged"], ["run", "resume", "--id", "forged", "--worker", "w1"]):
-        rc, out = h.lcb(repo, *args)
+    for args in (["status", "--id", "forged"], ["claim", "--id", "forged"]):
+        rc, out = h.journal(repo, *args)
         _assert_not_adopted(rc, out, args)
-    rc, out = h.lcb(repo, "run", "status")
+    rc, out = h.journal(repo, "status")
     assert rc == 0 and out["run"]["run_id"] == "default", "the run lcb wrote is still read"
-
-
-def test_run_drive_does_not_adopt_a_packed_journal(tmp_path: Path) -> None:
-    repo = h.make_repo(tmp_path, with_policy=h.review_policy())
-    with h.FakeOpenCode().running() as host:
-        rc, out = h.lcb(repo, "run", "start", "--plan", str(h.review_plan(tmp_path / "review.json", host.url)))
-        assert rc == 0, out
-        h.move_to_packed(repo, h.JOURNAL)
-        rc, out = h.lcb(repo, "run", "drive", "--wait-seconds", "5")
-        _assert_not_adopted(rc, out, "run drive")
-        assert host.requests == []
-    assert not h.loose_ref(h.git_dir(repo), h.JOURNAL).exists()
 
 
 # The project base.
@@ -264,13 +251,11 @@ def test_sandbox_profile_refuses_a_reftable_repository_before_creating_anything(
     assert not os.path.lexists(repo / ".git" / "refs" / "worktree")
 
 
-@pytest.mark.parametrize("args", [["run", "start", "--plan", "PLAN"], ["run", "status"],
-                                  ["run", "resume", "--worker", "w1"], ["run", "drive", "--wait-seconds", "1"],
-                                  ["project", "check"], ["project", "accept"]])
-def test_run_and_project_refuse_a_reftable_repository(tmp_path: Path, args: list[str]) -> None:
+@pytest.mark.parametrize("args", [["project", "check"], ["project", "accept"],
+                                  ["project", "build", "--server", "http://127.0.0.1:9"]])
+def test_project_refuses_a_reftable_repository(tmp_path: Path, args: list[str]) -> None:
     h.needs_reftable()
     repo = h.make_reftable_repo(tmp_path)
-    args = [str(h.run_plan_file(tmp_path / "plan.json")) if a == "PLAN" else a for a in args]
     rc, out = h.lcb(repo, *args)
     _refused(rc, out, args)
     assert h.git(repo, "for-each-ref", "refs/worktree", "refs/lcb").stdout == ""

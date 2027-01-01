@@ -94,9 +94,8 @@ def test_podman_selected_snapshot_observer_is_a_typed_refusal_without_an_image(t
 def test_unsupported_roles_refuse_explicit_podman(tmp_path: Path) -> None:
     """U4: the profile observer (`project check` on a genuine packed installation) refuses
     an explicit `podman` selection with the typed `isolation_unavailable` infrastructure
-    error — exit 5, no unisolated observation, no crash. The host-verification role is
-    covered by the same guard (`host_verify._host_namespace` → `assert_supported_role`) in
-    `tests/unit/test_isolation_backend.py`."""
+    error — exit 5, no unisolated observation, no crash. The guard itself
+    (`isolation.assert_supported_role`) is tested in `tests/unit/test_isolation_backend.py`."""
     owner = _Owner(tmp_path)
     repo = new_repo(tmp_path / "ws", {"README.md": "# ws\n", "app.py": "print(1)\n"})
     proc = subprocess.run(

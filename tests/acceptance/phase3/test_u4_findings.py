@@ -382,7 +382,7 @@ def test_a_shallow_clone_is_not_reviewed(tmp_path: Path, command: str) -> None:
 
 def test_review_stays_sandboxed_and_the_profile_is_unchanged(tmp_path: Path) -> None:
     """`review check` never leaves the sandbox to get its isolation; nesting failures are `isolation_unavailable`.
-    The excluded commands are the state writers only (P6.U1 adds `run start` and `run resume`)."""
+    The excluded commands are the state writers only."""
     repo = h.make_repo(tmp_path, with_policy=h.policy())
     rc, out = h.profile(repo)
     assert rc == 0, out
@@ -390,7 +390,7 @@ def test_review_stays_sandboxed_and_the_profile_is_unchanged(tmp_path: Path) -> 
     prefix = f"python3 {h.LCB.resolve()} --repo {repo.resolve()} "
     assert all(e.startswith(prefix) and e.endswith(" *") for e in excluded), excluded
     commands = [e.removeprefix(prefix).removesuffix(" *") for e in excluded]
-    assert commands == ["triage", "scope", "run start", "run resume"], excluded
+    assert commands == ["triage", "scope"], excluded
     assert not any(c.startswith("review") for c in commands), excluded
 
 
@@ -417,55 +417,27 @@ def test_the_shipped_queue_contract_is_pinned_to_the_stage_a_stand() -> None:
     assert {shipped["sha"]} == stand, "the documented contract must name the Stage A stand's SHA"
 
 
-def test_a_review_run_survives_a_crash_after_the_report_is_published(tmp_path: Path, isolation: None) -> None:
+def test_a_review_survives_a_crash_after_the_report_is_published(tmp_path: Path, isolation: None) -> None:
     """B -> C -> D: verify dies after `review check` published its result and before the receipt exists."""
     repo, _ = h.queue_repo(tmp_path)
     h.write(repo, "legacy.rs", "fn main() {}\n")  # an area no analyser examines: it must stay visible
     sha = h.commit_all(repo, "add an unexamined area")
     contract = _contract(tmp_path / "contract.json", sha)  # the owner's contract, pinned to this stand
     dest = tmp_path / "evidence"
-    lcb = [h.PY, str(h.LCB), "--repo", str(repo)]
-    survey = [*lcb, "review", "start", "--ref", sha]
-    check = [*lcb, "review", "check", "--ref", sha, "--contract", str(contract), "--reviewer",
-             str(_reviewer(tmp_path)), "--output", str(dest)]
-    plan = tmp_path / "plan.json"
-    plan.write_text(json.dumps({"goal": "Review the queue service", "mode": "review", "tasks": [
-        {"id": "map", "verify": survey}, {"id": "check", "depends_on": ["map"], "verify": check}]}),
-        encoding="utf-8")
-
-    def run(*args: str, rc: int = 0) -> dict[str, Any]:
-        code, out = h.lcb(repo, "run", *args)
-        assert code == rc, (code, out)
-        return out
+    check = [h.PY, str(h.LCB), "--repo", str(repo), "review", "check", "--ref", sha, "--contract", str(contract),
+             "--reviewer", str(_reviewer(tmp_path)), "--output", str(dest)]
 
     def verify(argv: list[str], **env: str) -> subprocess.CompletedProcess[str]:
         return h.lcb_raw(repo, "verify", "--", *argv, extra_env=env)
-
-    run("start", "--plan", str(plan))
-    assert run("resume", "--worker", "reviewer")["next"] == {"action": "verify", "task": "map", "argv": survey}
-    assert verify(survey).returncode == 0
-    assert run("resume")["event"] == "integrated"
-    claimed = run("resume", "--worker", "reviewer")
-    assert claimed["next"] == {"action": "verify", "task": "check", "argv": check}
-    token = claimed["run"]["claim"]["token"]
 
     crashed = verify(check, LCB_CRASH_AT="verify-before-receipt", LCB_TEST_HOOKS="1")
     assert crashed.returncode == -signal.SIGKILL, crashed.stdout[-2000:]
     assert (dest / "report.json").is_file(), "review check had published its result"
     published = {p.name: p.read_bytes() for p in dest.iterdir()}
 
-    restart = run("resume", "--worker", "reviewer")
-    assert restart["next"] == {"action": "verify", "task": "check", "argv": check}, "one next step: the same argv"
     retried = verify(check)
     assert retried.returncode == 0, retried.stdout[-2000:]
     assert {p.name: p.read_bytes() for p in dest.iterdir()} == published, "the published result is reused"
-    done = run("resume")
-    assert done["event"] == "integrated" and done["status"] == "accepted"
-    ref = h.git(repo, "rev-parse", done["journal_ref"]).stdout
-    assert run("resume", "--token", token)["event"] == "already_integrated"
-    assert h.git(repo, "rev-parse", done["journal_ref"]).stdout == ref, "integrated exactly once"
-    assert sorted(done["run"]["completed"]) == ["check", "map"]
-    assert done["run"]["integrated_sha"] == sha == h.git(repo, "rev-parse", "HEAD").stdout.strip()
 
     report = json.loads((dest / "report.json").read_text(encoding="utf-8"))
     assert (report["sha"], report["status"]) == (sha, "complete")
