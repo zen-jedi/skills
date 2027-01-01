@@ -14,7 +14,7 @@ import subprocess
 from bisect import bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import cached_property, lru_cache
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -1258,7 +1258,6 @@ def _extract_symbols_for_text(
 _PYTEST_NODE_RE = re.compile(
     r"(?P<path>[^\s:*<{]+\.py)::(?P<name>[^\W\d]\w*(?:::[^\W\d]\w*)*)(?:\[.*\])?"
 )
-_SHELL_ROOT_RE = re.compile(r"^(?:~|\$[A-Za-z_][A-Za-z_0-9]*)/")
 
 
 def _parse_citation(raw: str) -> tuple[str, str | None, str | None]:
@@ -1621,7 +1620,7 @@ def _collect_diff_changes(
     root: Path,
     base_sha: str,
     head_sha: str | None,
-) -> tuple[list[tuple[str, str, str | None]], set[str]]:
+) -> list[tuple[str, str, str | None]]:
     """Collect changed paths from git diff and (for working-tree diffs) untracked files."""
     args = ["diff", "--name-status", "-z", base_sha]
     if head_sha is not None:
@@ -1629,10 +1628,6 @@ def _collect_diff_changes(
     res = run_git(root, args, check=True)
     changes = _parse_name_status_z(res.stdout)
     seen = {p for _, p, _ in changes}
-    deleted: set[str] = {p for st, p, _ in changes if st == "D"}
-    for st, _, old_p in changes:
-        if st == "R" and old_p is not None:
-            deleted.add(old_p)
 
     if head_sha is None:
         untracked = run_git(root, ["ls-files", "--others", "--exclude-standard", "-z"], check=True)
@@ -1643,7 +1638,7 @@ def _collect_diff_changes(
             if rel not in seen and not is_placeholder(rel):
                 changes.append(("A", rel, None))
                 seen.add(rel)
-    return changes, deleted
+    return changes
 
 
 def _resolve_doc_globs(root: Path, doc_patterns: list[str] | None) -> list[str]:
@@ -1736,68 +1731,6 @@ def _read_target_text(root: Path, relpath: str, head_sha: str | None) -> str | N
     return resolved.read_text(encoding="utf-8", errors="replace")
 
 
-def _extract_doc_citations_and_refs(doc_text: str) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
-    """Extract `[file:sym]` / `` `file:sym` `` citations and backticked file paths from Markdown."""
-    citations: list[tuple[int, str]] = []
-    backtick_files: list[tuple[int, str]] = []
-    seen_cites: set[tuple[int, str]] = set()
-    seen_files: set[tuple[int, str]] = set()
-
-    bracket_cite_re = re.compile(r"\[([A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+:(?:L?\d+(?:-L?\d+)?|[A-Za-z_#$][\w.#$-]*))\](?!\()")
-    backtick_re = re.compile(r"`([^`\n]+)`")
-
-    in_fence = False
-    fence_marker = ""
-    for line_no, line in enumerate(doc_text.splitlines(), start=1):
-        if fm := _FENCE_RE.match(line):
-            marker = fm.group(1)
-            if not in_fence:
-                in_fence = True
-                fence_marker = marker[0] * len(marker)
-            elif line.lstrip().startswith(fence_marker):
-                in_fence = False
-                fence_marker = ""
-            continue
-        if in_fence:
-            continue
-
-        for m in bracket_cite_re.finditer(line):
-            item = m.group(1)
-            if _URL_SCHEME_RE.match(item) and Path(item.split(":", 1)[0]).suffix not in c_source.SUFFIXES:
-                continue
-            key = (line_no, item)
-            if key not in seen_cites:
-                seen_cites.add(key)
-                citations.append(key)
-
-        for m in backtick_re.finditer(line):
-            inner = m.group(1).strip()
-            if not _PYTEST_NODE_RE.fullmatch(inner):
-                if not inner or " " in inner or "*" in inner or "<" in inner or "{" in inner:
-                    continue
-                if _URL_SCHEME_RE.match(inner) and not re.fullmatch(r"[\w.-]+\.[ch]:[\w.-]+", inner):
-                    continue
-            if ":" in inner:
-                file_part, _ = inner.rsplit(":", 1)
-                if "/" in file_part or "." in file_part:
-                    key = (line_no, inner)
-                    if key not in seen_cites:
-                        seen_cites.add(key)
-                        citations.append(key)
-            # A bare shell template is not a Git path. Never expand the runner's
-            # environment. Explicit links and symbol citations are still checked.
-            elif "/" in inner and not _SHELL_ROOT_RE.match(inner) and (
-                _source_path(Path(inner.split("#", 1)[0]))
-                or Path(inner.split("#", 1)[0]).suffix.lower() in MD_EXTENSIONS | JSON_EXTENSIONS
-            ):
-                key = (line_no, inner.split("#", 1)[0])
-                if key not in seen_files:
-                    seen_files.add(key)
-                    backtick_files.append(key)
-
-    return citations, backtick_files
-
-
 def _doc_relative_path(doc: str, path: str, head_sha: str | None) -> str | None:
     """Resolve an explicitly document-relative path without consulting a different snapshot."""
     joined = (Path(doc).parent / path).as_posix()
@@ -1808,17 +1741,27 @@ def _doc_relative_path(doc: str, path: str, head_sha: str | None) -> str | None:
     return None if rel == ".." or rel.startswith("../") else rel
 
 
+def _mentions_removed_symbol(line: str, doc_rel: str, old_path: str, sym: str) -> str | None:
+    """How `line` mentions `sym`: the whole `path:sym` citation of `old_path`, the bare name, or None."""
+    escaped = re.escape(sym)
+    for m in re.finditer(rf"([\w./\\-]+):{escaped}(?![\w.$-])", line):
+        path = m.group(1).replace("\\", "/")
+        beside = posixpath.normpath((Path(doc_rel).parent / path).as_posix())
+        if old_path == beside or (not path.startswith(("./", "../")) and old_path == posixpath.normpath(path)):
+            return m.group(0)
+    # `sym`, `sym(...)`, `Class.sym(...)`, or plain sym(...).
+    return sym if re.search(rf"(?:`{escaped}(?:\([^`]*\))?`|\b{escaped}\()", line) else None
+
+
 def _check_diff_drift(
     root: Path,
     base_sha: str,
     head_sha: str | None,
     display_base_ref: str,
     explicit_docs: list[str],
-    *,
-    index_limit: int = 32,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Compare exports of changed source files and flag stale citations/mentions in linked docs."""
-    changes, deleted_files = _collect_diff_changes(root, base_sha, head_sha)
+    """Compare exports of changed source files; flag removed or renamed names that linked docs still mention."""
+    changes = _collect_diff_changes(root, base_sha, head_sha)
     changed_sources: list[str] = []
     source_paths_for_docs: list[str] = []
     changed_docs: list[str] = []
@@ -1869,181 +1812,35 @@ def _check_diff_drift(
     linked_docs = _find_linked_docs(root, source_paths_for_docs, changed_docs, explicit_docs, head_sha)
 
     stale_mentions: list[dict[str, Any]] = []
-    missing_files_set: set[str] = set()
-    link_failures: list[dict[str, Any]] = []
-
-    # Cache target texts for file citations during this diff pass.
-    text_cache: dict[str, str | None] = {}
-
-    def _get_target(rel: str) -> str | None:
-        if index_limit == 0:
-            return _read_target_text(root, rel, head_sha)
-        if rel not in text_cache:
-            text_cache[rel] = _read_target_text(root, rel, head_sha)
-        return text_cache[rel]
-
-    # The index and its one-hop dependency reader live only for this invocation.
-    # A zero limit runs the same resolution path with a fresh index per citation.
-    @lru_cache(maxsize=index_limit)
-    def _source(rel: str, text: str) -> _CitationSource:
-        return _CitationSource(rel, Path(rel), text, _get_target)
-
+    link_results: list[dict[str, Any]] = []
     for doc_rel in linked_docs:
-        doc_text = _get_target(doc_rel)
+        doc_text = _read_target_text(root, doc_rel, head_sha)
         if doc_text is None:
             continue
-
-        citations, backtick_files = _extract_doc_citations_and_refs(doc_text)
-        for line_no, raw_cite in citations:
-            file_part, spec, anchor = _parse_citation(raw_cite)
-            if not file_part:
+        for link_line, link_target in _extract_markdown_links(doc_text):
+            link_results.append(_check_single_link(root, doc_rel, link_line, link_target, head_sha=head_sha))
+        fence_marker = ""
+        for lno, ltxt in enumerate(doc_text.splitlines(), start=1):
+            if fm := _FENCE_RE.match(ltxt):
+                if not fence_marker:
+                    fence_marker = fm.group(1)
+                elif ltxt.lstrip().startswith(fence_marker):
+                    fence_marker = ""
                 continue
-            # An explicit ./ or ../ never falls back to a same-named file at the root.
-            if file_part.startswith(("./", "../")):
-                rel = _doc_relative_path(doc_rel, file_part, head_sha)
-                cand_rels = [] if rel is None else [rel]
-            else:
-                cand_rels = [file_part]
-                doc_parent = Path(doc_rel).parent
-                if str(doc_parent) != ".":
-                    cand_rels.append((doc_parent / file_part).as_posix())
-            matched_rel: str | None = None
-            matched_text: str | None = None
-            for cand in cand_rels:
-                norm_cand = Path(cand).as_posix()
-                if head_sha is None:
-                    try:
-                        resolved = realpath_in_repo(root, norm_cand)
-                    except LcbError:
-                        continue
-                    norm_cand = resolved.relative_to(root).as_posix()
-                txt = _get_target(norm_cand)
-                if txt is not None:
-                    matched_rel = norm_cand
-                    matched_text = txt
-                    break
-
-            if matched_rel is None or matched_text is None:
-                missing_files_set.add(file_part)
-                stale_mentions.append({
-                    "doc": doc_rel,
-                    "line": line_no,
-                    "mention": raw_cite,
-                    "reason": "missing_file",
-                })
+            if fence_marker:
                 continue
-
-            res = _ground_citation_against_text(
-                raw_target=raw_cite,
-                source=_source(matched_rel, matched_text),
-                spec=spec,
-                anchor=anchor,
-            )
-            if not res["exists"]:
-                stale_mentions.append({
-                    "doc": doc_rel,
-                    "line": line_no,
-                    "mention": raw_cite,
-                    "file": matched_rel,
-                    "symbol": spec or anchor,
-                    "reason": res["reason"] or "stale_citation",
-                })
-
-        links = _extract_markdown_links(doc_text)
-        outputs = ground_links.output_schemas(doc_text, links)
-
-        def read_local(dest: str, doc: str = doc_rel) -> str | None:
-            rel = _doc_relative_path(doc, dest, head_sha)
-            return None if rel is None else _get_target(rel)
-
-        archives = ground_links.archive_records(doc_text, links, read_local)
-        for line_no, bfile in backtick_files:
-            if bfile in archives and bfile not in outputs:
-                continue
-            # A generated file depends on its checked-in schema, even if an old output exists.
-            target = outputs.get(bfile, bfile)
-            relative = bfile in outputs or target.startswith(("./", "../"))
-            rel = _doc_relative_path(doc_rel, target, head_sha) if relative else target
-            if rel is not None and _get_target(rel) is not None:
-                continue
-            # A bare ./path in command instructions can also name a file from the
-            # project root. Link destinations and symbol citations stay unambiguous.
-            if bfile.startswith("./") and ".." not in Path(bfile).parts:
-                root_rel = Path(bfile).as_posix()
-                if root_rel != rel and _get_target(root_rel) is not None:
-                    continue
-            missing_files_set.add(target)
-            stale_mentions.append({
-                "doc": doc_rel,
-                "line": line_no,
-                "mention": target,
-                "reason": "missing_file",
-            })
-
-        # Check relative Markdown links in linked docs for broken file refs
-        for link_line, link_target in links:
-            link_res = _check_single_link(root, doc_rel, link_line, link_target, head_sha=head_sha)
-            link_failures.append(link_res)
-            if not link_res["ok"]:
-                path_only = link_target.split("#", 1)[0].split("?", 1)[0].strip()
-                if link_res["reason"] == "missing_target" and path_only:
-                    missing_files_set.add(path_only)
-                stale_mentions.append({
-                    "doc": doc_rel,
-                    "line": link_line,
-                    "mention": link_target,
-                    "reason": link_res["reason"] or "broken_link",
-                })
-
-        # Flag removed/renamed symbols cited in backticks or call form in linked docs
-        doc_lines = doc_text.splitlines()
-        for rem in removed_symbols:
-            sym = rem["symbol"]
-            if len(sym) < 2:
-                continue
-            sym_escaped = re.escape(sym)
-            # Match `sym`, `sym(...)`, `Class.sym`, or plain sym(...) in non-fenced lines
-            pat = re.compile(rf"(?:`{sym_escaped}(?:\([^`]*\))?`|\b{sym_escaped}\()")
-            in_fence = False
-            fence_marker = ""
-            for lno, ltxt in enumerate(doc_lines, start=1):
-                if fm := _FENCE_RE.match(ltxt):
-                    marker = fm.group(1)
-                    if not in_fence:
-                        in_fence = True
-                        fence_marker = marker[0] * len(marker)
-                    elif ltxt.lstrip().startswith(fence_marker):
-                        in_fence = False
-                        fence_marker = ""
-                    continue
-                if in_fence:
-                    continue
-                if pat.search(ltxt):
-                    # Avoid duplicating an already-flagged exact citation on same line
-                    if any(s.get("doc") == doc_rel and s.get("line") == lno and s.get("symbol") == sym for s in stale_mentions):
-                        continue
+            for rem in removed_symbols:
+                sym = rem["symbol"]
+                mention = _mentions_removed_symbol(ltxt, doc_rel, rem["file"], sym) if len(sym) >= 2 else None
+                if mention is not None:
                     stale_mentions.append({
                         "doc": doc_rel,
                         "line": lno,
-                        "mention": sym,
+                        "mention": mention,
                         "file": rem["file"],
                         "symbol": sym,
                         "reason": "removed_or_renamed_symbol",
                     })
-
-        # Flag deleted source files explicitly mentioned in backticks or prose path
-        for del_file in sorted(deleted_files):
-            del_pat = re.compile(rf"(?<![\w/.-]){re.escape(del_file)}(?![\w/.-])")
-            for lno, ltxt in enumerate(doc_lines, start=1):
-                if del_pat.search(ltxt):
-                    missing_files_set.add(del_file)
-                    if not any(s.get("doc") == doc_rel and s.get("line") == lno and del_file in str(s.get("mention")) for s in stale_mentions):
-                        stale_mentions.append({
-                            "doc": doc_rel,
-                            "line": lno,
-                            "mention": del_file,
-                            "reason": "deleted_file",
-                        })
 
     diff_drift = {
         "base_ref": display_base_ref,
@@ -2053,9 +1850,8 @@ def _check_diff_drift(
         "linked_docs": linked_docs,
         "removed_or_renamed_symbols": removed_symbols,
         "stale_mentions": stale_mentions,
-        "missing_files": sorted(missing_files_set),
     }
-    return diff_drift, link_failures
+    return diff_drift, link_results
 
 
 # ---------------------------------------------------------------------------
@@ -2395,7 +2191,7 @@ def handle_ground(args: argparse.Namespace) -> int:
                 cand = root / src_rel
                 if cand.is_file():
                     resolved_ts_files.append(cand.resolve())
-        if diff_drift["stale_mentions"] or diff_drift["missing_files"]:
+        if diff_drift["stale_mentions"]:
             ok = False
             for stale in diff_drift["stale_mentions"]:
                 errors.append({"kind": "diff_drift", **stale})
