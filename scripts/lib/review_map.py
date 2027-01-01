@@ -15,6 +15,7 @@ from .contract_probe import (
     callable_export,
     direct_tables,
     duration_checks,
+    empty_generator_checks,
     generator_checks,
     item_checks,
     saved_expected_checks,
@@ -524,6 +525,9 @@ def _example_inventory(module, source, area, *, contracts=False):
         text_calls = [check.call for check in text_checks(module, lines)]
         if text_calls:
             area["text_calls"] = text_calls
+        generators = [spec.line for spec in empty_generator_checks(module, lines)]
+        if generators:
+            area["generator_assertions"] = generators
         saved = [line for line, _ in saved_expected_checks(module, lines)]
         if saved:
             area["saved_assertions"] = saved

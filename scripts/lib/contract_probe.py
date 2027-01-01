@@ -1211,6 +1211,32 @@ def testcase_methods(module):
                 yield method
 
 
+class GeneratorCheck(NamedTuple):
+    method: int
+    line: int
+    name: str
+    argument: int | str
+
+
+def empty_generator_checks(module, lines):
+    """A list comparison is a lead only. Never consume an iterator here."""
+    for method in testcase_methods(module):
+        body = method.body[1:] if ast.get_docstring(method) is not None else method.body
+        if len(body) != 1:
+            continue
+        stmt = body[0]
+        if stmt.lineno != stmt.end_lineno or len(lines[stmt.lineno - 1]) > 200:
+            continue
+        match stmt:
+            case ast.Expr(value=ast.Call(
+                func=ast.Attribute(value=ast.Name(id="self"), attr="assertEqual"), keywords=[],
+                args=[ast.List(elts=[]), ast.Call(func=ast.Name(id="list"), keywords=[], args=[
+                    ast.Call(func=ast.Name(id=name), args=[ast.Constant(value=arg)], keywords=[])
+                ])],
+            )) if not name.startswith("_") and type(arg) in (str, int):
+                yield GeneratorCheck(method.lineno, stmt.lineno, name, arg)
+
+
 class RaisedCheck(NamedTuple):
     method: int
     name: str

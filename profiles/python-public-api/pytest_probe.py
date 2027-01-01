@@ -2,7 +2,9 @@
 
 import codecs
 import contextlib
+import dis
 import hashlib
+import inspect
 import io
 import json
 import runpy
@@ -13,6 +15,78 @@ from types import BuiltinMethodType, FunctionType, ModuleType
 ROOT = Path("/snapshot")
 _OPEN = open
 _DECODE = codecs.BufferedIncrementalDecoder.decode.__code__
+
+
+_LIST = list
+
+
+class GeneratorComparison:
+    """Observe a single list construction. A yield is not a completed return."""
+
+    def __init__(self, spec, item, path, definition, comparators):
+        self.spec = spec
+        self.method = item.obj.__code__
+        self.path = str(path)
+        self.definition = definition
+        self.comparators = comparators
+        self.generator = self.equal = self.list_equal = None
+        self.exhausted = self.compared = False
+        self.values = None
+
+    def capture(self, frame, event, arg):
+        if event not in ("call", "return"):
+            return
+        code, caller = frame.f_code, frame.f_back
+        if frame is self.generator and event == "return":
+            # A generator raises or suspends at other opcodes. In particular,
+            # a yielded None and a final return can have identical event data.
+            self.exhausted = dis.opname[code.co_code[frame.f_lasti]] in ("RETURN_VALUE", "RETURN_CONST")
+            return
+        if event != "call" or caller is None:
+            return
+        equal, list_equal, sequence = self.comparators
+        if self.equal is not None and caller is self.equal and code is list_equal:
+            self.list_equal = frame
+        if self.list_equal is not None and caller is self.list_equal and code is sequence:
+            self.compared = True
+        if caller.f_code is not self.method or caller.f_lineno != self.spec.line:
+            return
+        if code is equal and self.exhausted:
+            expected, actual = frame.f_locals["first"], frame.f_locals["second"]
+            if (type(expected) is _LIST and not expected and type(actual) is _LIST and len(actual) <= 8
+                    and all((type(v) is str and len(v) <= 96) or (type(v) is int and v.bit_length() <= 64)
+                            for v in actual) and len(repr(actual)) <= 128):
+                self.equal = frame
+                self.values = repr(actual)
+            return
+        if self.generator is not None or caller.f_globals.get("list", caller.f_builtins.get("list")) is not _LIST:
+            return
+        fn = caller.f_globals.get(self.spec.name)
+        if (type(fn) is not FunctionType or fn.__code__ is not code or fn.__globals__ is not frame.f_globals
+                or frame.f_globals.get(self.spec.name) is not fn or code.co_filename != self.path
+                or code.co_qualname != self.spec.name or code.co_firstlineno != self.definition.lineno
+                or not code.co_flags & inspect.CO_GENERATOR or not code.co_argcount):
+            return
+        value = frame.f_locals.get(code.co_varnames[0])
+        if type(value) is type(self.spec.argument) and value == self.spec.argument:
+            self.generator = frame
+
+    def evidence(self, item, report, error, statement):
+        if not self.compared or self.values is None or hasattr(report, "wasxfail"):
+            return
+        if report.failed:
+            if (self.values == "[]" or not error or error.type is not AssertionError
+                    or not any(entry.frame.raw is self.equal for entry in error.traceback)):
+                return
+        elif not report.passed or self.values != "[]" or error:
+            return
+        row = dict(name=self.spec.name, line=self.definition.lineno, test=item.nodeid, test_line=self.spec.line,
+                   expression=statement, expected=statement, source="test", edges=[], generator_check=True,
+                   observed="assertion passed" if report.passed else "collected " + self.values,
+                   status="guarded" if report.passed else "defect")
+        if report.failed:
+            row.update(unittest_failure=True, expected_literal="[]", return_literal=self.values)
+        return row
 
 
 class TextComparison:
@@ -466,12 +540,17 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
     saved = {}
     unowned = {}
     text = {}
+    generators = {}
     if test_tree and saved_lines:
         # Capture the standard comparator before loading the snapshot.
         from unittest import TestCase
 
         equal = TestCase.assertEqual.__code__
         allowed = set(saved_lines)
+        for spec in contracts["empty_generator_checks"](test_tree, source_lines):
+            if spec.line in allowed and spec.name in definitions and not definitions[spec.name].decorator_list:
+                generators[spec.method] = spec
+        comparators = (equal, TestCase.assertListEqual.__code__, TestCase.assertSequenceEqual.__code__)
         for line, check in contracts["saved_expected_checks"](test_tree, source_lines):
             if line in allowed and check.name in definitions and not definitions[check.name].decorator_list:
                 saved[check.method] = line, check
@@ -558,16 +637,37 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
                         self.text_checks[item.nodeid] = text[code.co_firstlineno]
                         strings.append(item)
             # Existing owners keep their slots, including on the released profile.
-            items[:] = ([
+            selected = ([
                 group[i]
                 for i in range(max(map(len, groups.values()), default=0))
                 for group in groups.values()
                 if i < len(group)
             ] + extra + late + remaining + predicates + parameters + strings)[:test_limit]
+            self.generators = {}
+            # Only a suite with no previous runnable item may use this fallback.
+            if not selected and generators:
+                for item in items:
+                    code = getattr(getattr(item, "obj", None), "__code__", None)
+                    if (item.cls and code and code.co_filename == str(target)
+                            and code.co_firstlineno in generators and item.get_closest_marker("xfail") is None):
+                        self.generators[item.nodeid] = generators[code.co_firstlineno]
+                        selected.append(item)
+                        if len(selected) == test_limit:
+                            break
+            items[:] = selected
 
         @pytest.hookimpl(hookwrapper=True)
         def pytest_runtest_call(self, item):
-            self.text = None
+            self.text = self.generator = None
+            if item.nodeid in self.generators:
+                spec = self.generators[item.nodeid]
+                self.generator = GeneratorComparison(spec, item, path, definitions[spec.name], comparators)
+                sys.setprofile(self.generator.capture)
+                try:
+                    yield
+                finally:
+                    sys.setprofile(None)
+                return
             if item.nodeid in self.text_checks:
                 spec = self.text_checks[item.nodeid]
                 self.text = TextComparison(spec, item, path, definitions[spec.name])
@@ -765,6 +865,13 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
             if call.when != "call":
                 return
             report = outcome.get_result()
+            if self.generator:
+                statement = source_lines[self.generator.spec.line - 1].strip()
+                row = self.generator.evidence(item, report, call.excinfo, statement)
+                self.generator = None
+                if row:
+                    print(json.dumps({"examples": [row]}), file=stream, flush=True)
+                return
             if self.text:
                 row = self.text.evidence(item, report, call.excinfo)
                 if row:
