@@ -378,10 +378,12 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
     strings = []
     booleans = []
     switches = []
+    generators = []
     implicated = {(r["path"], r["name"].split(".")[-1]) for r in rows
                   if r["status"] == "defect" and not (extended and any(r.get(k) for k in (
-                      "predicate_check", "parameter_check", "rstrip_check", "boolean_check", "switch_check")))}
+                      "predicate_check", "parameter_check", "rstrip_check", "boolean_check", "switch_check", "generator_check")))}
     rows.sort(key=lambda r: (
+        extended and bool(r.get("generator_check")),
         extended and bool(r.get("switch_check")),
         extended and bool(r.get("boolean_check")),
         extended and bool(r.get("rstrip_check")),
@@ -411,7 +413,8 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
                 r.get("preservation_sha")
                 or (r.get("source") == "test" and r.get("test")
                     and (r.get("witness") or r.get("callable_export") is True or r.get("rstrip_check") is True
-                         or r.get("boolean_check") is True or r.get("switch_check") is True))
+                         or r.get("boolean_check") is True or r.get("switch_check") is True
+                         or r.get("generator_check") is True))
             )
         ):
             continue
@@ -422,7 +425,7 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
         if len(r["expression"]) > 650 or max(len(r["expected"]), len(r["observed"])) > 650:
             continue
         seen.add(key)
-        if r["status"] == "defect" and not (extended and r.get("switch_check")):
+        if r["status"] == "defect" and not (extended and (r.get("switch_check") or r.get("generator_check"))):
             options.extend(projected_controls(r, component))
         # Replays are the confirmed guarded rows themselves; projected controls on
         # defect components are inference artifacts and never fill spare capacity.
@@ -498,6 +501,15 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
             option["behavior"] += " | preservation reference " + r["preservation_sha"]
         if extended:
             ballot_sources[id(option)] = observations[id(r)]
+            if r.get("generator_check"):
+                option["generator_check"] = True
+                if option.get("unittest_failure"):
+                    option["comparison"] = (
+                        f"unittest {r['test'][:180]} line {r['test_line']} failed twice. "
+                        f"{r['expected']} required [], collected {r['return_literal']} after exhaustion. Cause unresolved."
+                    )
+                generators.append(option)
+                continue
             if r.get("switch_check"):
                 option["switch_check"] = True
                 switches.append(option)
@@ -543,7 +555,7 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
     # alone cannot establish whether the code or the test expectation changed.
     defect_slots = 16 - len(defects)
     control_slots = 28 - len(controls)
-    for extra in (strings, booleans, switches):
+    for extra in (strings, booleans, switches, generators):
         if not extra:
             continue
         options.extend(extra)
@@ -619,7 +631,8 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
         cases = [(e, v) for e, v in representative_cases(samples, compact_body(node, lines)) if sample_priority(e)]
         # Prefer independent positive controls over soliciting a second opinion on
         # every sampled input. Explore functions that still lack a concrete control.
-        if any(o["component"] == component for o in selected if o["status"] == "guarded" and not o.get("switch_check")):
+        if any(o["component"] == component for o in selected if o["status"] == "guarded"
+               and not o.get("switch_check") and not o.get("generator_check")):
             cases = []
         else:
             cases = boundary_witnesses(cases)
@@ -721,7 +734,7 @@ def ballots(packet):
     for i, entry in enumerate(packet["relations"]):
         rows[f"R{i + 1}"] = entry
     # Last-resort P rows do not renumber independent W votes.
-    deferred = sum(any(o.get(k) is True for k in ("rstrip_check", "boolean_check", "switch_check"))
+    deferred = sum(any(o.get(k) is True for k in ("rstrip_check", "boolean_check", "switch_check", "generator_check"))
                    for o in packet["options"])
     for t in packet["topics"]:
         for expression, observed in t["samples"]:
