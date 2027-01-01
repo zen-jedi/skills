@@ -1,0 +1,118 @@
+{
+ "r1_20270101": {
+  "as_found": {
+   "bugs": 60,
+   "offered": [
+    0,
+    0.0,
+    0.0602
+   ],
+   "hit": [
+    0,
+    0.0,
+    0.0602
+   ],
+   "hit_anywhere": [
+    0,
+    0.0,
+    0.0602
+   ],
+   "claims": 0,
+   "right": 0,
+   "precision": null,
+   "fixed_trees_with_a_claim": 0
+  },
+  "with_authors_test": {
+   "bugs": 60,
+   "offered": [
+    0,
+    0.0,
+    0.0602
+   ],
+   "hit": [
+    0,
+    0.0,
+    0.0602
+   ],
+   "hit_anywhere": [
+    0,
+    0.0,
+    0.0602
+   ],
+   "claims": 0,
+   "right": 0,
+   "precision": null,
+   "fixed_trees_with_a_claim": 0
+  }
+ },
+ "r1_20270102": {
+  "as_found": {
+   "bugs": 60,
+   "offered": [
+    0,
+    0.0,
+    0.0602
+   ],
+   "hit": [
+    0,
+    0.0,
+    0.0602
+   ],
+   "hit_anywhere": [
+    0,
+    0.0,
+    0.0602
+   ],
+   "claims": 0,
+   "right": 0,
+   "precision": null,
+   "fixed_trees_with_a_claim": 0
+  },
+  "with_authors_test": {
+   "bugs": 60,
+   "offered": [
+    0,
+    0.0,
+    0.0602
+   ],
+   "hit": [
+    0,
+    0.0,
+    0.0602
+   ],
+   "hit_anywhere": [
+    0,
+    0.0,
+    0.0602
+   ],
+   "claims": 0,
+   "right": 0,
+   "precision": null,
+   "fixed_trees_with_a_claim": 0
+  }
+ },
+ "plain_agent": {
+  "as_found": {
+   "bugs": 60,
+   "hit": [
+    3,
+    0.0171,
+    0.137
+   ],
+   "hit_anywhere": [
+    4,
+    0.0262,
+    0.1593
+   ],
+   "claims": 58,
+   "right": 4,
+   "precision": [
+    0.06896551724137931,
+    0.0271,
+    0.1643
+   ],
+   "fixed_trees_with_a_claim": 25
+  }
+ },
+ "qualified": false
+}
