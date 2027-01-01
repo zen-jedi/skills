@@ -19,6 +19,8 @@ calls it, in the disposable runner environment.
   missing, it checks the same document at the base with the same parser. A new
   path, an extra occurrence on another line, or a missing reference copied to
   another document fails CI. Moving a line within a document keeps its count.
+  A name removed from `tests/` is not looked up in the documents, because short helper
+  names there match ordinary words.
 - `pytest_results.py` — the Test step loads this optional pytest plugin on both
   Python versions. The controller records per-phase outcomes, durations, worker
   IDs and skip or xfail reasons in a seven-day JSON artifact. It omits captured
