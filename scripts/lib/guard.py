@@ -1729,15 +1729,8 @@ def _pretool_decision(args: argparse.Namespace) -> dict[str, Any]:
         if target_val is None:
             denial = _missing_path_reason(tool_name)
         else:
-            denial = check_write(
-                root,
-                base_cwd,
-                scope,
-                target_val,
-                existing_nontest,
-                allow_external_memory=True,
-                policy=policy,
-            )
+            denial = check_write(root, base_cwd, scope, target_val, existing_nontest,
+                                 allow_external_memory=True, policy=policy)
     elif tool_name in _ZCODE_PATCH_TOOLS or tool_name in _OPENCODE_MULTIEDIT_TOOLS:
         if tool_name in _OPENCODE_MULTIEDIT_TOOLS:
             targets = _extract_multiedit_targets(tool_input)
