@@ -106,7 +106,7 @@ def ground_summary(report, full_json):
             "base_sha": drift["base_sha"],
             "head_sha": drift["head_sha"],
             **{k: len(drift[k]) for k in (
-                "changed_source_files", "linked_docs", "removed_or_renamed_symbols", "stale_mentions", "missing_files"
+                "changed_source_files", "linked_docs", "removed_or_renamed_symbols", "stale_mentions"
             )},
         },
         "error_kinds": Counter(row["kind"] for row in report["errors"]),

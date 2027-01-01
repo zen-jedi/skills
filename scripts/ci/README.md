@@ -7,20 +7,12 @@ than a few lines of shell. Everything here is run only by the named CI step that
 calls it, in the disposable runner environment.
 
 - The Ground step runs `ground --check-links --diff HEAD..HEAD` over the maintained
-  documents, including the follow-up log. This checks every reference even on a
-  source-only change. A Python pytest node ID resolves to its static definition,
-  without collecting or running parameter cases. Bare shell paths starting with
-  `$VAR/` or `~/` are runtime templates. Explicit links and symbol citations still
-  require a repository target. For frozen text that names an offline artifact,
-  `[archive:path]` must point to a local `<commit>/SHA256SUMS` with exactly one
-  matching record. This checks the citation. Verifying the original bytes still
-  requires the archive.
-- `check_ground_diff.py` runs `ground --diff` on the target revision. If a file is
-  missing, it checks the same document at the base with the same parser. A new
-  path, an extra occurrence on another line, or a missing reference copied to
-  another document fails CI. Moving a line within a document keeps its count.
-  A name removed from `tests/` is not looked up in the documents, because short helper
-  names there match ordinary words.
+  documents, including the follow-up log. This checks every relative link even on a
+  source-only change.
+- `check_ground_diff.py` runs `ground --diff` on the target revision. It fails CI on
+  a broken link and on a name the change removed or renamed while a document still
+  mentions it. A name removed from `tests/` is not looked up in the documents, because
+  short helper names there match ordinary words.
 - `pytest_results.py` — the Test step loads this optional pytest plugin on both
   Python versions. The controller records per-phase outcomes, durations, worker
   IDs and skip or xfail reasons in a seven-day JSON artifact. It omits captured
@@ -32,8 +24,6 @@ calls it, in the disposable runner environment.
   The companion `tests/scenarios/compare_execution.py` requires a nonzero count of
   call events that agrees with the product's JUnit count. Both XML files stay in
   the temporary directory and are removed with the sample.
-  The grounding controls compare cold and indexed reports, count file reads and
-  symbol parses, exercise eviction and change a transitive input between calls.
   A match covers this sample only. The full Test job remains required.
 
 - `check_imports.py` — Review library import boundaries parses the flat library

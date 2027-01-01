@@ -52,10 +52,6 @@
         },
         "stale_mentions": {
           "type": "array"
-        },
-        "missing_files": {
-          "type": "array",
-          "items": { "type": "string" }
         }
       },
       "additionalProperties": true
