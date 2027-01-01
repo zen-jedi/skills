@@ -1348,6 +1348,7 @@ class ItemCheck(NamedTuple):
     value: object
     predicate: bool = False
     parameter: str | None = None
+    identity: bool = False
 
 
 def _guarded_assertion(stmt, params):
@@ -1400,8 +1401,13 @@ def item_checks(module, lines):
             continue
         expr = stmt.test
         predicate = not local and isinstance(expr, ast.Call)
+        identity = (not local and isinstance(expr, ast.Compare) and len(expr.ops) == 1
+                    and isinstance(expr.ops[0], ast.Is) and isinstance(expr.comparators[0], ast.Constant)
+                    and type(expr.comparators[0].value) is bool)
         if predicate:
             call, other = expr, None
+        elif identity:
+            call, other = expr.left, expr.comparators[0]
         elif isinstance(expr, ast.Compare) and len(expr.ops) == 1 and isinstance(expr.ops[0], ast.Eq):
             call, other = expr.left, expr.comparators[0]
         else:
@@ -1413,7 +1419,11 @@ def item_checks(module, lines):
                 or not all(isinstance(v, ast.Name) and v.id != local for v in operands)):
             continue
         value = None
-        if parameter:
+        if identity:
+            if {v.id for v in operands} != set(params):
+                continue
+            value = other.value
+        elif parameter:
             if any(v.id == parameter or v.id not in params for v in operands):
                 continue
         elif local:
@@ -1424,7 +1434,7 @@ def item_checks(module, lines):
             if not _branch_literal(value) or {v.id for v in operands} != set(params):
                 continue
         yield stmt.lineno, ItemCheck(first, call.func.id, tuple(v.id for v in call.args),
-                                     tuple((k.arg, k.value.id) for k in call.keywords), local, value, predicate, parameter)
+                                     tuple((k.arg, k.value.id) for k in call.keywords), local, value, predicate, parameter, identity)
 
 
 class ItemComparison:
@@ -1518,9 +1528,11 @@ class ItemComparison:
             # Only describe a wall-time difference corroborated by the actual assert.
             self.result = "wall time " + self.result.replace(tzinfo=None).isoformat()
             self.value = "wall time " + self.value.replace(tzinfo=None).isoformat()
+        # Identity must distinguish the boolean singletons from 0 and 1.
+        matches = self.result is self.value if self.check.identity else self.result == self.value
         if report.passed:
-            return self.result == self.value
-        if report.failed and self.result != self.value and error and error.type is AssertionError and error.traceback:
+            return matches
+        if report.failed and not matches and error and error.type is AssertionError and error.traceback:
             last = error.traceback[-1]
             return last.frame.raw is self.caller and last.lineno + 1 == line
         return False

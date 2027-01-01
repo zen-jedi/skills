@@ -480,6 +480,9 @@ def _example_inventory(module, source, area, *, contracts=False):
         area["runner_assertions"] = list(_root_unittest_lines(module, lines))
     if contracts and len(source) <= 512_000 and ("direct_assertions" in area or "runner_assertions" in area):
         for line, check in item_checks(module, lines):
+            if check.identity:
+                area.setdefault("boolean_assertions", []).append(line)
+                continue
             key = "parameter_assertions" if check.parameter else "item_assertions"
             area.setdefault(key, []).append(line)
         text_calls = [check.call for check in text_checks(module, lines)]
