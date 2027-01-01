@@ -65,3 +65,10 @@ Every tree is a repository with a single commit, without history, issue text or 
   three projects of past panels two plain agents ran out of 30 requests before they reported, so the limit became 60.
 - Python only, one model, small to medium projects whose tests run without extra packages. The code may be in the
   model's training data, which would help both arms.
+
+## Repairs during the run
+
+- **Memory.** A plain agent process grew to 65 GB, and the system killed other programs on the machine. Each run now has
+  a limit of 8 GB and all of them together 16 GB. 47 finished runs were kept. Four unfinished ones started again. After
+  58 runs the limit was moved to one shared group, and the unfinished runs started again.
+- [`forced.py`](forced.py) was written after the R1 result was known. It only explains the misses and decides nothing.

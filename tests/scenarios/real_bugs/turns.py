@@ -75,8 +75,11 @@ def client(out, work, text, seed, temperature, tools):
     args += ["--no-context-files", "--offline", "--no-skills", *([] if tools else ["--no-tools"])]
     limits = ["/usr/bin/prlimit", "--core=0", "--fsize=200000000", "/usr/bin/python3", "/opt/inner.py"]
     start = time.monotonic()
+    # A hungry script of the agent is killed inside its own group and cannot take the machine down.
+    group = ["systemd-run", "--user", "--scope", "-q", "--collect", "-p", "MemoryMax=8G", "-p", "MemorySwapMax=0"]
+    group += ["-p", "OOMPolicy=continue", "--slice", "lcbagents.slice"]
     with (out / "events.jsonl").open("wb") as f, (out / "stderr.txt").open("wb") as e:
-        p = subprocess.Popen([*argv, *limits, *args, text], stdout=f, stderr=e, stdin=subprocess.DEVNULL)
+        p = subprocess.Popen([*group, *argv, *limits, *args, text], stdout=f, stderr=e, stdin=subprocess.DEVNULL)
         code = run.finish(p, stats)
     server.shutdown()
     server.server_close()
