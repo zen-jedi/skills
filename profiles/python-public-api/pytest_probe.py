@@ -1,13 +1,143 @@
 """Optional pytest observer, executed only in the isolated snapshot."""
 
+import codecs
 import contextlib
+import hashlib
 import io
 import json
 import runpy
 import sys
 from pathlib import Path
+from types import BuiltinMethodType, FunctionType, ModuleType
 
 ROOT = Path("/snapshot")
+_OPEN = open
+_DECODE = codecs.BufferedIncrementalDecoder.decode.__code__
+
+
+class TextComparison:
+    """Bind both rstrip receivers to exact returns. Never re-read a file or call the API."""
+
+    def __init__(self, spec, item, path, definition):
+        self.spec = spec
+        self.fn = item.obj
+        self.path = str(path)
+        self.definition = definition
+        self.params = getattr(getattr(item, "callspec", None), "params", {})
+        self.caller = self.api = self.helper = None
+        self.actual = self.expected = None
+        self.state = "start"
+        self.strips = 0
+
+    def _enter(self, frame):
+        s = self.spec
+        if (self.caller is not None or frame.f_globals is not self.fn.__globals__
+                or frame.f_globals.get(frame.f_code.co_name) is not self.fn
+                or frame.f_globals.get("open", _OPEN) is not _OPEN
+                or frame.f_builtins.get("open") is not _OPEN
+                or set(self.params) != {s.path, s.keywords} or type(self.params[s.path]) is not str
+                or type(self.params[s.keywords]) is not dict
+                or any(frame.f_locals.get(k) is not v for k, v in self.params.items())):
+            return "invalid"
+        self.caller = frame
+        self.kwargs = self.params[s.keywords].copy()
+        return "entered"
+
+    def _builtin(self, event, arg):
+        s, frame = self.spec, self.caller
+        if frame.f_lineno == s.call and arg.__name__ == "read":
+            file = arg.__self__
+            if (type(file) is not io.TextIOWrapper or file is not frame.f_locals.get(s.stream)
+                    or type(file.name) is not str or file.name != self.params[s.path]):
+                return "invalid"
+            if event == "c_call" and self.state == "entered":
+                self.file = file
+                return "reading"
+            if event == "c_return" and self.state == "reading" and file is self.file:
+                return "read"
+            return "invalid"
+        if frame.f_lineno == s.assertion and arg.__name__ == "rstrip":
+            if (self.state != "assigned" or self.strips >= 4 or frame.f_locals.get(s.actual) is not self.actual
+                    or frame.f_locals.get(s.expected) is not self.expected
+                    or event != ("c_call", "c_return")[self.strips % 2]
+                    or arg.__self__ is not (self.actual, self.expected)[self.strips // 2]):
+                return "invalid"
+            self.strips += 1
+        return self.state
+
+    def _call(self, frame):
+        s, parent, code = self.spec, self.caller, frame.f_code
+        if parent.f_lineno == s.call:
+            # The C read invokes this decoder before returning to the caller.
+            if self.state == "reading" and code is _DECODE:
+                return self.state
+            mod = parent.f_globals.get(s.package)
+            fn = vars(mod).get(s.name) if type(mod) is ModuleType else None
+            if (self.state != "read" or type(fn) is not FunctionType or fn.__code__ is not code
+                    or fn.__globals__ is not frame.f_globals or frame.f_globals is not vars(mod)
+                    or code.co_filename != self.path or code.co_qualname != s.name
+                    or code.co_firstlineno != self.definition.lineno or not code.co_argcount
+                    or type(frame.f_locals.get(code.co_varnames[0])) is not str
+                    or any(parent.f_locals.get(k) is not v for k, v in self.params.items())
+                    or any(k not in frame.f_locals or frame.f_locals[k] is not v for k, v in self.kwargs.items())):
+                return "invalid"
+            self.api = frame
+            return "calling"
+        if parent.f_lineno == s.expected_call:
+            fn = parent.f_globals.get(s.helper)
+            if (self.state != "returned" or parent.f_locals.get(s.actual) is not self.actual
+                    or type(fn) is not FunctionType or fn.__code__ is not code
+                    or frame.f_globals is not parent.f_globals or code.co_filename != parent.f_code.co_filename
+                    or code.co_firstlineno != s.helper_line or code.co_argcount != 1
+                    or frame.f_locals.get(code.co_varnames[0]) is not self.params[s.path]):
+                return "invalid"
+            self.helper = frame
+            return "helper"
+        return self.state
+
+    def capture(self, frame, event, arg):
+        if self.state == "invalid":
+            return
+        if frame.f_code is self.fn.__code__ and event == "call":
+            self.state = self._enter(frame)
+        elif frame is self.caller and type(arg) is BuiltinMethodType and event.startswith("c_"):
+            self.state = self._builtin(event, arg)
+        elif event == "call" and self.caller is not None and frame.f_back is self.caller:
+            self.state = self._call(frame)
+        elif event == "return" and (frame is self.api or frame is self.helper):
+            if type(arg) is not str or len(arg) > 262144:
+                self.state = "invalid"
+            elif frame is self.api and self.state == "calling":
+                self.actual, self.state = arg, "returned"
+            elif frame is self.helper and self.state == "helper":
+                self.expected, self.state = arg, "assigned"
+            else:
+                self.state = "invalid"
+
+    def evidence(self, item, report, error):
+        if self.state != "assigned" or self.strips != 4 or hasattr(report, "wasxfail") or report.skipped:
+            return
+        s = self.spec
+        left, right = self.actual.rstrip(), self.expected.rstrip()
+        if report.failed:
+            if left == right or not error or error.type is not AssertionError or not error.traceback:
+                return
+            last = error.traceback[-1]
+            if last.frame.raw is not self.caller or last.lineno + 1 != s.assertion:
+                return
+            offset = next((i for i, (x, y) in enumerate(zip(left, right, strict=False)) if x != y), min(len(left), len(right)))
+            detail = f"mismatch at index {offset}, lengths {len(left)} and {len(right)}. Cause unresolved"
+        elif report.passed and left == right:
+            detail = "equal after rstrip()"
+        else:
+            return
+        # Match the complete strings across replays, not only the preview or the first difference.
+        return dict(name=s.name, line=self.definition.lineno, test=item.nodeid, test_line=s.assertion,
+                    expression=f"pytest {item.nodeid[:180]} line {s.assertion}, API return at {s.call}",
+                    expected=f"return.rstrip() == {s.helper} result.rstrip() from line {s.expected_call}",
+                    observed=detail, status="guarded" if report.passed else "defect", source="test", edges=[],
+                    rstrip_check=True, operand_hashes=[hashlib.sha256(x.encode("utf8", "surrogatepass")).hexdigest()
+                                                       for x in (self.actual, self.expected)])
 
 
 def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
@@ -335,6 +465,7 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
     results = contracts["ResultTrace"](path, target, definitions, test_tree) if test_tree else None
     saved = {}
     unowned = {}
+    text = {}
     if test_tree and saved_lines:
         # Capture the standard comparator before loading the snapshot.
         from unittest import TestCase
@@ -344,6 +475,9 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
         for line, check in contracts["saved_expected_checks"](test_tree, source_lines):
             if line in allowed and check.name in definitions and not definitions[check.name].decorator_list:
                 saved[check.method] = line, check
+        for spec in contracts["text_checks"](test_tree, source_lines):
+            if spec.call in allowed and spec.name in definitions and not definitions[spec.name].decorator_list:
+                text[spec.method] = spec
         for line, check in contracts["item_checks"](test_tree, source_lines):
             if (line in allowed and check.name in definitions
                     and (check.parameter or check.predicate or check.local or definitions[check.name].decorator_list)):
@@ -371,6 +505,8 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
             predicates = []
             parameters = []
             self.fallback = {}
+            strings = []
+            self.text_checks = {}
             for item in items:
                 name = (getattr(item, "originalname", None) or item.name).removeprefix("test_")
                 options = [k for k in definitions if name == k or name.startswith(k + "_")]
@@ -381,7 +517,7 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
                     owner = max(options, key=len)
                     self.owners[item.nodeid] = owner
                     groups.setdefault(owner, []).append(item)
-                elif checks or field_lines or saved or unowned:
+                elif checks or field_lines or saved or unowned or text:
                     code = getattr(getattr(item, "obj", None), "__code__", None)
                     if code and code.co_filename == str(target) and any(
                         line in checks or line in field_lines for _, _, line in code.co_lines()
@@ -409,16 +545,32 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
                         else:
                             (predicates if hint[1].predicate else remaining).append(item)
                         self.fallback[item.nodeid] = hint
+                    elif (code and not item.cls and code.co_filename == str(target)
+                          and code.co_firstlineno in text and type(item.obj) is FunctionType
+                          and item.get_closest_marker("xfail") is None):
+                        self.owners[item.nodeid] = None
+                        self.text_checks[item.nodeid] = text[code.co_firstlineno]
+                        strings.append(item)
             # Existing owners keep their slots, including on the released profile.
             items[:] = ([
                 group[i]
                 for i in range(max(map(len, groups.values()), default=0))
                 for group in groups.values()
                 if i < len(group)
-            ] + extra + late + remaining + predicates + parameters)[:test_limit]
+            ] + extra + late + remaining + predicates + parameters + strings)[:test_limit]
 
         @pytest.hookimpl(hookwrapper=True)
         def pytest_runtest_call(self, item):
+            self.text = None
+            if item.nodeid in self.text_checks:
+                spec = self.text_checks[item.nodeid]
+                self.text = TextComparison(spec, item, path, definitions[spec.name])
+                sys.setprofile(self.text.capture)
+                try:
+                    yield
+                finally:
+                    sys.setprofile(None)
+                return
             name = self.owners[item.nodeid]
             if fields:
                 fields.reset()
@@ -607,6 +759,12 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
             if call.when != "call":
                 return
             report = outcome.get_result()
+            if self.text:
+                row = self.text.evidence(item, report, call.excinfo)
+                if row:
+                    print(json.dumps({"examples": [row]}), file=stream, flush=True)
+                self.text = None
+                return
             if self.saved_line is not None:
                 line = self.saved_line
                 comparison = self.comparison
