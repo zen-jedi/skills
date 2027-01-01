@@ -1729,15 +1729,8 @@ def _pretool_decision(args: argparse.Namespace) -> dict[str, Any]:
         if target_val is None:
             denial = _missing_path_reason(tool_name)
         else:
-            denial = check_write(
-                root,
-                base_cwd,
-                scope,
-                target_val,
-                existing_nontest,
-                allow_external_memory=True,
-                policy=policy,
-            )
+            denial = check_write(root, base_cwd, scope, target_val, existing_nontest,
+                                 allow_external_memory=True, policy=policy)
     elif tool_name in _ZCODE_PATCH_TOOLS or tool_name in _OPENCODE_MULTIEDIT_TOOLS:
         if tool_name in _OPENCODE_MULTIEDIT_TOOLS:
             targets = _extract_multiedit_targets(tool_input)
@@ -1752,8 +1745,15 @@ def _pretool_decision(args: argparse.Namespace) -> dict[str, Any]:
         )
     elif tool_name in _ZCODE_SHELL_TOOLS:
         cmd_line = _shell_command_from_input(tool_input, argv_lists=True)  # Codex CLI sends an argv array
+        # A fallback repository directory is not evidence of the shell's current directory.
+        bash_cwd = None
+        if (
+            args.mode == "hook-claude-pretool" and tool_name == "bash" and tool_input.get("command") == cmd_line
+            and "cwd" not in tool_input and "workdir" not in tool_input
+        ):
+            bash_cwd = cwd_raw
         denial = _check_run_command(root, base_cwd, scope, cmd_line, existing_nontest, policy,
-                                    check_write=check_write, deadline=deadline)
+                                    check_write=check_write, deadline=deadline, bash_cwd=bash_cwd)
 
     return deny(denial) if denial is not None else allow()
 
