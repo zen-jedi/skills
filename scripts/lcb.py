@@ -11,8 +11,10 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-# A compact report on lcb itself must leave untracked Python caches untouched.
-if __name__ == "__main__" and any(a.split("=", 1)[0] == "--compact" for a in sys.argv[1:]):
+# Leave untracked Python caches untouched during compact reporting and scoped execution.
+if __name__ == "__main__" and (
+    "sandbox-exec" in sys.argv[1:] or any(a.split("=", 1)[0] == "--compact" for a in sys.argv[1:])
+):
     sys.dont_write_bytecode = True
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -72,7 +74,7 @@ def _attach_global_options(parser: argparse.ArgumentParser, *, is_root: bool) ->
                 _attach_global_options(child, is_root=False)
 
 
-def _is_triage_command(argv: Sequence[str]) -> bool:
+def _is_root_command(argv: Sequence[str], name: str) -> bool:
     """Recognize only unambiguous root prefixes. Leave all parsing to argparse."""
     tokens = iter(argv)
     for token in tokens:
@@ -83,7 +85,7 @@ def _is_triage_command(argv: Sequence[str]) -> bool:
             if value is None or value.startswith("-"):
                 return False
             continue
-        return token == "triage"
+        return token == name
     return False
 
 
@@ -167,10 +169,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     forget_git_dirs()
 
     try:
-        sandbox.require_single_repo(argv_list)
-        parser = _triage_parser() if _is_triage_command(argv_list) else build_parser()
+        # Only this explicit launcher owns the arguments after its separator.
+        options = argv_list
+        if _is_root_command(argv_list, "sandbox-exec") and "--" in argv_list:
+            options = argv_list[:argv_list.index("--")]
+        sandbox.require_single_repo(options)
+        parser = _triage_parser() if _is_root_command(argv_list, "triage") else build_parser()
         args = parser.parse_args(argv_list)
-        sandbox.require_parsed_repo(argv_list, str(getattr(args, "repo", ".")))
+        sandbox.require_parsed_repo(options, str(getattr(args, "repo", ".")))
         pretty = bool(getattr(args, "pretty", pretty))
 
         handler = getattr(args, "func", None)

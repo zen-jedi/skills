@@ -137,3 +137,32 @@ It covers every launch through `findings._isolated`.
 bind-faking double in `test_isolation_backend.py` still passes), started through `isolation.run_bwrap`.
 `project_cli.check` calls `isolation.assert_supported_role` first. `_ENV` contents and the
 profile observer files are untouched (no pin event).
+
+## Scoped commands
+
+`sandbox-exec -- PROGRAM [ARG ...]` is the opt-in Linux implementation of [ADR 0001](../adr/0001-shell-writes.md).
+Use a trusted LCB installation and a standalone checkout. Run `triage` under a committed policy.
+Inspect `scope show` for the actual `allowed_paths`, including any inferred targets. Every entry must name a
+whole existing directory in the form `src/**` produced by a directory target. A bare name can also denote a
+file. Single files, mixed scopes, arbitrary globs and the repository root refuse the entire launch.
+Do not widen a file approval to make it run.
+
+The launcher compares the live scope with its Git record each time. An absent record, a stopped or replaced
+scope, a custom Git hook directory, or a possible overlap with protected paths or locked tests stops the launch.
+It checks policy at the pinned base and current HEAD and respects the locked-test pin.
+It uses the fixed path components before the first wildcard to prove disjointness. A broad protection glob
+can therefore rule out an entire directory, even when the protected file does not yet exist.
+Use disjoint trees without links, special files, nested repositories or nested mounts. Avoid concurrent host
+edits to the checkout or policy while the command runs. A scope change takes effect on the next launch.
+
+Linux user namespaces and bwrap with `--bind-fd` and `--ro-bind-fd` are required. The repository appears at
+`/repo` read-only, including Git metadata and LCB state. Only approved directories get writable mounts.
+Editors can replace files inside them. Mount roots cannot be renamed. Use relative paths. The command starts
+at the checkout root with system tools, a small fixed environment, closed input and an isolated network.
+It inherits the caller's output streams. Host shell redirection outside the child is outside this boundary.
+Pass a shell explicitly for pipelines or redirections inside the namespace. A launch error never retries on
+the host. Once launched, the program supplies stdout, stderr and its exit status.
+
+This limits writes for the requested process. It does not hide readable checkout data, roll back partial edits,
+or wrap other commands in a host session. Keep the pretool hooks, Stop check
+and CI guard. To stop using the mode, omit the explicit invocation and keep those checks in place.

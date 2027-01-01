@@ -54,15 +54,14 @@ _SAFE_GIT_KEYS = frozenset({
 _SAFE_GIT_KEY_RE = re.compile(
     r"^(?:user\.[^.]+|extensions\.[^.]+|remote\..+\.(?:url|pushurl|fetch)|branch\..+\.(?:remote|merge|rebase|vscode-merge-base))$"
 )
-# Commands that refuse git config outside the allowlist before any other git call (hook modes: `guard.py`): the
-# excluded ones and `project`, whose `build` writes the journal from a host shell.
-SAFE_CONFIG_COMMANDS = ("triage", "scope", "project")
+# Check Git config before reading repository state for these commands.
+SAFE_CONFIG_COMMANDS = ("triage", "scope", "project", "sandbox-exec")
 # Commands that must see the repository's own git dir: those, and the profile that names their paths.
 OWN_GIT_DIR_COMMANDS = (*SAFE_CONFIG_COMMANDS, "sandbox-profile")
 # Characters an lcb path may contain: anything else would need shell quoting (and then never match the
 # excluded prefix) or is a wildcard in the `excludedCommands` pattern itself.
 _SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9_./@+,:=%-]+$")
-_SUBCOMMANDS = "triage|scope|guard|hook|ground|pack|validate|sandbox-profile|project"
+_SUBCOMMANDS = "triage|scope|guard|hook|ground|pack|validate|sandbox-profile|sandbox-exec|project"
 # A backticked lcb command: `lcb.py [--repo X] ...`, `<python> <path>/lcb.py [--repo X] ...`, or a bare
 # `<subcommand> ...`.
 _LCB_CMD_RE = re.compile(
@@ -907,9 +906,15 @@ def _handle_sandbox_profile(args: argparse.Namespace) -> int:
 
 
 def register_subparsers(subparsers: Any) -> None:
+    from .scoped_exec import handle_sandbox_exec
+
     parser = subparsers.add_parser(
         "sandbox-profile",
         help="Print Claude Code sandbox settings that deny writes to the policy's protected and locked paths",
     )
     parser.add_argument("--harness", choices=["claude"], required=True, help="Harness to emit settings for")
     parser.set_defaults(func=_handle_sandbox_profile)
+
+    command = subparsers.add_parser("sandbox-exec", help="Run -- PROGRAM in recorded writable directories (Linux bwrap)")
+    command.add_argument("argv", nargs=argparse.REMAINDER, metavar="-- PROGRAM ...")
+    command.set_defaults(func=handle_sandbox_exec)

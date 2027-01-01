@@ -102,7 +102,7 @@ extension interfaces only ([docs/F3-INTEGRATION.md](docs/F3-INTEGRATION.md)):
 
 | Component | Requirement | Status | Notes |
 |---|---|---|---|
-| `scripts/lcb.py` | Python 3.11+ stdlib only, `git` and `ssh-keygen` in `/usr/bin`, `/bin`, `/usr/local/bin` or `/opt/homebrew/bin` (not from `PATH`, except on Windows), POSIX `sh` | Verified on Linux | `10` subcommands (`triage`, `hook`, `scope`, `guard`, `ground`, `prove-test`, `validate`, `pack`, `sandbox-profile`, `project`); AST-checked stdlib-only |
+| `scripts/lcb.py` | Python 3.11+ stdlib only, `git` and `ssh-keygen` in `/usr/bin`, `/bin`, `/usr/local/bin` or `/opt/homebrew/bin` (not from `PATH`, except on Windows), POSIX `sh` | Verified on Linux | `11` subcommands (`triage`, `hook`, `scope`, `guard`, `ground`, `prove-test`, `validate`, `pack`, `sandbox-profile`, `sandbox-exec`, `project`); AST-checked stdlib-only |
 | `schemas/` | JSON Schema drafts (`12` files) | Verified | Covers `alignment_review`, `ground_result`, `guard_result`, `pack_manifest`, `policy`, `project_spec`, `project_spec-v2.1`, `prove_receipt`, `release_receipt`, `run`, `scope`, `triage_result` |
 | `adapters/git-hooks/` | POSIX `sh` (`pre-commit`, `pre-push`) | Verified | Delegates to `scripts/lcb.py guard --mode pre-commit\|pre-push`; tested with real `git commit` / `git push` hooks |
 | `adapters/github-actions/` | GitHub Actions workflow (`lcb-guard.yml`) | Static / CI Stub | Runs `guard --mode ci --base-ref <base> --run-verify` with `scripts/` taken from the base commit, then `ground --diff ... --check-links`. Authoritative only when the workflow itself cannot be changed by the pull request (see note 7) |
