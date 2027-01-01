@@ -120,7 +120,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P12.U5 F7/F8/F4 trusted operator project root, mandatory committed policy, bounded ordinary guard decisions (external control: phase12-host-guard family unit tests)
 - [x] P12.U6 F3 host-specific evidence on actually supported callbacks (external control: `docs/F3-INTEGRATION.md` live evidence)
 - [x] P12.U7 F12 versioned profile specs, 2.0 frozen / 2.1 additive
-- [x] P12.U8 F6 deployment qualification on real observable identity and committed pins (`scripts/lib/deploy_qualify.py`; measured boundary in `docs/specs/phase-12.md`)
+- [x] P12.U8 F6 deployment qualification on real observable identity and committed pins (measured boundary in `docs/specs/phase-12.md`) (removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 
 ## Phase 13 (docs/specs/phase-13.md)
 
