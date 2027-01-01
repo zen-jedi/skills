@@ -222,16 +222,11 @@ def allow_shallow(allowed: bool = True) -> None:
 #   the interpreter probe (`interpreter_check._check_probe`) and lcb's own `ssh-add`/`ssh-keygen` calls
 #   (`project_spec.dedicated_keys`). See each runner for other changes to the caller's environment.
 # - A fixed or allow-listed environment, so the child never sees them either: reviewers and probes
-#   (`findings._ENV`), `isolation._client_env`, `host_verify`'s `env={}` namespace probe, and driver workers
-#   (`driver_adapters.worker_env`, the caller's environment without `GIT_*` and without `LCB_*` other than
-#   `GUARD_ENV`).
+#   (`findings._ENV`) and `isolation._client_env`.
 # - Git children never see them: `run_git` ends with `without_crash_hook` (its `GIT_*` handling is stated in
 #   its docstring), `approval._verify_signature`'s `git verify-tag` goes through `without_crash_hook` with only
 #   `_GIT_ENV_KEEP` of the caller's `GIT_*`, and `project_spec.valid_ref`'s `git check-ref-format` runs with
 #   only `LC_ALL=C`.
-# - The caller's environment, so the child does see them: lcb starting itself (`coordinator`'s bounded
-#   `verify` runs, `host_verify.driven_host_verification`'s `host_verify_child.py`), deliberately, so a crash
-#   point such as `verify-before-receipt` fires in the child lcb.
 CRASH_HOOK_ENV = ("LCB_CRASH_AT", "LCB_TEST_HOOKS")
 
 
@@ -1250,7 +1245,7 @@ def read_regular_file(path: Path) -> bytes:
         os.close(fd)
 
 
-# The largest argument file (`run start --plan`, `project ... --brief`) lcb reads.
+# The largest argument file (`project ... --brief`) lcb reads.
 ARGUMENT_FILE_LIMIT = 1 << 20
 
 

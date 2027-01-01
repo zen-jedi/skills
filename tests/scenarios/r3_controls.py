@@ -15,12 +15,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 _REVIEW = "tests/scenarios/test_review_check.py::test_unavailable_or_stale_leaves_hypotheses"
-_REPLAY = "tests/acceptance/phase10/test_u6_host_review_replay.py::test_"
-_RUN = "tests/acceptance/phase3/test_u2_durable_run.py::test_"
+_VERIFY = "tests/acceptance/phase3/test_u2_durable_run.py::test_verify_killed_before_its_receipt_is_written"
 _BASE = "tests/acceptance/phase9/test_u4_cli_baseline.py::test_interrupt_at_private_base_publication_recovers"
-_HOST = "tests/acceptance/phase5/test_u4_opencode.py::test_"
-_BUILD = _HOST + "recovers_verified_candidate_and_accepted_wave"
-_DELIVERY = _HOST + "process_recovery"
+_BUILD = "tests/acceptance/phase5/test_u4_opencode.py::test_recovers_verified_candidate_and_accepted_wave"
+_JOURNAL = "tests/unit/test_build_journal.py::test_"
+_KILLED = _JOURNAL + "a_killed_build_resumes_the_same_attempt"
 _TIMEOUT = 540
 
 # Each entry binds a decision to the exact tests that observe it. The hosted
@@ -30,19 +29,18 @@ CONTROLS = {
     "empty_test_set": ("tests/acceptance/phase0/test_u5_oracle.py::test_empty_oracle_detected_without_policy_too",),
     "stale_sha": (_REVIEW,),
     "missing_policy": ("tests/unit/test_ci_policy.py::test_legacy_repo_without_policy_skips_the_oracle",),
-    "changed_contract": (_REPLAY + "nondeterministic_probe_gets_review_replay_mismatch",
-                         _REPLAY + "host_review_replay_without_bwrap_refuses_with_isolation_unavailable"),
+    "changed_contract": (_JOURNAL + "a_changed_brief_is_refused_without_a_request",),
 }
 TRANSITIONS = {
-    "run-before-publish": (_RUN + "lcb_killed_while_publishing_the_checkpoint[run-before-publish]",),
-    "run-after-publish": (_RUN + "lcb_killed_while_publishing_the_checkpoint[run-after-publish]",),
-    "verify-before-receipt": (_RUN + "verify_killed_before_its_receipt_is_written",),
+    "run-before-publish": (_KILLED + "[run-before-publish]",),
+    "run-after-publish": (_KILLED + "[run-after-publish]",),
+    "verify-before-receipt": (_VERIFY,),
     "project_before_base": (_BASE + "[before]",),
     "project_after_base": (_BASE + "[after]",),
     "build-after-fast-forward": (_BUILD,),
     "opencode-after-integration": (_BUILD,),
-    "opencode-after-submit": (_DELIVERY + "[interrupt]", _DELIVERY + "[redelivery]"),
-    "opencode-before-record-reply": (_DELIVERY + "[lost-reply]",),
+    "opencode-after-submit": (_KILLED + "[opencode-after-submit]",),
+    "opencode-before-record-reply": (_KILLED + "[opencode-before-record-reply]",),
 }
 NODES = sorted({node for tests in (*CONTROLS.values(), *TRANSITIONS.values()) for node in tests})
 
@@ -72,7 +70,7 @@ def verified_rows(journal: dict) -> list[dict]:
 
 def measure(work: Path, output: Path) -> None:
     if not shutil.which("bwrap"):
-        raise RuntimeError("bwrap is required to observe the independent host replay")
+        raise RuntimeError("bwrap is required to check the candidates of the hosted build")
     if output.exists() or output.is_symlink():
         raise FileExistsError(output)
     work.mkdir(parents=True, exist_ok=False)

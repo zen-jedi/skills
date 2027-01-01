@@ -3,24 +3,18 @@ refused where the reply is read (`opencode.observe`, P7.U4's path), as `invalid_
 attempt, instead of surfacing as `unsavable_run_state` at every later save. The limits are the checkpoint's own
 (`schema_check.load_json`): finite doubles, signed 64-bit integers, UTF-8 text, and nesting counted from the
 reply's deepest published position (the journal wraps each reply field in its containers; the completed record
-is the deepest), not in isolation. Loopback networking only: phase 6's fake OpenCode server."""
+is the deepest), not in isolation. `test_build_journal.py` shows the blocked attempt in a `project build`."""
 
 from __future__ import annotations
 
 import json
-import sys
 import time
 import types
-from pathlib import Path
 from typing import Any
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "acceptance" / "phase6"))
-
-import p6_helpers as h  # noqa: E402
-
-from lib import opencode, schema_check  # noqa: E402
+from lib import opencode, schema_check
 
 REASON = "invalid_opencode_response"
 ATTEMPT = {"session": "ses_1", "message": "msg_1", "prompt": "Reply 73."}
@@ -52,19 +46,6 @@ def _answered_body(tokens: str) -> str:
 
 def _refusal(problem: str) -> str:
     return (f"The OpenCode reply {problem}, so the run journal cannot save it; lcb neither saves nor verifies it.")
-
-
-def _reply_tokens(host: h.FakeOpenCode, tokens: str) -> None:
-    """Make the fake server's assistant message carry `"tokens": <tokens>`, the JSON text as given."""
-    def reply(self: Any, payload: Any) -> None:
-        for item in payload["data"] if isinstance(payload.get("data"), list) else []:
-            if item.get("type") == "assistant":
-                item["tokens"] = "TOKENS"
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(json.dumps(payload).replace('"TOKENS"', tokens).encode())
-
-    host.server.RequestHandlerClass.reply = reply  # type: ignore[attr-defined]
 
 
 # The reply against the run journal's own contract.
@@ -207,41 +188,3 @@ def test_a_failed_turn_with_unsavable_error_metadata_is_refused_too() -> None:
     with pytest.raises(opencode.HostError) as exc:
         host.observe(ATTEMPT)
     assert str(exc.value) == REASON and exc.value.error == _refusal("holds Infinity, which is not JSON")
-
-
-# The drive (the debt: an unsavable reply stopped every `run drive` at its save, publishing nothing).
-
-
-def test_a_drive_blocks_the_attempt_on_an_unsavable_reply_and_does_not_re_ask(tmp_path: Path) -> None:
-    host = h.FakeOpenCode()
-    _reply_tokens(host, '{"input": 1e400}')
-    with host.running():
-        marker = tmp_path / "verifier-ran"
-        verify = [h.PY, "-c", f"import pathlib, sys; pathlib.Path({str(marker)!r}).touch(); "
-                              "assert sys.stdin.read() == '73'"]
-        repo = h.make_repo(tmp_path, with_policy=h.review_policy())
-        rc, out = h.lcb(repo, "run", "start", "--plan",
-                        str(h.review_plan(tmp_path / "review.json", host.url, verify=verify)))
-        assert rc == 0 and out["event"] == "started", out
-        rc, out = h.drive(repo, "--wait-seconds", "20")
-        assert rc == 4, out
-        assert out["ok"] is False and out["status"] == "waiting_for_input" and out["reason"] == REASON, out
-        assert out["next"] == {"action": "stop", "reason": REASON, "task": "only"}, out
-        attempt = out["run"]["claim"]["attempts"][-1]
-        assert attempt["status"] == "blocked" and attempt["reason"] == REASON, attempt
-        assert attempt["error"] == _refusal("holds Infinity, which is not JSON"), attempt
-        assert "text" not in attempt and "reply_id" not in attempt and "tokens" not in attempt, \
-            "nothing from the defective reply is saved"
-        assert out["run"]["stop_reason"] == REASON
-        assert not marker.exists(), "the verifier did not run"
-        assert out["run"]["completed"] == {} and out["run"]["integrated_sha"] == out["run"]["base_sha"], \
-            "nothing is integrated"
-        journal = h.rev(repo, h.JOURNAL)
-        state = json.loads(h.git(repo, "show", f"{journal}:state.json").stdout)
-        assert state == out["run"], "the journal holds exactly what the drive printed"
-
-        rc, again = h.drive(repo, "--wait-seconds", "5")
-        assert rc == 4 and again["reason"] == REASON and again["next"]["action"] == "stop", again
-        assert h.rev(repo, h.JOURNAL) == journal, "a stopped run is not written again"
-        assert host.options["prompt_posts"] == 1, "no second prompt"
-    assert not marker.exists()

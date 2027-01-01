@@ -101,7 +101,7 @@ extension interfaces only ([docs/F3-INTEGRATION.md](docs/F3-INTEGRATION.md)):
 
 | Component | Requirement | Status | Notes |
 |---|---|---|---|
-| `scripts/lcb.py` | Python 3.11+ stdlib only, `git` and `ssh-keygen` in `/usr/bin`, `/bin`, `/usr/local/bin` or `/opt/homebrew/bin` (not from `PATH`, except on Windows), POSIX `sh` | Verified on Linux | `13` subcommands (`triage`, `hook`, `scope`, `verify`, `guard`, `ground`, `prove-test`, `validate`, `pack`, `sandbox-profile`, `run`, `review`, `project`); AST-checked stdlib-only |
+| `scripts/lcb.py` | Python 3.11+ stdlib only, `git` and `ssh-keygen` in `/usr/bin`, `/bin`, `/usr/local/bin` or `/opt/homebrew/bin` (not from `PATH`, except on Windows), POSIX `sh` | Verified on Linux | `12` subcommands (`triage`, `hook`, `scope`, `verify`, `guard`, `ground`, `prove-test`, `validate`, `pack`, `sandbox-profile`, `review`, `project`); AST-checked stdlib-only |
 | `schemas/` | JSON Schema drafts (`14` files) | Verified | Covers `alignment_review`, `ground_result`, `guard_result`, `pack_manifest`, `policy`, `project_spec`, `project_spec-v2.1`, `prove_receipt`, `release_receipt`, `review_finding`, `run`, `scope`, `triage_result`, `verify_receipt` |
 | `adapters/git-hooks/` | POSIX `sh` (`pre-commit`, `pre-push`) | Verified | Delegates to `scripts/lcb.py guard --mode pre-commit\|pre-push`; tested with real `git commit` / `git push` hooks |
 | `adapters/github-actions/` | GitHub Actions workflow (`lcb-guard.yml`) | Static / CI Stub | Runs `guard --mode ci --base-ref <base> --run-verify` with `scripts/` taken from the base commit, then `ground --diff ... --check-links`. Authoritative only when the workflow itself cannot be changed by the pull request (see note 7) |
@@ -117,8 +117,6 @@ does not qualify another OS.
 | Entry point | Linux evidence | macOS evidence at `332aa15` |
 |---|---|---|
 | `prove-test` | [Red on base, already green on base and test-not-run controls](tests/acceptance/phase11/test_u3_prove_test.py) | An external report on 21 December 2026 recorded missing `os.waitid` on Python 3.11.16 and 3.12.14 and a group signal denied on 3.14.7. No native 3.13 result was supplied. |
-| Bounded verification in `run drive` and `project build` | [Completion, timeouts and group ownership](tests/unit/test_verify_budget.py) | Unverified in that report. This path uses a pidfd when available. |
-| CLI workers in `run drive` | [Output, cancellation and cleanup](tests/unit/test_driver_adapters.py) | Unverified in that report. A worker reply alone cannot establish cleanup. |
 
 For later revisions, the [native process checks](.github/workflows/process-groups.yml)
 exercise macOS 15 on Python 3.11–3.14 when these execution paths change.

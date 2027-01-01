@@ -1,35 +1,27 @@
-"""Durable sequential runs. Each worktree has its own compare-and-swap journal and integration tip."""
+"""The durable journal of `project build`. Each worktree has its own compare-and-swap ref and integration tip."""
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
-import shlex
 import uuid
-from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
-from . import driver_adapters, opencode, schema_check, verify_budget
+from . import opencode, schema_check
 from .git_ops import (
     EXIT_CLI_ERROR,
     EXIT_POLICY_FAIL,
     LcbError,
     compute_tree_hash,
     crash_point,
-    git_dirs,
     head_sha,
-    parse_argument_json,
-    read_argument_file,
     ref_write_denied,
     repo_root,
     run_git,
 )
-from .guard import run_verification
 from .policy import read_policy_at, require_verify_command
-from .run_steps import _branch, _digest, _encoded, _error, _next, _receipt, _ref
-from .run_steps import receipt_digest as receipt_digest
+from .run_steps import _branch, _digest, _encoded, _error, _next, _ref
 from .sandbox import _SAFE_PATH_RE, lcb_prefix, lcb_script
 
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -40,16 +32,12 @@ class JournalDenied(LcbError):
     """Writing the journal failed with EROFS or EACCES: the sandbox's deny (or a host directory lcb cannot write),
     not a lost compare-and-swap. `command` is the command to repeat outside the sandbox, when it is known."""
 
-    def __init__(self, reason: str, command: str | None = None, *, host_shell: bool = False) -> None:
-        where = "from a host shell, outside the sandbox" if host_shell else "outside the sandbox"
+    def __init__(self, reason: str, command: str | None = None) -> None:
+        where = "from a host shell, outside the sandbox"
         then = f"Run `{command}` {where}." if command else f"Run lcb's journal commands {where}."
         super().__init__(f"Cannot write the run journal here ({reason}). {then}", EXIT_POLICY_FAIL,
                          code="journal_denied")
         self.reason = reason
-
-
-# Every actionable step of hosted work: `run drive` performs it, from a host shell.
-HOSTED_ACTIONS = ("claim", "prepare", "dispatch", "verify", "integrate", "check_candidate", "land")
 
 
 def command_prefix(root: Path) -> str | None:
@@ -61,115 +49,6 @@ def command_prefix(root: Path) -> str | None:
         if not _SAFE_PATH_RE.match(str(path)) or ".." in path.parts:
             return None
     return lcb_prefix(root)
-
-
-def drive_command(root: Path, run_id: str) -> str | None:
-    prefix = command_prefix(root)
-    return f"{prefix} run drive --id {shlex.quote(run_id)}" if prefix else None
-
-
-def next_command(root: Path, run_id: str, state: dict, step: dict, worker: str | None = None) -> str | None:
-    """The shell command for `step`, when every input is known; never stored and never inside `next`."""
-    prefix = command_prefix(root)
-    if prefix is None:
-        return None
-    action = step["action"]
-    if "opencode" in state["plan"] or "driver" in state["plan"]:
-        # Wins over the manual rules: a hosted verification needs the saved reply on stdin.
-        return drive_command(root, run_id) if action in HOSTED_ACTIONS else None
-    if action == "claim" and worker:
-        return f"{prefix} run resume --id {shlex.quote(run_id)} --worker {shlex.quote(worker)}"
-    if action == "integrate" and state["claim"]:
-        return f"{prefix} run resume --id {shlex.quote(run_id)} --token {shlex.quote(state['claim']['token'])}"
-    if action == "verify":
-        return f"{prefix} verify -- {shlex.join(step['argv'])}"
-    return None
-
-
-def _plan(path: Path) -> dict:
-    # `run start` runs outside the sandbox: the plan is read as an argument file, and no error echoes it.
-    text = read_argument_file(path, what="run plan", code="invalid_run_plan")
-    return _validate_plan(parse_argument_json(text, path, what="run plan", code="invalid_run_plan"))
-
-
-def _validate_plan(plan):
-    def invalid(message: str):
-        return LcbError(message, EXIT_CLI_ERROR, code="invalid_run_plan")
-
-    optional = {"budget", "opencode", "driver", "no_progress_rounds", "max_open_waves"}
-    if not isinstance(plan, dict) or plan.keys() - {"goal", "mode", "tasks", *optional}:
-        raise invalid("Expected an object with goal, mode, tasks and optional budget.")
-    for limit in ("no_progress_rounds", "max_open_waves"):
-        if limit in plan and (type(plan[limit]) is not int or plan[limit] < 1):
-            raise invalid(f"{limit} must be a positive integer.")
-    if "driver" in plan and (
-        "opencode" in plan or plan.get("mode") != "build" or not driver_adapters.valid_driver(plan["driver"])
-    ):
-        raise invalid("A driver plan builds with one driver: kind claude-cli or antigravity-cli, a nonempty "
-                      "command argv and max_attempts from 1 to 20.")
-    if plan.get("mode") not in ("build", "review") or not isinstance(plan.get("goal"), str) or not plan["goal"].strip():
-        raise invalid("Supply a goal and mode build or review.")
-    if "opencode" in plan:
-        host = plan["opencode"]
-        if (
-            not isinstance(host, dict)
-            or host.keys() - {"packet_only", "packet_variant"} != {"server", "max_attempts"}
-            or ("packet_only" in host and (plan["mode"] != "review" or type(host["packet_only"]) is not bool))
-            or (
-                "packet_variant" in host
-                and (
-                    host.get("packet_only") is not True
-                    or not isinstance(host["packet_variant"], str)
-                    or not host["packet_variant"].strip()
-                    or len(host["packet_variant"]) > 64
-                )
-            )
-            or not opencode.valid_server(host["server"])
-            or type(host["max_attempts"]) is not int
-            or not 1 <= host["max_attempts"] <= 20
-        ):
-            raise invalid("OpenCode runs require a loopback HTTP server and max_attempts from 1 to 20 per task.")
-    tasks = plan.get("tasks")
-    if not isinstance(tasks, list) or not tasks:
-        raise invalid("Supply at least one task.")
-    fields = {"id", "depends_on", "verify", "readonly_paths"}
-    hosted = "opencode" in plan or "driver" in plan
-    if hosted:
-        fields.add("prompt")
-    dependencies = {}
-    for task in tasks:
-        if not isinstance(task, dict) or task.keys() - fields:
-            raise invalid(f"Each task accepts {sorted(fields)}.")
-        name = task.get("id")
-        if not isinstance(name, str) or not ID.fullmatch(name) or name in dependencies:
-            raise invalid("Task IDs must be unique identifiers of at most 64 characters.")
-        if hosted and (not isinstance(task.get("prompt"), str) or not task["prompt"].strip()):
-            raise invalid(f"Supply a prompt for {name}.")
-        readonly = task.get("readonly_paths", [])
-        if not isinstance(readonly, list) or not all(driver_adapters.valid_readonly_glob(g) for g in readonly):
-            raise invalid(f"readonly_paths of {name} must be a list of nonempty relative globs.")
-        deps = task.setdefault("depends_on", [])
-        if not isinstance(deps, list) or not all(isinstance(dep, str) for dep in deps) or len(set(deps)) != len(deps):
-            raise invalid(f"Invalid dependencies for {name}.")
-        cmd = task.get("verify")
-        if (
-            not isinstance(cmd, list)
-            or not cmd
-            or not all(isinstance(arg, str) and "\0" not in arg for arg in cmd)
-            or not cmd[0]
-        ):
-            raise invalid(f"Supply nonempty verification argv for {name}.")
-        dependencies[name] = deps
-    if any(dep not in dependencies for deps in dependencies.values() for dep in deps):
-        raise invalid("Task depends on an unknown ID.")
-    try:
-        TopologicalSorter(dependencies).prepare()
-    except CycleError as exc:
-        raise invalid("Task dependencies contain a cycle.") from exc
-    budget = plan.setdefault("budget", len(tasks))
-    if type(budget) is not int or budget < 0:
-        raise invalid("Budget must be a nonnegative number of task claims.")
-    return plan
 
 
 class _Unreadable(ValueError):
@@ -278,183 +157,9 @@ def _save(root, ref, old, state, branch, observed_head):
         denied = ref_write_denied(root, ref)
         if denied:
             raise JournalDenied(denied)
-        name = ref.rsplit("/", 1)[-1]
-        raise _error("run_changed", f"Run or Git ref changed. Read `run status --id {name}` and retry. "
+        raise _error("run_changed", "Run or Git ref changed. Repeat the same `project build` command. "
                                     f"{result.stderr.strip()}")
     crash_point("run-after-publish")
-
-
-def require_readonly_untouched(root: Path, state: dict, head: str) -> None:
-    """Refuse a wave commit that changes its task's `readonly_paths`, before anything verifies or integrates it."""
-    task = next(t for t in state["plan"]["tasks"] if t["id"] == state["claim"]["task"])
-    readonly = driver_adapters.readonly_violations(root, state["integrated_sha"], head, task.get("readonly_paths", []))
-    if readonly:
-        raise driver_adapters.readonly_error(task["id"], readonly)
-
-
-def _worktree_git_dirs(root: Path) -> list[tuple[Path, str]]:
-    """(git dir, worktree label) of the main worktree and of every linked worktree of this repository, read from
-    the common git dir (never from a `.git` file), so a linked worktree lcb did not create, or whose directory is
-    gone, still counts."""
-    _, here, common = git_dirs(root)
-    main = common.parent if common.name == ".git" else common
-    found = [(common, str(main))]
-    linked = common / "worktrees"
-    for gitdir in sorted(linked.iterdir()) if linked.is_dir() else ():
-        if not gitdir.is_dir():
-            continue
-        try:
-            label = str(Path((gitdir / "gitdir").read_text(encoding="utf-8").strip()).parent)
-        except (OSError, UnicodeDecodeError):
-            label = str(gitdir)
-        found.append((gitdir, label))
-    return found
-
-
-def _open_waves(root: Path, run_id: str) -> list[str]:
-    """Runs, in this worktree and every linked worktree, other than `run_id` here, that hold a claim. A checkpoint
-    (or a worktree's run refs) lcb cannot read counts as open (fail closed)."""
-    _, here, common = git_dirs(root)
-    here = here.resolve()
-    schema = _run_schema()
-    prefix = "refs/worktree/lcb-runs/"
-    found = []
-    for gitdir, label in _worktree_git_dirs(root):
-        refs = run_git(root, ["for-each-ref", "--format=%(objectname) %(refname)", prefix],
-                       env={"GIT_DIR": str(gitdir), "GIT_COMMON_DIR": str(common)})
-        if refs.returncode:
-            found.append(f"{label}:*")
-            continue
-        for line in refs.stdout.splitlines():
-            commit, _, name = line.partition(" ")
-            other = name[len(prefix):]
-            if gitdir.resolve() == here and other == run_id:
-                continue
-            blob = run_git(root, ["cat-file", "blob", f"{commit}^{{commit}}:state.json"], binary_output=True)
-            try:
-                if blob.returncode:
-                    raise _Unreadable("the commit has no state.json")
-                open_claim = _read(blob.stdout, other, schema)["claim"] is not None
-            except _Unreadable:
-                open_claim = True
-            if open_claim:
-                found.append(f"{label}:{other}")
-    return sorted(found)
-
-
-def _lock_claims(root: Path) -> int | None:
-    """Serialise claims across every worktree of the repository, so two racing claims cannot both pass
-    `max_open_waves`. The lock is a `flock` on the common `objects` directory (no file is written); a killed
-    process releases it."""
-    import fcntl
-
-    try:
-        fd = os.open(git_dirs(root)[2] / "objects", os.O_RDONLY | os.O_DIRECTORY)
-    except OSError:
-        return None  # git cannot use this repository either; the journal write refuses on its own
-    fcntl.flock(fd, fcntl.LOCK_EX)
-    return fd
-
-
-def _require_wave_slot(root: Path, run_id: str, plan: dict) -> None:
-    limit = plan.get("max_open_waves")
-    if limit is None:
-        return
-    open_waves = _open_waves(root, run_id)
-    if len(open_waves) >= limit:
-        raise LcbError(
-            f"{len(open_waves)} wave(s) are already open and this plan allows at most {limit}; lcb claimed nothing "
-            "and the journal is unchanged. Next: integrate or stop an open wave, then `run resume` again.",
-            EXIT_POLICY_FAIL,
-            code="max_open_waves_reached",
-            details={"max_open_waves": limit, "open_waves": open_waves},
-        )
-
-
-def _resume_budget(args: argparse.Namespace | None, plan: dict) -> float | None:
-    """The effective host-verification budget for a `run resume` (driven-recovery, TD-28 residual).
-
-    A supplied override (the coordinator always passes `verify_seconds`) wins unchanged. A driven plan
-    (`driver` or `opencode` in the persisted plan) with no override gets the documented default
-    `DEFAULT_VERIFY_SECONDS`, so ordinary recovery after a coordinator interruption starts trusted
-    verification under the same positive wall budget run drive uses — the stock `run resume` namespace
-    carries no `verify_seconds` attribute at all, and still gets it. A manual plan keeps the unbounded
-    run, as does a caller with no namespace (status-only and internal callers). The plan is read from the
-    journal, not from a change-controlled field the agent can rewrite."""
-    supplied = getattr(args, "verify_seconds", None) if args is not None else None
-    if supplied is not None:
-        return supplied
-    if args is not None and ("driver" in plan or "opencode" in plan):
-        return verify_budget.DEFAULT_VERIFY_SECONDS
-    return None
-
-
-def _verify_on_host(root: Path, state: dict, step: dict, ref: str, retry: str | None, hosted: bool,
-                    args: argparse.Namespace | None = None, verify_timeout: float | None = None) -> dict:
-    """Run the task's pinned verification in lcb's own namespace and return its receipt (P8.U2). A journal this
-    process cannot write is refused first, so nothing runs for a write that would be denied. `verify_timeout`
-    (TD-28) is the driven re-verification budget: this path runs while the coordinator holds its lock, so the
-    whole second verification — preparation, the `review check` replay and the command — is supervised as one
-    trusted child under that positive finite budget (`host_verify.driven_host_verification`); a verifier cut
-    at it raises a typed `verification_timeout` with an attempt diagnostic, never a passing receipt, and the
-    stale `.lcb/verify_receipt.json` is never trusted.
-
-    A driven plan's recovery uses the same budget whenever this caller supplies no override — including the
-    stock `run resume` namespace, which carries no `verify_seconds` attribute at all; it is chosen at
-    integration time from the persisted plan, never stored in the checkpoint. A manual plan and a
-    namespace-less call (`_resume_budget` returns None) keep the unbounded run; a supplied
-    `--verify-seconds` (the coordinator always passes one) still wins and nothing change-controlled gains
-    authority."""
-    denied = ref_write_denied(root, ref)
-    if denied:
-        raise JournalDenied(denied, retry, host_shell=hosted)
-    task = next(task for task in state["plan"]["tasks"] if task["id"] == step["task"])
-    reply = state["claim"]["attempts"][-1]["text"] if "opencode" in state["plan"] else None
-    if verify_timeout is None and (verify_timeout := _resume_budget(args, state["plan"])) is None:
-        return run_verification(root, task["verify"], reply=reply, isolated=True)[0]
-    from . import host_verify
-
-    return host_verify.driven_host_verification(
-        root, task["verify"], reply=reply, allow_tree_mutation=False, budget=verify_timeout,
-    )
-
-
-def _host_verification_failed(task: str, receipt: dict) -> LcbError:
-    return LcbError(
-        f"lcb ran `{shlex.join(receipt['cmd'])}` itself before integrating {task}, and it did not pass for this "
-        "commit (exit code, test count or tree in `details.host_receipt`). The wave is not integrated and the "
-        "journal is unchanged. Next: fix and commit, run `verify` again, then `run resume`; if `verify` passes "
-        "and this does not, stop and ask a human.",
-        EXIT_POLICY_FAIL,
-        code="host_verification_failed",
-        details={"task": task, "host_receipt": receipt},
-    )
-
-
-def _host_verification_mismatch(task: str, receipt: dict, root: Path) -> LcbError:
-    """`host_verification_failed` for a receipt the coordinator just watched pass (CU-06/L176).
-
-    When only HEAD or the working tree moved after that verification, the message says the command passed
-    and what moved; any other reason a passing receipt cannot integrate keeps the generic wording. A failed
-    command always keeps it (that path is `run resume`'s own `_verify_on_host`)."""
-    if receipt.get("passed") is True:
-        head, tree = head_sha(root), compute_tree_hash(root)
-        moved = []
-        if receipt.get("head_sha") != head:
-            moved.append(f"HEAD is now {head}, but the receipt verified {receipt.get('head_sha')}")
-        if receipt.get("tree_hash") != tree or receipt.get("pre_tree_hash") != tree:
-            moved.append("the working tree changed after the verification")
-        if moved:
-            return LcbError(
-                f"lcb ran `{shlex.join(receipt['cmd'])}` itself before integrating {task}, and it passed, but "
-                f"{'; '.join(moved)}, so the receipt no longer proves this commit. The wave is not integrated "
-                "and the journal is unchanged. Next: run `verify` again on the current commit, then `run "
-                "resume`; if `verify` passes and this repeats, stop and ask a human.",
-                EXIT_POLICY_FAIL,
-                code="host_verification_failed",
-                details={"task": task, "host_receipt": receipt, "moved": moved},
-            )
-    return _host_verification_failed(task, receipt)
 
 
 def _status(step: dict, state: dict) -> str:
@@ -463,26 +168,18 @@ def _status(step: dict, state: dict) -> str:
         return "accepted"
     if step["action"] != "stop":
         return "running"
-    if step["reason"] not in ("budget_exhausted", "host_budget_exhausted", "reply_rejected", "no_progress"):
+    if step["reason"] not in ("budget_exhausted", "host_budget_exhausted"):
         return "waiting_for_input"
     return "partial" if state["completed"] else "failed"
 
 
-def transition(args: argparse.Namespace, *, plan_data=None, host_receipt=None):
-    held: list[int] = []  # the claim lock, from the count of open waves until the claim is saved
-    try:
-        return _transition(args, plan_data, host_receipt, held)
-    finally:
-        for fd in held:
-            os.close(fd)
+def transition(args: argparse.Namespace, plan=None):
+    """`start` the journal for `plan`, read its `status`, or `claim` the next task for the coordinator.
 
-
-def _transition(args: argparse.Namespace, plan_data, host_receipt, held: list[int]):
+    Once the journal exists, a given `plan` must be the one it was started with."""
     root = repo_root(args.repo)
     if not ID.fullmatch(args.id):
         raise LcbError("Invalid run ID.", EXIT_CLI_ERROR, code="invalid_run_id")
-    if args.operation == "resume" and args.worker is not None and not args.worker.strip():
-        raise LcbError("Worker name is empty.", EXIT_CLI_ERROR, code="invalid_worker")
     ref = f"refs/worktree/lcb-runs/{args.id}"
     old = _ref(root, ref)
     branch = _branch(root)
@@ -490,15 +187,15 @@ def _transition(args: argparse.Namespace, plan_data, host_receipt, held: list[in
     event = "unchanged"
     if args.operation == "start":
         if old:
-            raise _error("run_exists", f"This run already exists. Read `run status --id {args.id}` or use a new --id.")
+            raise _error("run_exists", "This run already exists. Repeat the same `project build` command or use a "
+                                       "new --id.")
         if not branch or not branch.startswith("refs/heads/"):
             raise _error("run_requires_branch", "Start a run on a local branch.")
-        plan = _plan(args.plan) if plan_data is None else _validate_plan(plan_data)
-        if head is None and plan["mode"] == "review":
-            raise _error("missing_snapshot", "Review needs a committed snapshot.")
         policy = read_policy_at(root, head or "HEAD")
         for task in plan["tasks"]:
             require_verify_command(task["verify"], policy, head or "HEAD")
+        from .build import baseline
+
         state = {
             "schema_version": VERSION,
             "run_id": args.id,
@@ -512,101 +209,33 @@ def _transition(args: argparse.Namespace, plan_data, host_receipt, held: list[in
             "claim": None,
             "completed": {},
             "stop_reason": None,
+            "baseline_evidence": baseline(root, head, plan),
         }
-        try:
-            _checkpoint(state, args.id)
-        except _Unreadable as exc:
-            raise LcbError(f"The run plan gives a first checkpoint lcb would refuse to read ({exc.code}): {exc}.",
-                           EXIT_CLI_ERROR, code="invalid_run_plan", details=exc.write_details()) from exc
-        if plan["mode"] == "build" and "opencode" in plan:
-            from .build import baseline
-
-            state["baseline_evidence"] = baseline(root, head, plan)
         event = "started"
     else:
         if old is None:
             raise LcbError("No run with this ID in this worktree.", EXIT_CLI_ERROR, code="run_not_found")
         state = _load(root, args.id, ref, old)
-    if "driver" in state["plan"]:
-        host_receipt = None  # a driven wave integrates only on the verification `_verify_on_host` runs below
+        if plan is not None and state["plan"] != plan:
+            raise _error("build_inputs_changed", "Resume with the original brief and host options.")
     tree = compute_tree_hash(root)
-    step = _next(root, state, head, branch, tree, receipt=host_receipt)
-    # The command that repeats this one, computed before the step changes the state: a denied write names it.
-    # A manual verification is not one (`verify` stays in the sandbox): then it is `run resume --id` itself.
-    retry, hosted = None, "opencode" in state["plan"] or "driver" in state["plan"]
-    if args.operation == "resume":
-        if step["action"] in ("claim", "integrate") or hosted:
-            retry = next_command(root, args.id, state, step, args.worker)
-        elif (prefix := command_prefix(root)) is not None:
-            retry = f"{prefix} run resume --id {shlex.quote(args.id)}"
-        claim = state["claim"]
-        token = args.token
-        if (
-            claim
-            and head
-            and head != state["integrated_sha"]
-            and token in (None, claim["token"])
-            and step["action"] in ("verify", "integrate")
-        ):
-            require_readonly_untouched(root, state, head)  # before any verification, whoever asks to integrate
-        if token and any(wave["token"] == token for wave in state["completed"].values()):
-            event = "already_integrated"
-        elif token and (not claim or claim["token"] != token):
-            raise _error("unknown_claim", "The token does not identify the active or a completed wave.")
-        elif step["action"] == "claim" and args.worker:
-            hosted_worker = driver_adapters.worker_name(state["plan"])
-            if hosted_worker is not None and (
-                args.worker != hosted_worker or ("driver" in state["plan"] and not getattr(args, "driven", False))
-            ):
-                raise _error("wrong_worker", f"A driven run is driven by `run drive --id {args.id}`, "
-                                             "from a host shell.")
-            lock = _lock_claims(root)
-            if lock is not None:
-                held.append(lock)
-            _require_wave_slot(root, args.id, state["plan"])
-            state["claim"] = {
-                "task": step["task"],
-                "worker": args.worker,
-                "token": uuid.uuid4().hex,
-                "prior_receipt": _receipt(root)[1],
-            }
-            state["remaining_budget"] -= 1
-            event = "claimed"
-        elif step["action"] == "integrate":
-            if host_receipt is None:
-                # The worktree's receipt only said when to try: integrate on a verification this process ran.
-                host_receipt = _verify_on_host(root, state, step, ref, retry, hosted, args,
-                                                getattr(args, "verify_seconds", None))
-                step = _next(root, state, head, branch, tree, receipt=host_receipt)
-                if step["action"] == "verify":
-                    raise _host_verification_failed(claim["task"], host_receipt)
-            if step["action"] == "integrate":  # else a stop the guard gave now (`guard_blocked`): saved as one
-                state["completed"][step["task"]] = {
-                    "commit": head,
-                    "tree_hash": step["tree_hash"],
-                    "receipt_sha256": step["receipt_sha256"],
-                    "verification": step["verification"],
-                    "worker": claim["worker"],
-                    "token": claim["token"],
-                }
-                if "attempts" in claim:
-                    state["completed"][step["task"]]["attempts"] = claim["attempts"]
-                state["integrated_sha"] = head
-                state["claim"] = None
-                event = "integrated"
-        elif claim and args.worker and args.worker != claim["worker"] and step["action"] in ("commit", "verify"):
-            step = {"action": "wait", "worker": claim["worker"], "task": claim["task"]}
-        if event in ("claimed", "integrated"):
-            step = _next(root, state, head, branch, tree)
+    step = _next(root, state, head, branch, tree)
+    if args.operation == "claim" and step["action"] == "claim":
+        state["claim"] = {
+            "task": step["task"],
+            "worker": opencode.WORKER,
+            "token": uuid.uuid4().hex,
+            "prior_receipt": None,  # the schema requires it; older journals hold a digest
+        }
+        state["remaining_budget"] -= 1
+        event = "claimed"
+        step = _next(root, state, head, branch, tree)
 
     reason = step.get("reason")
-    if args.operation != "status" and (event in ("started", "claimed", "integrated") or state["stop_reason"] != reason):
+    if args.operation != "status" and (event != "unchanged" or state["stop_reason"] != reason):
         state["stop_reason"] = reason
-        try:
-            _save(root, ref, old, state, branch, head)
-        except JournalDenied as exc:
-            raise JournalDenied(exc.reason, retry, host_shell=hosted) from None
-    result = {
+        _save(root, ref, old, state, branch, head)
+    return {
         "ok": step["action"] != "stop",
         "status": _status(step, state),
         "reason": reason,
@@ -619,6 +248,3 @@ def _transition(args: argparse.Namespace, plan_data, host_receipt, held: list[in
         "journal_ref": ref,
         "integration_revision": ref + "^1" if state["integrated_sha"] else None,
     }
-    if event == "integrated":
-        result["host_receipt"] = host_receipt  # never stored: `receipt_sha256` is `receipt_digest` of it
-    return result

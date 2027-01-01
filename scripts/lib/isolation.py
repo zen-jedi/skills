@@ -451,24 +451,17 @@ class _Launch:
 
 
 
-def _isolation_unavailable(why: str) -> LcbError:
-    return LcbError(
-        f"lcb runs the verification itself in a Bubblewrap namespace before it integrates a wave, and {why}. "
-        "Next: run `run resume` on a host where `bwrap` can create a user namespace, or ask a human.",
-        EXIT_POLICY_FAIL,
-        code="isolation_unavailable",
-    )
-
-
 def assert_supported_role(role):
     """Refuse an explicit operator OCI selection for roles the backend does not implement.
 
-    Host verification and the profile observers keep the frozen bwrap contracts: with
+    The profile observers keep the frozen bwrap contracts: with
     `LCB_ISOLATION_BACKEND=podman` they refuse (`isolation_unavailable`) rather than run
     unisolated or pretend support. An invalid operator value refuses the same way."""
     if selected_backend() != BWRAP:
-        raise _isolation_unavailable(
-            f"the selected isolation backend does not implement the {role} role; it covers only "
+        raise LcbError(
+            f"The selected isolation backend does not implement the {role} role; it covers only "
             "the offline snapshot-observer role. Next: unset LCB_ISOLATION_BACKEND (or set it to "
-            "'bwrap') for this command, or ask a human."
+            "'bwrap') for this command, or ask a human.",
+            EXIT_POLICY_FAIL,
+            code="isolation_unavailable",
         )

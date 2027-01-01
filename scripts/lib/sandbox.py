@@ -36,9 +36,9 @@ from .policy import POLICY_PATH, read_policy_at
 from .policy_document import is_policy_glob
 from .scope_paths import SCOPE_REL, _matches_glob, _normalize_rel
 
-# Subcommands that write the state the profile denies; they run outside the sandbox. `run drive` is not one: it
-# runs the plan's verifiers, agent-written code. Nor is `project`: `project build` runs from a host shell.
-EXCLUDED_SUBCOMMANDS = ("triage", "scope", "run start", "run resume")
+# Subcommands that write the state the profile denies; they run outside the sandbox. `project` is not one:
+# `project build` runs from a host shell.
+EXCLUDED_SUBCOMMANDS = ("triage", "scope")
 # lcb's refs, per worktree and never packed by git: the profile creates these directories under the git dir and
 # denies the last two (its journals and the project base ref).
 REF_DIRS = ("refs", "refs/worktree", "refs/worktree/lcb-runs", "refs/worktree/lcb-project")
@@ -56,13 +56,13 @@ _SAFE_GIT_KEY_RE = re.compile(
 )
 # Commands that refuse git config outside the allowlist before any other git call (hook modes: `guard.py`): the
 # excluded ones and `project`, whose `build` writes the journal from a host shell.
-SAFE_CONFIG_COMMANDS = ("triage", "scope", "run", "project")
+SAFE_CONFIG_COMMANDS = ("triage", "scope", "project")
 # Commands that must see the repository's own git dir: those, and the profile that names their paths.
 OWN_GIT_DIR_COMMANDS = (*SAFE_CONFIG_COMMANDS, "sandbox-profile")
 # Characters an lcb path may contain: anything else would need shell quoting (and then never match the
 # excluded prefix) or is a wildcard in the `excludedCommands` pattern itself.
 _SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9_./@+,:=%-]+$")
-_SUBCOMMANDS = "triage|scope|verify|guard|hook|ground|pack|validate|sandbox-profile|run|project|review"
+_SUBCOMMANDS = "triage|scope|verify|guard|hook|ground|pack|validate|sandbox-profile|project|review"
 # A backticked lcb command: `lcb.py [--repo X] ...`, `<python> <path>/lcb.py [--repo X] ...`, or a bare
 # `<subcommand> ...`.
 _LCB_CMD_RE = re.compile(
@@ -894,7 +894,7 @@ def build_profile_and_warnings(root: Path) -> tuple[dict[str, Any], list[dict[st
     glob_rules, warnings = _expand_globs(root, policy)
     deny.extend(glob_rules)
     deny.extend([f"Edit(./{POLICY_PATH})", f"Edit(./{SCOPE_REL})", _edit_tree_rule(root, state_dir)])
-    # lcb's refs: only `run start` and `run resume` (excluded) and host-side `run drive` and `project` write them.
+    # lcb's refs: only `project init` and a host-side `project build` write them.
     deny.extend(_edit_tree_rule(root, git_dir / rel) for rel in DENIED_REF_DIRS)
     # The hooks and the excluded commands run git outside the sandbox; its config must stay as the human left it.
     deny.extend(_git_config_rules(root, git_dir))

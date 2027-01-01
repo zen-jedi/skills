@@ -456,7 +456,7 @@
         },
         "reason": {
           "type": "string",
-          "description": "The attempt's terminal reason; `verification_timeout` (TD-28) marks a verifier stopped at the drive's `--verify-seconds` budget."
+          "description": "The attempt's terminal reason; `verification_timeout` (TD-28) is in checkpoints of earlier versions only."
         },
         "reply_id": {
           "type": "string"

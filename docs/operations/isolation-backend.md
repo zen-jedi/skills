@@ -3,9 +3,8 @@
 `scripts/lib/isolation.py` is the isolation-backend seam. Linux `bwrap` stays the default
 everywhere; the only additional backend is an operator-selected rootless Podman/OCI backend
 that covers **only the offline snapshot-observer role** (`findings._namespace_works`,
-`findings._isolated` — the `review check`/probe/observer family). Host verification
-(`host_verify`, the P10.U6 private replay) and the pinned profile observers keep the frozen
-bwrap contracts and **refuse** an explicit OCI selection (`isolation_unavailable`) rather
+`findings._isolated` — the `review check`/probe/observer family). The pinned
+profile observers keep the frozen bwrap contracts and **refuse** an explicit OCI selection (`isolation_unavailable`) rather
 than run unisolated. No plan, agent or project manifest can choose a backend or an image.
 
 ## Owner environment variables
@@ -86,8 +85,7 @@ can remove; no wide removal is ever performed.
 - **Supported (implemented and unit-tested deterministically):** backend selection and typed
   refusals; digest-pin enforcement; the defensive run-option set and ordering; the two
   invocation shapes; rootless verification logic; exact-CID cleanup; the client/subject
-  environment separation; refusal of explicit OCI selection by host verification and the
-  profile observers.
+  environment separation; refusal of explicit OCI selection by the profile observers.
 - **Real-host evidence (CI qualification, Ubuntu 3.11 job):** the
   `Qualify the OCI isolation backend` CI step is split into two strictly separate halves.
   First, **fixture provisioning** — `scripts/ci/oci_isolation_fixture.py`, run only by that
@@ -113,8 +111,7 @@ can remove; no wide removal is ever performed.
   green: a bare host without rootless Podman (or without user namespaces at all) fails
   the same checks with the exact missing prerequisite — an honest red, never a
   manufactured or skipped green.
-- **Unsupported roles:** host verification, the P10.U6 private replay, and the pinned
-  profile observers (`project check`'s bwrap-argv composition) — bwrap/Linux only; they
+- **Unsupported roles:** the pinned profile observers (`project check`'s bwrap-argv composition) — bwrap/Linux only; they
   refuse an explicit OCI selection.
 - **Unmeasured platforms:** macOS is never a native verifier; a Darwin host may only be a
   client to a managed Linux VM. No macOS capability is claimed from any Linux smoke.
@@ -122,7 +119,7 @@ can remove; no wide removal is ever performed.
 ## System call filter of the bwrap launches
 
 `isolation.run_bwrap` starts bwrap with `--seccomp` and a filter built by `isolation.seccomp_program`.
-It covers `run resume`'s own verification and the reviewer, probes and replays of `review`.
+It covers the reviewer, probes and replays of `review`.
 
 - **Refused with `EPERM`:** `socket(AF_VSOCK, ...)`, which reaches the hypervisor from any network
   namespace; `io_uring_setup`, `io_uring_enter` and `io_uring_register`, which open sockets without
@@ -139,6 +136,5 @@ It covers `run resume`'s own verification and the reviewer, probes and replays o
 `findings._namespace_works` and `findings._isolated` resolve their launch through
 `isolation.snapshot_launch`; with the default backend both use the same bwrap argv (the frozen
 `test_probe_stream.py` bind-faking double still passes), started through `isolation.run_bwrap`.
-`host_verify._host_namespace` and `project_cli.check` call `isolation.assert_supported_role`
-first. `verify_budget.run_bounded`, `_allowed_env`/`_ENV` contents and the profile observer
-files are untouched (no pin event).
+`project_cli.check` calls `isolation.assert_supported_role` first. `_ENV` contents and the
+profile observer files are untouched (no pin event).

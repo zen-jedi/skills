@@ -3,15 +3,39 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import http.client
 import json
 import os
 import signal
 import subprocess
 import sys
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
-from run_opencode_delivery import CLI, api
+CLI = Path(__file__).resolve().parents[2] / "scripts/lcb.py"
+
+
+def api(server, path, body=None):
+    url = urlsplit(server)
+    conn = http.client.HTTPConnection(url.hostname, url.port, timeout=25)
+    headers = {"Content-Type": "application/json"}
+    if password := os.environ.get("OPENCODE_SERVER_PASSWORD"):
+        secret = os.environ.get("OPENCODE_SERVER_USERNAME", "opencode") + ":" + password
+        headers["Authorization"] = "Basic " + base64.b64encode(secret.encode()).decode()
+    try:
+        conn.request(
+            "POST" if body is not None else "GET",
+            "/api/session/" + path,
+            None if body is None else json.dumps(body),
+            headers,
+        )
+        response = conn.getresponse()
+        raw = response.read()
+        assert response.status == 200, (path, response.status, raw[:300])
+        return json.loads(raw)
+    finally:
+        conn.close()
 
 
 def command(argv, cwd, *, fault=None, expected=0):
@@ -39,15 +63,14 @@ def exercise(directory, server, recovery):
     if recovery:
         for fault in ("build-after-fast-forward", "opencode-after-integration"):
             command(build, directory, fault=fault, expected=-signal.SIGKILL)
-            snapshot = json.loads(command([*cli, "run", "status"], directory))
-            state = snapshot["run"]
+            state = json.loads(command(["git", "show", "refs/worktree/lcb-runs/default:state.json"], repo))
             head = command(["git", "rev-parse", "HEAD"], repo)
             if first is None:
-                assert snapshot["next"] == {"action": "land", "task": "persist"} and not state["completed"]
                 first_claim = state["claim"]
+                assert first_claim["task"] == "persist" and not state["completed"]
                 assert first_claim["candidate"]["revision"] == head
             else:
-                assert snapshot["next"] == {"action": "claim", "task": "validate"}
+                assert state["claim"] is None and list(state["completed"]) == ["persist"]
                 accepted = state["completed"]["persist"]
                 assert accepted["commit"] == first and accepted["token"] == first_claim["token"]
                 assert accepted["attempts"] == first_claim["attempts"]
@@ -58,7 +81,6 @@ def exercise(directory, server, recovery):
                     "exit": -signal.SIGKILL,
                     "head": head,
                     "completed": list(state["completed"]),
-                    "next": snapshot["next"],
                 }
             )
     final = json.loads(command(build, directory))

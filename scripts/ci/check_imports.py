@@ -21,8 +21,6 @@ ALLOWED = {
     "project_spec": {"approval", "git_ops", "policy", "sandbox", "schema_check"},
     "alignment": {"git_ops", "project_spec", "schema_check"},
     "process_group": {"git_ops"},
-    "verify_budget": {"process_group"},
-    "driver_adapters": {"git_ops", "process_group", "scope_paths"},
     "git_ops": {"errors", "policy_document"},
     "policy_document": {"errors", "scope_paths"},
     "scope_paths": frozenset(),
@@ -32,10 +30,6 @@ ALLOWED = {
     "shell_work": {"git_ops", "policy", "policy_dirs", "scope_paths", "shell_tokens"},
     "positional_params": {"policy", "shell_commands", "shell_tokens", "shell_work"},
     "wrapper_writes": {"policy", "shell_commands", "shell_tokens", "shell_work"},
-}
-# Only inside function bodies. Hoisting one of these changes the import-time graph.
-DEFERRED = {
-    "driver_adapters": {"opencode"},  # worker
 }
 
 
@@ -86,8 +80,6 @@ def inspect_package(folder: Path) -> dict:
     violations = []
     for source, target, local in sorted(edges):
         if source not in ALLOWED or target in ALLOWED[source]:
-            continue
-        if local and target in DEFERRED.get(source, ()):
             continue
         violations.append({"module": source, "dependency": target, "scope": "local" if local else "eager"})
     cycle = []

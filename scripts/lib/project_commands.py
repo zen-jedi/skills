@@ -8,7 +8,7 @@ import secrets
 import shlex
 from pathlib import Path
 
-from . import build, opencode, project, run, verify_budget
+from . import build, opencode, project, run
 from .git_ops import EXIT_CLI_ERROR, LcbError, git_dirs, json_emit, repo_root, run_git
 from .sandbox import set_hint_root
 
@@ -28,7 +28,7 @@ def _build(args):
     except run.JournalDenied as exc:  # a sandboxed build: its journal writes belong to a host shell
         root = Path(args.repo).resolve()
         set_hint_root(root)  # a new project had no root when lcb started; its hint names this one
-        raise run.JournalDenied(exc.reason, _command(root, args), host_shell=True) from None
+        raise run.JournalDenied(exc.reason, _command(root, args)) from None
 
 
 def _build_or_resume(args):
@@ -39,7 +39,6 @@ def _build_or_resume(args):
         or not opencode.valid_server(args.server)
         or not 1 <= args.max_attempts <= 20
         or not 1 <= args.wait_seconds <= 86400
-        or not verify_budget.valid_budget(getattr(args, "verify_seconds", None))
     ):
         raise LcbError(
             "Invalid build ID, local OpenCode server or attempt limit.", EXIT_CLI_ERROR, code="invalid_build"
@@ -54,12 +53,13 @@ def _build_or_resume(args):
         ref = f"refs/worktree/lcb-runs/{args.id}"
         if not dirs or not run._ref(root, ref):
             project._bootstrap(root, contract)
-            run.transition(argparse.Namespace(repo=root, id=args.id, operation="start"), plan_data=spec)
+            run.transition(argparse.Namespace(repo=root, id=args.id, operation="start"), spec)
         else:
             project.project_base(root)  # A resumed build skips bootstrap but still requires a migrated base.
-            status = run.transition(argparse.Namespace(repo=root, id=args.id, operation="status"))
-            if status["run"]["plan"] != spec or build.contract_at(root, status["run"]["base_sha"]) != contract:
+            status = run.transition(argparse.Namespace(repo=root, id=args.id, operation="status"), spec)
+            if build.contract_at(root, status["run"]["base_sha"]) != contract:
                 raise run._error("build_inputs_changed", "Resume with the original brief and host options.")
+    args.plan = spec  # the journal must hold this plan at every step
     return drive(args)
 
 
@@ -68,9 +68,6 @@ def register_build(actions):
     command.add_argument("--server", required=True, help="Loopback OpenCode 2.4 API URL")
     command.add_argument("--max-attempts", default=3, type=int)
     command.add_argument("--wait-seconds", type=int, default=300)
-    command.add_argument("--verify-seconds", type=float, default=verify_budget.DEFAULT_VERIFY_SECONDS,
-                         help="Positive finite budget in seconds for each verification this coordinator runs "
-                              "itself")
     command.add_argument("--brief", type=Path)
     command.add_argument("--id", default="default")
     command.set_defaults(func=_build)

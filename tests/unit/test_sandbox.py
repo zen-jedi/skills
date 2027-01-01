@@ -562,7 +562,7 @@ def test_missing_repo_and_unreadable_config(tmp_path: Path, run_lcb: Runner) -> 
 
 @pytest.mark.parametrize(
     "args",
-    [["run", "status"], ["scope", "show"], ["triage", "--targets", "src/app.py", "--verification-cmd", "pytest"]],
+    [["scope", "show"], ["triage", "--targets", "src/app.py", "--verification-cmd", "pytest"]],
 )
 def test_a_repo_path_that_is_a_file_is_a_path_error_not_a_config_error(
     tmp_path: Path, run_lcb: Runner, args: list[str]
@@ -700,7 +700,7 @@ def test_profile_pins_the_repo_and_refuses_an_unquotable_one(tmp_path: Path) -> 
     repo = _repo(tmp_path)
     excluded = sandbox.build_profile(repo)["sandbox"]["excludedCommands"]
     assert excluded == [f"python3 {sandbox.lcb_script()} --repo {repo} {sub} *"
-                        for sub in ("triage", "scope", "run start", "run resume")]
+                        for sub in ("triage", "scope")]
     spaced = init_git_repo(tmp_path / "my repo", files={".lcb-policy.json": json.dumps(POLICY) + "\n"})
     with pytest.raises(LcbError) as exc:
         sandbox.build_profile(spaced)

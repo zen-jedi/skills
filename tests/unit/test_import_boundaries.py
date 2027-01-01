@@ -19,19 +19,13 @@ def check(folder, files, status):
     return json.loads(proc.stdout)
 
 
-def test_a_deferred_import_can_be_one_way_but_cannot_close_a_cycle(tmp_path):
-    files = {
-        "driver_adapters": "def f():\n    from . import opencode\n",
-        "opencode": "raise RuntimeError()\n",
-    }
+def test_a_function_local_import_can_be_one_way_but_cannot_close_a_cycle(tmp_path):
+    files = {"b": "def f():\n    from . import a\n", "a": "raise RuntimeError()\n"}
     report = check(tmp_path, files, 0)
     assert report == {"modules": 2, "eager_edges": 0, "all_edges": 1, "cycle": [], "violations": []}
-    report = check(tmp_path, {"opencode": "from . import driver_adapters\n"}, 1)
-    assert set(report["cycle"]) == {"driver_adapters", "opencode"}
+    report = check(tmp_path, {"a": "from . import b\n"}, 1)
+    assert set(report["cycle"]) == {"a", "b"}
     assert report["violations"] == []
-    report = check(tmp_path, {"driver_adapters": "if True:\n    from . import opencode\n"}, 1)
-    assert set(report["cycle"]) == {"driver_adapters", "opencode"}
-    assert report["violations"] == [{"module": "driver_adapters", "dependency": "opencode", "scope": "eager"}]
 
 
 def test_git_ops_cannot_call_back_into_sandbox(tmp_path):

@@ -459,7 +459,7 @@ def _probe(case, source, timeout):
     return "hypothesis", evidence
 
 
-def _report(args, root, dest, contract, *, response=None, review_json=False, reviewer_bytes=None):
+def _report(args, root, dest, contract, *, response=None, review_json=False):
     bundle = snapshot_map(root, args.ref)
     sha = bundle["sha"]
     _write(dest / "snapshot.json", bundle)
@@ -477,18 +477,14 @@ def _report(args, root, dest, contract, *, response=None, review_json=False, rev
         adapter_digest = None
         reason = "stale_contract" if contract["sha"] != sha else None
         if not reason and response is None:
-            if reviewer_bytes is not None:
-                adapter.write_bytes(reviewer_bytes)
-                adapter_digest = hashlib.sha256(reviewer_bytes).hexdigest()
-            else:
-                try:
-                    if not args.reviewer.is_file():
-                        raise FileNotFoundError(args.reviewer)
-                    code = args.reviewer.read_bytes()
-                    adapter.write_bytes(code)
-                    adapter_digest = hashlib.sha256(code).hexdigest()
-                except OSError:
-                    reason = "reviewer_unavailable"
+            try:
+                if not args.reviewer.is_file():
+                    raise FileNotFoundError(args.reviewer)
+                code = args.reviewer.read_bytes()
+                adapter.write_bytes(code)
+                adapter_digest = hashlib.sha256(code).hexdigest()
+            except OSError:
+                reason = "reviewer_unavailable"
         if not reason:
             reason = _copy_snapshot(root, sha, source)
         if not reason and not _namespace_works(source, args.timeout):
@@ -602,13 +598,6 @@ def _published(root, args, output, contract):
 
 
 def published_report(root, ref, names, read, contract, reviewer):
-    """Return only the report to an ordinary review check retry."""
-    saved = published_review(root, ref, names, read, contract, reviewer)
-    return saved[0] if saved is not None else None
-
-
-def published_review(root, ref, names, read, contract, reviewer):
-    """Read the report and reviewer record together so host replay can compare the same pinned bytes."""
     try:
         if sorted(names) != _RESULT_FILES:
             return None
@@ -625,7 +614,7 @@ def published_review(root, ref, names, read, contract, reviewer):
         return None
     if not _equal(saved_contract, contract) or saved_reviewer.get("adapter_sha256") != digest:
         return None
-    return report, saved_reviewer
+    return report
 
 
 def output_location(args, root, cwd):
