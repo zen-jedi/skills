@@ -481,11 +481,8 @@ def test_client_env_separate_from_subject_env(podman_selected, monkeypatch, tmp_
 
 def test_frozen_roles_refuse_explicit_podman(monkeypatch, tmp_path):
     monkeypatch.setenv(isolation.BACKEND_ENV, "podman")
-    from lib import host_verify, project_cli
+    from lib import project_cli
 
-    with pytest.raises(host_verify.LcbError) as exc:
-        host_verify._host_namespace(Path("/tmp"), ["/usr/bin/true"], {})
-    assert exc.value.code == "isolation_unavailable"
     monkeypatch.setattr(project_cli, "sampler", lambda *a, **k: (lambda *a, **k: {}, {}))
     root = tmp_path / "repo"
     root.mkdir()
@@ -501,10 +498,11 @@ def test_frozen_roles_refuse_explicit_podman(monkeypatch, tmp_path):
                                    {"authority_commit": sha})
     assert rc == 5 and report["reason"] == "isolation_unavailable"
     # An invalid operator value refuses the same way (typed diagnostic, no ValueError).
-    monkeypatch.setenv(isolation.BACKEND_ENV, "oci")
-    with pytest.raises(host_verify.LcbError) as exc:
-        host_verify._host_namespace(Path("/tmp"), ["/usr/bin/true"], {})
-    assert exc.value.code == "isolation_unavailable"
+    for value in ("podman", "oci"):
+        monkeypatch.setenv(isolation.BACKEND_ENV, value)
+        with pytest.raises(isolation.LcbError) as exc:
+            isolation.assert_supported_role("profile observer")
+        assert exc.value.code == "isolation_unavailable"
 
 
 def test_isolated_maps_to_typed_refusal_on_this_host(podman_selected, monkeypatch, tmp_path):

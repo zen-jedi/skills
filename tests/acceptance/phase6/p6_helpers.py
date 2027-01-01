@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
-import io
 import json
 import os
 import re
@@ -16,7 +14,6 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from unittest import mock
 
 import pytest
 
@@ -26,27 +23,27 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "phase4"))
 
 from p2_helpers import deny_rules, namespaces_work, profile  # noqa: E402
 from p3_helpers import LCB, LCB_ROOT, PY, clean_env, commit_all, git, lcb, make_repo, policy, write  # noqa: E402
-from p4_helpers import PLAN, git_dir, lcb_timeout, start_run  # noqa: E402
+from p4_helpers import JOURNAL_CLI, git_dir, journal, lcb_timeout, start_run  # noqa: E402
 
 __all__ = [
     "BASE",
     "BRIEF",
     "Clock", "ClockSpun",
     "JOURNAL",
+    "JOURNAL_CLI",
     "LCB",
     "LCB_ROOT",
     "LEGACY_BASE",
-    "PLAN",
     "PY",
     "FakeOpenCode",
     "clean_env",
     "commit_all",
     "denied_paths",
-    "drive",
     "deny_rules",
     "git",
     "git_dir",
     "in_sandbox",
+    "journal",
     "lcb",
     "lcb_in_sandbox",
     "lcb_timeout",
@@ -66,9 +63,7 @@ __all__ = [
     "project_cli",
     "rev",
     "rewrite_journal",
-    "review_plan",
     "review_policy",
-    "run_plan_file",
     "start_run",
     "write",
 ]
@@ -195,36 +190,18 @@ def in_sandbox(read_only: list[Path], *cmd: str, cwd: Path, env: dict[str, str],
                           capture_output=True, text=True, check=False, timeout=300)
 
 
-def lcb_in_sandbox(repo: Path, out: dict[str, Any], *args: str,
-                   env: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:
+def lcb_in_sandbox(repo: Path, out: dict[str, Any], *args: str, env: dict[str, str] | None = None,
+                   lcb_py: Path = LCB) -> tuple[int, dict[str, Any]]:
     """`lcb --repo repo ...` under the profile `out`'s denies (see `in_sandbox`)."""
-    proc = in_sandbox(denied_paths(repo, out), PY, str(LCB), "--repo", str(repo), *args, cwd=repo,
+    proc = in_sandbox(denied_paths(repo, out), PY, str(lcb_py), "--repo", str(repo), *args, cwd=repo,
                       env=env or clean_env(repo.parent / "home"))
     return proc.returncode, parse(proc)
-
-
-def run_plan_file(path: Path, **overrides: Any) -> Path:
-    path.write_text(json.dumps({**PLAN, **overrides}), encoding="utf-8")
-    return path
 
 
 def review_policy() -> dict[str, Any]:
     """The fixture policy, also allowing the `python -c` verifiers of these tests' plans."""
     base = policy()
     return policy(verify_commands=[*base["verify_commands"], [PY, "-c"]])
-
-
-def review_plan(path: Path, server: str, *, verify: list[str] | None = None, max_attempts: int = 1) -> Path:
-    """A one-task OpenCode review plan whose verifier accepts the reply `73`."""
-    plan = {
-        "goal": "Review",
-        "mode": "review",
-        "opencode": {"server": server, "max_attempts": max_attempts},
-        "tasks": [{"id": "only", "prompt": "Reply 73.",
-                   "verify": verify or [PY, "-c", "import sys; assert sys.stdin.read() == '73'"]}],
-    }
-    path.write_text(json.dumps(plan), encoding="utf-8")
-    return path
 
 
 def make_reftable_repo(tmp_path: Path, *, name: str = "repo", commit: bool = True) -> Path:
@@ -267,21 +244,6 @@ class Clock:
     def sleep(self, seconds: float) -> None:
         self.reads = 0
         self.now += max(0.0, seconds)
-
-
-def drive(repo: Path, *args: str, clock: Clock | None = None,
-          env: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:
-    """`run drive` in this process under a `Clock`: with the fake server's `pending` option it saves a pending
-    attempt after exactly the budget's worth of polling, however slowly claim and prepare run."""
-    import lcb
-    from lib import coordinator, opencode
-
-    clock = clock or Clock()
-    out = io.StringIO()
-    with mock.patch.object(coordinator, "time", clock), mock.patch.object(opencode, "time", clock), \
-            mock.patch.dict(os.environ, env or {}), contextlib.redirect_stdout(out):
-        code = lcb.main(["--repo", str(repo), "run", "drive", *args])
-    return code, json.loads(out.getvalue())
 
 
 # `project init` with git but no bubblewrap on lcb's binary search path: it records the baseline (and its base ref)

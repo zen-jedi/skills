@@ -1,4 +1,4 @@
-"""P6.U1: the profile denies lcb's refs; `run start` and `run resume` leave the sandbox. See docs/specs/phase-6.md.
+"""P6.U1: the profile denies lcb's refs. See docs/specs/phase-6.md.
 
 The namespace cases imitate the Linux sandbox: every path the profile denies is bound read-only over itself and the
 rest of the git dir stays writable. They skip, with a reason, only where `unshare -rm` cannot run.
@@ -6,6 +6,7 @@ rest of the git dir stays writable. They skip, with a reason, only where `unshar
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -17,14 +18,15 @@ import p6_helpers as h
 import pytest
 
 import lcb
-from lib import build, coordinator
+from lib import build, coordinator, run
 from lib import project as project_lib
+from lib.git_ops import LcbError
 
 REF_DIRS = ("refs/worktree", "refs/worktree/lcb-runs", "refs/worktree/lcb-project")
 
 
 def _protected(tmp_path: Path) -> tuple[Path, dict]:
-    """A repository with the merged profile, a started run and the project base ref, all written from the host."""
+    """A repository with the merged profile, a started journal and the project base ref, all written from the host."""
     repo = h.make_repo(tmp_path, with_policy=h.policy())
     rc, out = h.profile(repo)
     assert rc == 0, out
@@ -81,16 +83,16 @@ def test_sandboxed_git_cannot_move_the_journal_or_the_project_base(tmp_path: Pat
     assert h.rev(repo, "refs/heads/agent") and h.rev(repo, "refs/worktree/agent")
 
 
-def test_run_resume_moves_the_journal_only_from_the_host(tmp_path: Path) -> None:
+def test_the_journal_moves_only_from_the_host(tmp_path: Path) -> None:
     h.needs_namespaces(tmp_path)
     repo, out = _protected(tmp_path)
     before = h.rev(repo, h.JOURNAL)
 
-    rc, res = h.lcb_in_sandbox(repo, out, "run", "resume", "--worker", "w1")
+    rc, res = h.lcb_in_sandbox(repo, out, "claim", lcb_py=h.JOURNAL_CLI)
     assert rc == 3 and res.get("ok") is False, res  # U3 pins the code
     assert h.rev(repo, h.JOURNAL) == before
 
-    rc, res = h.lcb(repo, "run", "resume", "--worker", "w1")
+    rc, res = h.journal(repo, "claim")
     assert rc == 0 and res["event"] == "claimed", res
     after = h.rev(repo, h.JOURNAL)
     assert after and after != before
@@ -98,35 +100,13 @@ def test_run_resume_moves_the_journal_only_from_the_host(tmp_path: Path) -> None
     assert stat.S_ISREG(loose.lstat().st_mode), "lcb writes the journal as a loose ref"
     assert loose.read_text(encoding="utf-8").strip() == after
     state = json.loads(h.git(repo, "show", f"{after}:state.json").stdout)
-    assert state["claim"]["worker"] == "w1" and state["claim"]["token"] == res["run"]["claim"]["token"]
-
-
-def test_run_drive_in_the_sandbox_stops_before_it_claims_or_contacts_the_server(tmp_path: Path) -> None:
-    """`run drive` is not excluded: it runs `verify`, so the plan's commands. A fresh unclaimed run stops at its
-    first journal write (F13)."""
-    h.needs_namespaces(tmp_path)
-    repo = h.make_repo(tmp_path, with_policy=h.review_policy())
-    rc, out = h.profile(repo)
-    assert rc == 0, out
-    with h.FakeOpenCode().running() as host:
-        plan = h.review_plan(tmp_path / "review.json", host.url)
-        rc, started = h.lcb(repo, "run", "start", "--plan", str(plan))
-        assert rc == 0 and started["event"] == "started", started
-        before = h.rev(repo, h.JOURNAL)
-
-        env = {**h.clean_env(repo.parent / "home"), "OPENCODE_SERVER_PASSWORD": "never-sent"}
-        rc, res = h.lcb_in_sandbox(repo, out, "run", "drive", "--wait-seconds", "120", env=env)  # stops at once
-        assert rc == 3 and res.get("ok") is False, res  # U3 pins the code
-        assert host.requests == [], "nothing was sent to the host"
-    assert h.rev(repo, h.JOURNAL) == before
-    state = json.loads(h.git(repo, "show", f"{before}:state.json").stdout)
-    assert state["claim"] is None, "nothing was claimed or prepared"
+    assert state["claim"]["task"] == "first" and state["claim"]["token"] == res["run"]["claim"]["token"]
 
 
 # The profile, without a namespace.
 
 
-def test_profile_lets_the_journal_writers_out_and_denies_lcb_refs(tmp_path: Path) -> None:
+def test_profile_lets_the_scope_writers_out_and_denies_lcb_refs(tmp_path: Path) -> None:
     repo = h.make_repo(tmp_path, with_policy=h.policy())
     git_dir = h.git_dir(repo)
     assert not any(os.path.lexists(git_dir / rel) for rel in REF_DIRS), "a fresh repository has none of them"
@@ -135,7 +115,7 @@ def test_profile_lets_the_journal_writers_out_and_denies_lcb_refs(tmp_path: Path
     assert rc == 0, out
     p = h.prefix(repo)
     assert out["settings"]["sandbox"]["excludedCommands"] == [
-        f"{p} triage *", f"{p} scope *", f"{p} run start *", f"{p} run resume *"]
+        f"{p} triage *", f"{p} scope *"]
     deny = h.deny_rules(out)
     assert {"Edit(./.git/refs/worktree/lcb-runs/**)", "Edit(./.git/refs/worktree/lcb-project/**)"} <= set(deny), deny
     assert not any(rule.startswith("Edit(./.git/refs/worktree/**") or rule == "Edit(./.git/refs/**)"
@@ -219,33 +199,29 @@ def test_project_build_reads_the_base_ref_where_project_init_wrote_it(tmp_path, 
 
 
 def test_a_clone_does_not_inherit_the_project_base(tmp_path: Path) -> None:
-    """The base ref is not cloned: a hosted-build `run start` in a clone with no base of its own stops as a
-    checkout without a baseline does (`missing_project_baseline`), before any baseline check runs."""
+    """The base ref is not cloned: a build in a clone with no base of its own stops as a checkout without a baseline
+    does (`missing_project_baseline`), before any baseline check runs."""
     project, sha = h.make_project(tmp_path)
     clone = (tmp_path / "clone").resolve()
     h.git(project, "clone", "-q", str(project), str(clone))
     assert h.rev(clone, "HEAD") == sha and h.rev(clone, h.BASE) is None
-    plan = tmp_path / "build.json"
-    plan.write_text(json.dumps(build.plan(project_lib.make_contract(project_lib.GOAL, None), "http://127.0.0.1:9", 1)),
-                    encoding="utf-8")
-
-    rc, out = h.lcb(clone, "run", "start", "--plan", str(plan))
-    assert rc == 3 and out.get("code") == "missing_project_baseline", out
+    spec = build.plan(project_lib.make_contract(project_lib.GOAL, None), "http://127.0.0.1:9", 1)
+    with pytest.raises(LcbError) as exc:
+        run.transition(argparse.Namespace(repo=clone, id="default", operation="start"), spec)
+    assert (exc.value.exit_code, exc.value.code) == (3, "missing_project_baseline"), exc.value
     assert h.git(clone, "for-each-ref", "refs/worktree").stdout == ""
 
 
-# `run` and `project` refuse unsafe git config and a foreign git dir before their first other git call.
+# `project` refuses unsafe git config and a foreign git dir before their first other git call.
 
 
-@pytest.mark.parametrize("args", [["run", "status"], ["run", "resume", "--worker", "w1"],
-                                  ["run", "start", "--plan", "PLAN"], ["project", "check"],
-                                  ["project", "init", "--brief", "BRIEF"]])
-def test_run_and_project_refuse_unsafe_git_config(tmp_path: Path, args: list[str]) -> None:
+@pytest.mark.parametrize("args", [["project", "check"], ["project", "init", "--brief", "BRIEF"],
+                                  ["project", "build", "--server", "http://127.0.0.1:9"]])
+def test_project_refuses_unsafe_git_config(tmp_path: Path, args: list[str]) -> None:
     repo = h.make_repo(tmp_path, with_policy=h.policy())
     h.start_run(repo, tmp_path)
-    plan = h.run_plan_file(tmp_path / "other.json")
     h.git(repo, "config", "core.pager", "less")  # outside the allowlist
-    args = [str(plan) if a == "PLAN" else str(h.BRIEF) if a == "BRIEF" else a for a in args]
+    args = [str(h.BRIEF) if a == "BRIEF" else a for a in args]
     journal = h.rev(repo, h.JOURNAL)
 
     rc, out = h.lcb(repo, *args)
@@ -254,12 +230,12 @@ def test_run_and_project_refuse_unsafe_git_config(tmp_path: Path, args: list[str
     assert h.rev(repo, h.JOURNAL) == journal
 
 
-@pytest.mark.parametrize("args", [["run", "status"], ["run", "start", "--plan", "PLAN"], ["project", "check"]])
-def test_run_and_project_refuse_a_foreign_git_dir(tmp_path: Path, args: list[str]) -> None:
+@pytest.mark.parametrize("args", [["project", "check"],
+                                  ["project", "build", "--server", "http://127.0.0.1:9"]])
+def test_project_refuses_a_foreign_git_dir(tmp_path: Path, args: list[str]) -> None:
     repo = h.make_repo(tmp_path, with_policy=h.policy())
     plain = tmp_path / "plain"
     h.git(repo, "worktree", "add", "-q", "-b", "plain", str(plain))  # lcb refuses every linked worktree
-    args = [str(h.run_plan_file(tmp_path / "plan.json")) if a == "PLAN" else a for a in args]
 
     rc, out = h.lcb(plain.resolve(), *args)
     assert rc == 3 and out.get("code") == "foreign_git_dir", out
@@ -277,8 +253,8 @@ def _paragraphs(text: str) -> list[str]:
 def test_the_docs_describe_the_new_boundary() -> None:
     adapter = (h.LCB_ROOT / "adapters" / "claude" / "README.md").read_text(encoding="utf-8")
     paragraphs = _paragraphs(adapter)
-    for needle in ("`run start`", "`run resume`", "`run status`", "refs/worktree/lcb-runs", "refs/worktree/lcb-project",
-                   "four `excludedCommands`"):
+    for needle in ("refs/worktree/lcb-runs", "refs/worktree/lcb-project",
+                   "the `excludedCommands` for `triage` and `scope`"):
         assert needle in adapter, needle
 
     def said(*terms: str, any_of: tuple[str, ...] = ()) -> bool:
@@ -287,7 +263,6 @@ def test_the_docs_describe_the_new_boundary() -> None:
     flat = " ".join(adapter.split())
     for sentence in (
         "A manual `verify` through Claude's Bash tool runs under the profile.",
-        "The verifier of a host-side `run drive` runs on the host, not in the sandbox.",
         "A passing receipt does not by itself show where the command ran or how it was isolated.",
     ):
         assert sentence in flat, f"the README states, verbatim: {sentence}"

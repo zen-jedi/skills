@@ -1,67 +1,24 @@
-"""P6.U4: `run drive` re-checks what it reads back. See docs/specs/phase-6.md.
-
-Loopback networking only: phase 5's fake OpenCode server (`p6_helpers.FakeOpenCode`), no live server or model.
-"""
+"""P6.U4: lcb checks the server address and the reply bytes it reads back. See docs/specs/phase-6.md."""
 
 from __future__ import annotations
 
-import base64
 import hashlib
-import http.client
 import json
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
 import p6_helpers as h
 import pytest
 
-from lib import coordinator, opencode
+from lib import opencode
 from lib.git_ops import LcbError
 
 PASSWORD = "p6-secret-password"
 ANSWER = [h.PY, "-c", "import sys; assert sys.stdin.read() == '73'"]
 
 
-def _drive(repo: Path, *args: str, clock: h.Clock | None = None) -> tuple[int, dict[str, Any]]:
-    """`run drive` with the password set, under a controlled clock (`p6_helpers.drive`): no wall-clock budget."""
-    return h.drive(repo, *args, clock=clock, env={"OPENCODE_SERVER_PASSWORD": PASSWORD})
-
-
-def _review(tmp_path: Path, server: str, **kwargs: Any) -> Path:
-    repo = h.make_repo(tmp_path, with_policy=h.review_policy())
-    rc, out = h.lcb(repo, "run", "start", "--plan", str(h.review_plan(tmp_path / "review.json", server, **kwargs)))
-    assert rc == 0 and out["event"] == "started", out
-    return repo
-
-
-def _set_server(server: str):
-    def change(state: dict[str, Any]) -> None:
-        state["plan"]["opencode"]["server"] = server
-    return change
-
-
 # The server address read back from the journal.
-
-
-@pytest.mark.parametrize("bad", ["http://127.0.0.2:{port}", "http://127.0.0.1:{port}/api",
-                                 "http://user@127.0.0.1:{port}", "https://127.0.0.1:{port}",
-                                 "http://127.0.0.1:{port}?x=1"])
-def test_a_rewritten_server_address_stops_the_drive_before_any_request(tmp_path: Path, bad: str) -> None:
-    bind = "127.0.0.2" if "127.0.0.2" in bad else "127.0.0.1"
-    with h.FakeOpenCode(bind=bind).running() as host:
-        repo = _review(tmp_path, "http://127.0.0.1:9")
-        server = bad.format(port=host.port)
-        h.rewrite_journal(repo, h.JOURNAL, _set_server(server))
-        rc, out = _drive(repo, "--wait-seconds", "5")
-        assert rc == 3 and out.get("code") == "run_changed", out
-        assert host.requests == [], "no connection, so no Authorization header and no password"
-    assert PASSWORD not in json.dumps(out)
-    state = json.loads(h.git(repo, "show", f"{h.rev(repo, h.JOURNAL)}:state.json").stdout)
-    assert state["plan"]["opencode"]["server"] == server
-    assert all(a.get("status") != "blocked" for a in (state["claim"] or {}).get("attempts", [])), \
-        "an LcbError, not a HostError that blocks the attempt"
 
 
 @pytest.mark.parametrize("bad", ["http://127.0.0.2:8080", "http://127.0.0.1:8080/api", "http://user@127.0.0.1:8080",
@@ -94,43 +51,6 @@ def test_every_request_checks_the_address_before_the_transport(monkeypatch, bad:
             host.submit(attempt)
     assert exc.value.code == "run_changed" and exc.value.exit_code == 3, exc.value
     assert connections == [] and encoded == [], "no transport call, no credentials"
-
-
-def test_a_saved_attempt_is_revalidated_after_a_restart(tmp_path: Path) -> None:
-    with h.FakeOpenCode().running() as host:
-        host.options["pending"] = True
-        repo = _review(tmp_path, host.url)
-        rc, out = _drive(repo, "--wait-seconds", "2")
-        assert rc == 4 and out["reason"] == "wait_timeout", out
-        attempt = out["run"]["claim"]["attempts"][0]
-        seen = len(host.requests)
-        assert seen and all(auth == "Basic " + base64.b64encode(f"opencode:{PASSWORD}".encode()).decode()
-                            for _m, _p, auth in host.requests)
-
-        h.rewrite_journal(repo, h.JOURNAL, _set_server(f"http://user@127.0.0.1:{host.port}"))
-        rc, out = _drive(repo, "--wait-seconds", "5")
-        assert rc == 3 and out.get("code") == "run_changed", out
-        assert len(host.requests) == seen, "the pending attempt is not dispatched to the rewritten address"
-    state = json.loads(h.git(repo, "show", f"{h.rev(repo, h.JOURNAL)}:state.json").stdout)
-    assert state["claim"]["attempts"] == [attempt], "the attempt stays as it was"
-
-
-def test_a_valid_server_still_recovers_a_pending_attempt_with_the_same_ids(tmp_path: Path) -> None:
-    """The `/api/session` calls and message ids are unchanged (phase 5 keeps the lost-ack and redelivery cases)."""
-    with h.FakeOpenCode().running() as host:
-        host.options["pending"] = True
-        repo = _review(tmp_path, host.url)
-        rc, out = _drive(repo, "--wait-seconds", "2")
-        assert rc == 4, out
-        attempt = out["run"]["claim"]["attempts"][0]
-        host.options["pending"] = False
-        rc, out = _drive(repo)
-        assert rc == 0 and out["status"] == "accepted", out
-    proof = out["run"]["completed"]["only"]["attempts"]
-    assert [(a["session"], a["message"]) for a in proof] == [(attempt["session"], attempt["message"])]
-    assert host.options["prompt_posts"] == 1
-    assert {path for _m, path, _a in host.requests if _m == "POST"} == {
-        "/api/session", f"/api/session/{attempt['session']}/prompt"}
 
 
 # `verify --reply-stdin`.
@@ -169,120 +89,3 @@ def test_verify_passes_valid_utf8_with_crlf_unchanged(tmp_path: Path) -> None:
     receipt = json.loads((repo / ".lcb" / "verify_receipt.json").read_text(encoding="utf-8"))
     assert receipt["passed"] is True and receipt["stdin_sha256"] == hashlib.sha256(b"73\r\n").hexdigest()
     assert marker.exists()
-
-
-def test_a_well_formed_reply_that_fails_its_verifier_stays_reply_rejected(tmp_path: Path) -> None:
-    with h.FakeOpenCode().running() as host:
-        host.options["answer"] = "74"
-        repo = _review(tmp_path, host.url)
-        rc, out = _drive(repo, "--wait-seconds", "20")
-    assert rc == 4 and out["reason"] == "reply_rejected", out
-    last = out["run"]["claim"]["attempts"][-1]
-    assert last["status"] == "rejected" and last["text"] == "74", last
-
-
-# The coordinator's reading of `lcb verify`'s output.
-
-
-class _Sys:
-    """`sys` for `coordinator` only, with `executable` pointing at a stand-in for the `lcb verify` subprocess."""
-
-    def __init__(self, executable: Path) -> None:
-        self.executable = str(executable)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(sys, name)
-
-
-def _drive_with_verifier(tmp_path: Path, monkeypatch, capsys,
-                         script: str) -> tuple[int, dict[str, Any], h.FakeOpenCode]:
-    fake = tmp_path / "fake-verify"
-    fake.write_text("#!/bin/sh\ncat >/dev/null\n" + script, encoding="utf-8")
-    fake.chmod(0o755)
-    host = h.FakeOpenCode()
-    with host.running():
-        repo = _review(tmp_path, host.url)
-        monkeypatch.setattr(coordinator, "sys", _Sys(fake))
-        code, out = _drive(repo, "--wait-seconds", "20")
-    return code, out, host
-
-
-@pytest.mark.parametrize("exit_code", [0, 1])
-@pytest.mark.parametrize("stdout", ["not json", "", "[1, 2]", '"passed"', "null"],
-                         ids=["malformed", "empty", "array", "string", "null"])
-def test_verify_output_that_is_not_a_json_object_blocks_the_attempt(tmp_path, monkeypatch, capsys, stdout,
-                                                                    exit_code) -> None:
-    script = (f"printf %s {json.dumps(stdout)}\n" if stdout else "") + f"exit {exit_code}\n"
-    code, out, host = _drive_with_verifier(tmp_path, monkeypatch, capsys, script)
-    assert code == 4 and out["status"] == "waiting_for_input" and out["reason"] == "verification_blocked", out
-    attempt = out["run"]["claim"]["attempts"][-1]
-    sid = attempt["session"]
-    assert attempt["status"] == "blocked" and attempt["reason"] == "verification_blocked", attempt
-    assert attempt["text"] == "73" and attempt["reply_id"] == f"msg_answer_{sid}", "the saved reply is kept"
-    assert host.options["prompt_posts"] == 1
-
-
-def test_a_verifier_killed_by_a_signal_stays_verifier_interrupted(tmp_path, monkeypatch, capsys) -> None:
-    code, out, _host = _drive_with_verifier(tmp_path, monkeypatch, capsys, "kill -9 $$\n")
-    assert code == 4 and out["code"] == "verifier_interrupted", out
-
-
-# Transport timeouts.
-
-
-def test_a_transport_timeout_is_retried_within_the_budget_as_wait_timeout(tmp_path, monkeypatch) -> None:
-    clock = h.Clock()
-    calls: list[float] = []
-
-    def timed_out(self: http.client.HTTPConnection, *args: Any, **kwargs: Any) -> None:
-        calls.append(clock.now)
-        clock.now += 1.0  # the socket waited one second for an answer that never came
-        raise TimeoutError("timed out")
-
-    host = h.FakeOpenCode()
-    with host.running():
-        repo = _review(tmp_path, host.url)
-        with monkeypatch.context() as patched:
-            patched.setattr(http.client.HTTPConnection, "request", timed_out)
-            code, out = _drive(repo, "--wait-seconds", "10", clock=clock)
-        assert code == 4 and out["status"] == "running" and out["reason"] == "wait_timeout", out
-        assert len(calls) >= 3 and calls == sorted(calls), "a timeout is transient: retried while the budget lasts"
-        assert calls[-1] < 1010.0, "and only within the budget"
-        attempt = out["run"]["claim"]["attempts"][0]
-        assert attempt["status"] == "pending" and attempt["last_wait"] == "wait_timeout", attempt
-        rc, status = h.lcb(repo, "run", "status")
-        assert status["run"]["claim"]["attempts"] == [attempt], "the same pending session and message"
-        assert host.requests == []
-
-        rc, final = _drive(repo, "--wait-seconds", "30")
-    assert rc == 0 and final["status"] == "accepted", final
-    done = final["run"]["completed"]["only"]["attempts"]
-    assert [(a["session"], a["message"]) for a in done] == [(attempt["session"], attempt["message"])]
-    assert host.options["prompt_posts"] == 1
-
-
-def test_a_listener_that_never_answers_times_out_as_wait_timeout(tmp_path: Path) -> None:
-    """A real socket timeout: the fake server holds every GET. Under the controlled clock the drive starts with its
-    whole budget left whatever the load, so its own GET reaches the listener; the socket gives up after the
-    remaining budget in real seconds (one, then half a second)."""
-    host = h.FakeOpenCode()
-    with host.running():
-        host.options["pending"] = True
-        repo = _review(tmp_path, host.url)
-        code, out = _drive(repo, "--wait-seconds", "3")
-        assert code == 4 and out["reason"] == "wait_timeout", out
-        attempt = out["run"]["claim"]["attempts"][0]
-        assert attempt["status"] == "pending", attempt
-
-        host.stall.set()
-        code, out = _drive(repo, "--wait-seconds", "1")
-        assert host.stalled.is_set(), "this drive's own request reached the listener and timed out there"
-        assert code == 4 and out["status"] == "running" and out["reason"] == "wait_timeout", out
-        assert out["run"]["claim"]["attempts"] == [{**attempt, "last_wait": "wait_timeout"}], out
-        host.options["pending"] = False
-        host.release()
-        code, out = _drive(repo, "--wait-seconds", "30")
-    assert code == 0 and out["status"] == "accepted", out
-    done = out["run"]["completed"]["only"]["attempts"]
-    assert [(a["session"], a["message"]) for a in done] == [(attempt["session"], attempt["message"])]
-    assert host.options["prompt_posts"] == 1

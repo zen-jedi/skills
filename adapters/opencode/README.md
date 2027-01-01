@@ -1,7 +1,7 @@
 # OpenCode Adapter (Native Plugins + Single-Source Skills)
 
 Status:
-- **Verified headless driver:** `scripts/lib/opencode.py` drives OpenCode `2.4.3` over its HTTP API (`/api/session`) for `run drive` and review waves. It ships in every bundle and does not use these plugins.
+- **Verified headless driver:** `scripts/lib/opencode.py` drives OpenCode `2.4.3` over its HTTP API (`/api/session`) for `project build`. It ships in every bundle and does not use these plugins.
 - **Live-probed 2.x plugin (`server.mjs`):** loads and enforces the guard on OpenCode **2.5.1** (the installed `@opencode/cli` nvm-global binary). Evidence (2026-12-12, isolated `$HOME`, local vLLM `glm-5.3` provider, no external network):
   - `opencode --print-logs serve` logs `loading plugin id=.../adapters/opencode entrypoint=.../adapters/opencode/server.mjs` for a packed `--target opencode` bundle configured as `"plugin": ["./adapters/opencode"]`.
   - **Benign route:** `opencode run --model abi-local/glm-5.3 "Read src/app.py ..."` completed normally with the plugin active and a real scope (`.lcb/scope.json`) in place.

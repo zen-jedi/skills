@@ -274,7 +274,7 @@ def test_json_emit_keeps_raw_characters_on_a_utf8_stream() -> None:
 
 def test_the_cli_does_not_crash_on_a_strict_ascii_stdout(tmp_path: Path, run_lcb) -> None:
     """A refusal naming a non-ASCII path exits with its own code under PYTHONIOENCODING=ascii:strict
-    instead of dying mid-emit (the recorded live failure: `run status` on a checkpoint with an emoji)."""
+    instead of dying mid-emit (the recorded live failure: a run checkpoint with an emoji)."""
     missing = tmp_path / "résumé"
     res = run_lcb("--repo", str(missing), "scope", "show", env={"PYTHONIOENCODING": "ascii:strict"})
     assert res.returncode == EXIT_CLI_ERROR, (res.returncode, res.stdout, res.stderr)

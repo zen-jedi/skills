@@ -98,25 +98,20 @@ class OpenCode:
                 *({"action": tool, "resource": "*", "effect": "allow"} for tool in ("read", "glob", "grep")),
             ],
         }
-        if attempt.get("packet_only"):
-            spec["permissions"] = [{"action": "*", "resource": "*", "effect": "deny"}]
-            if attempt.get("packet_variant"):
-                spec["model"] = {**MODEL, "variant": attempt["packet_variant"]}
         info = self.request("POST", "", spec)
         if (
             info.get("id") != sid
             or info.get("location") != spec["location"]
             or info.get("agent") != "plan"
             or info.get("permissions") != spec["permissions"]
-            or not self.right_model(info, attempt)
+            or not self.right_model(info)
         ):
             raise HostError("opencode_session_mismatch")
 
     @staticmethod
-    def right_model(message, attempt):
+    def right_model(message):
         model = message.get("model") or {}
-        expected = {**MODEL, "variant": attempt["packet_variant"]} if attempt.get("packet_variant") else MODEL
-        return all(model.get(k) == v for k, v in expected.items())
+        return all(model.get(k) == v for k, v in MODEL.items())
 
     def submit(self, attempt):
         msg = {"id": attempt["message"], "text": attempt["prompt"]}
@@ -142,7 +137,7 @@ class OpenCode:
             data = {"reason": terminal["outcome"], "error": terminal.get("error")}
         else:
             reply = next((m for m in messages if m["type"] == "assistant"), None)
-            if not reply or not self.right_model(reply, attempt) or reply.get("finish") != "stop" or reply.get("error"):
+            if not reply or not self.right_model(reply) or reply.get("finish") != "stop" or reply.get("error"):
                 raise HostError("opencode_incomplete_reply")
             text = "".join(p["text"] for p in reply["content"] if p["type"] == "text")
             if not text.strip():

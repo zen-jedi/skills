@@ -30,19 +30,19 @@ def _step(out: dict[str, Any]) -> tuple[Any, Any, Any]:
 
 
 @pytest.mark.parametrize("place", PLACES)
-def test_a_sandboxed_run_without_a_scope_claims(tmp_path: Path, place: str) -> None:
+def test_a_sandboxed_build_without_a_scope_claims(tmp_path: Path, place: str) -> None:
     repo = _repo(tmp_path)
     h.start_run(repo, tmp_path)
-    rc, host = h.lcb(repo, "run", "status")
+    rc, host = h.journal(repo, "status")
     assert rc == 0 and _step(host) == ("running", None, {"action": "claim", "task": "first"}), host
 
-    rc, sandboxed = h.lcb_with(repo, _placeholders(repo, place), "run", "status")
+    rc, sandboxed = h.lcb_with(repo, _placeholders(repo, place), "status", lcb_py=h.JOURNAL_CLI)
     assert (rc, _step(sandboxed)) == (0, _step(host)), "a placeholder is a missing path, not a stopped scope"
 
-    rc, claimed = h.lcb_with(repo, _placeholders(repo, place), "run", "resume", "--worker", "w1")
+    rc, claimed = h.lcb_with(repo, _placeholders(repo, place), "claim", lcb_py=h.JOURNAL_CLI)
     assert rc == 0 and claimed.get("event") == "claimed", claimed
-    rc, after = h.lcb(repo, "run", "status")
-    assert after["run"]["claim"]["worker"] == "w1", after
+    rc, after = h.journal(repo, "status")
+    assert after["run"]["claim"] == claimed["run"]["claim"], after
     assert not (repo / ".lcb" / "scope.json").exists() and not (h.git_dir(repo) / "lcb").exists()
 
 
@@ -51,9 +51,9 @@ def test_a_required_scope_is_missing_not_stopped(tmp_path: Path, place: str) -> 
     repo = _repo(tmp_path)
     h.start_run(repo, tmp_path)
     required = {"LCB_REQUIRE_SCOPE": "1"}
-    rc, host = h.lcb_with(repo, [], "run", "status", extra_env=required)
+    rc, host = h.lcb_with(repo, [], "status", lcb_py=h.JOURNAL_CLI, extra_env=required)
     assert rc == 4 and host["next"] == {"action": "stop", "reason": "missing_scope"}, host
-    rc, sandboxed = h.lcb_with(repo, _placeholders(repo, place), "run", "status", extra_env=required)
+    rc, sandboxed = h.lcb_with(repo, _placeholders(repo, place), "status", lcb_py=h.JOURNAL_CLI, extra_env=required)
     assert (rc, sandboxed["next"]) == (4, host["next"]), sandboxed
 
 
@@ -72,9 +72,9 @@ def test_a_recorded_scope_with_a_placeholder_scope_file_stays_tampered(tmp_path:
     assert rc == 0 and (h.git_dir(repo) / "lcb" / "scope.json").is_file(), out
     (repo / ".lcb" / "scope.json").unlink()
 
-    rc, host = h.lcb(repo, "run", "status")
+    rc, host = h.journal(repo, "status")
     assert host["next"] == {"action": "stop", "reason": "stop_for_human"}, host
-    rc, sandboxed = h.lcb_with(repo, [repo / ".lcb" / "scope.json"], "run", "status")
+    rc, sandboxed = h.lcb_with(repo, [repo / ".lcb" / "scope.json"], "status", lcb_py=h.JOURNAL_CLI)
     assert (rc, sandboxed["next"]) == (4, host["next"]), sandboxed
     rc, guarded = h.lcb_with(repo, [repo / ".lcb" / "scope.json"], "guard", "--mode", "cli")
     assert rc == 3 and "scope_state_tampered" in h.violation_codes(guarded), guarded
@@ -86,11 +86,11 @@ def test_anything_else_at_the_record_is_still_tampering(tmp_path: Path, kind: st
     h.start_run(repo, tmp_path)
     record = h.git_dir(repo) / "lcb"
     if kind == "dev_zero":
-        run = h.lcb_with(repo, [record], "run", "status", source="/dev/zero")
+        run = h.lcb_with(repo, [record], "status", lcb_py=h.JOURNAL_CLI, source="/dev/zero")
         guard = h.lcb_with(repo, [record], "guard", "--mode", "cli", source="/dev/zero")
     else:
         record.mkdir() if kind == "empty_directory" else record.write_bytes(b"\n")
-        run = h.lcb(repo, "run", "status")
+        run = h.journal(repo, "status")
         guard = h.lcb(repo, "guard", "--mode", "cli")
     assert run[1]["next"] == {"action": "stop", "reason": "stop_for_human"}, run
     assert guard[0] == 3 and "scope_state_tampered" in h.violation_codes(guard[1]), guard
@@ -106,6 +106,6 @@ def test_an_unreadable_scope_file_without_a_record_stops_and_never_blocks(tmp_pa
         os.mkfifo(scope)
     else:
         scope.write_text("\n" if kind == "newline" else "{not json", encoding="utf-8")
-    proc = h.lcb_timeout(repo, "run", "status")
+    proc = h.lcb_timeout(repo, "status", lcb_py=h.JOURNAL_CLI)
     assert proc is not None, "reading a FIFO at .lcb/scope.json must never block"
     assert proc.returncode == 4 and '"reason":"stop_for_human"' in proc.stdout.replace(" ", ""), proc.stdout

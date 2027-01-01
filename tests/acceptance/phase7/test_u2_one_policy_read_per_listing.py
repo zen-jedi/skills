@@ -3,7 +3,7 @@
 P6.U8 made an empty single-link untracked file at an exact path lcb's profile denies a sandbox placeholder.
 To tell, `git_ops.is_sandbox_placeholder` read the policy at HEAD (`sandbox.profile_denied_paths`: `rev-parse`,
 `ls-tree`, `cat-file`) once for every such file not on Claude Code's list. A tree with many new empty files
-(`__init__.py`) made every listing, and so every `run status`, hook and `land-check`, cost three git calls per
+(`__init__.py`) made every listing, and so every journal status, hook and `land-check`, cost three git calls per
 file. Now each listing reads the policy at most once, and only when a path needs it.
 
 Counted from git's own trace (`GIT_TRACE`, which `run_git` passes through): the number of `git ls-tree ... --
@@ -57,12 +57,12 @@ def _files(repo: Path, n: int, kind: str = "empty_init") -> None:
         path.write_bytes(b"\n" if kind == "one_byte" else b"")
 
 
-def _traced(repo: Path, *args: str, stdin: str | None = None) -> tuple[int, dict[str, Any], int, int]:
+def _traced(repo: Path, *args: str, stdin: str | None = None, lcb_py: Path = h.LCB) -> tuple[int, dict[str, Any], int, int]:
     """(exit code, output, policy reads, all git calls) of one lcb process."""
     trace = repo.parent / f"git-trace-{len(list(repo.parent.glob('git-trace-*')))}"
     env = h.clean_env(repo.parent / "home")
     env["GIT_TRACE"] = str(trace)
-    proc = subprocess.run([h.PY, str(h.LCB), "--repo", str(repo), *args], cwd=repo, env=env, input=stdin,
+    proc = subprocess.run([h.PY, str(lcb_py), "--repo", str(repo), *args], cwd=repo, env=env, input=stdin,
                           capture_output=True, text=True, check=False, timeout=300)
     lines = trace.read_text(encoding="utf-8", errors="replace").splitlines() if trace.exists() else []
     calls = [line for line in lines if "trace: built-in: git " in line]
@@ -80,14 +80,14 @@ def _scoped(repo: Path) -> None:
 
 
 READERS: dict[str, tuple[str, ...]] = {
-    "run status": ("run", "status"),
+    "journal status": ("status",),
     "ground --diff": ("ground", "--diff", "HEAD"),
     "guard --mode cli": ("guard", "--mode", "cli"),
     "triage": ("triage", "--dry-run", "--targets", "src/app.py", "--verification-cmd", h.PYTEST_CMD),
 }
 # Readers whose other git calls do not grow with the number of new files (`ground` reads each changed source
 # file, `guard` and `triage` classify each changed path).
-FLAT = {"run status"}
+FLAT = {"journal status"}
 
 
 def _measure(tmp_path: Path, reader: str, n: int, *, with_policy: bool = True, kind: str = "empty_init"
@@ -99,7 +99,8 @@ def _measure(tmp_path: Path, reader: str, n: int, *, with_policy: bool = True, k
     if reader == "guard --mode cli":
         _scoped(repo)
     _files(repo, n, kind)
-    rc, _out, reads, calls = _traced(repo, *READERS[reader])
+    lcb_py = h.JOURNAL_CLI if reader == "journal status" else h.LCB
+    rc, _out, reads, calls = _traced(repo, *READERS[reader], lcb_py=lcb_py)
     return rc, reads, calls
 
 
@@ -118,14 +119,14 @@ def test_many_empty_files_cost_one_policy_read_per_listing(tmp_path: Path, reade
         assert calls1 - calls0 == READ_COST[with_policy] * (reads1 - reads0), (calls0, calls1)
 
 
-def test_fifty_empty_init_files_and_run_status(tmp_path: Path) -> None:
+def test_fifty_empty_init_files_and_the_journal_status(tmp_path: Path) -> None:
     """The case from the P6.U8 review: 50 new empty `__init__.py`. They are changes (an empty file at a path
     nobody denies), so the run stops, after one policy read."""
     repo = _repo(tmp_path)
-    rc, out, reads0, calls0 = _traced(repo, "run", "status")
+    rc, out, reads0, calls0 = _traced(repo, "status", lcb_py=h.JOURNAL_CLI)
     assert rc == 0 and out.get("next", {}).get("action") == "claim", out
     _files(repo, 50)
-    rc, out, reads, calls = _traced(repo, "run", "status")
+    rc, out, reads, calls = _traced(repo, "status", lcb_py=h.JOURNAL_CLI)
     assert rc == 4 and out.get("next") == {"action": "stop", "reason": "working_tree_changed"}, out
     assert (reads - reads0, calls - calls0) == (1, READ_COST[True]), (reads0, reads, calls0, calls)
 
@@ -156,7 +157,7 @@ def test_the_next_listing_sees_a_new_policy(tmp_path: Path) -> None:
     rc, out, _reads, _calls = _traced(repo, "ground", "--diff", "HEAD")
     assert (rc, out.get("ok"), out["diff_drift"]["changed_source_files"]) == (0, True, []), out
     h.start_run(repo, tmp_path)
-    rc, out, _reads, _calls = _traced(repo, "run", "status")
+    rc, out, _reads, _calls = _traced(repo, "status", lcb_py=h.JOURNAL_CLI)
     assert rc == 0 and out.get("next", {}).get("action") == "claim", out
 
 

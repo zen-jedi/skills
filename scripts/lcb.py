@@ -109,10 +109,9 @@ def build_parser() -> LcbArgumentParser:
     """Construct the root CLI parser and register all subsystem subparsers."""
     from lib import ground, guard, pack, prove_test, review
     from lib import project_commands as project
-    from lib import run_commands as run
 
     parser, subparsers = _root_parser()
-    for module in (triage, guard, ground, prove_test, pack, sandbox, run, review, project):
+    for module in (triage, guard, ground, prove_test, pack, sandbox, review, project):
         module.register_subparsers(subparsers)
 
     _attach_global_options(parser, is_root=True)
@@ -194,7 +193,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             sandbox.require_safe_git_config(args.repo)  # before any other git call
         if args.command in sandbox.OWN_GIT_DIR_COMMANDS and not new_project:
             sandbox.require_own_git_dir(args.repo)
-        if args.command in ("run", "project") and not new_project:
+        if args.command == "project" and not new_project:
             require_files_ref_storage(args.repo)
         if not str(getattr(args, "mode", "")).startswith("hook-"):  # hook modes find their repo in guard.py
             try:

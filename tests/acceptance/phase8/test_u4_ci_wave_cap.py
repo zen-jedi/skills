@@ -3,8 +3,7 @@
 Every case runs the real CLI on a temporary repository: a base commit, then commits on a branch, then
 `guard --mode ci`, with `--base-ref <base>` unless the case is about its absence (no `--run-verify`: the cap is
 evaluated before any oracle). A wave is
-a commit with an `LCB-Wave: <token>` trailer, as `run resume` asks for it (scripts/lib/run.py:268) and
-`project build` writes it (scripts/lib/build.py:225). See docs/specs/phase-8.md.
+a commit with an `LCB-Wave: <token>` trailer, as `project build` writes it (scripts/lib/build.py). See docs/specs/phase-8.md.
 """
 
 from __future__ import annotations

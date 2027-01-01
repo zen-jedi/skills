@@ -1,6 +1,6 @@
 """P7.U5: a config read that fails is not a ref storage. See docs/specs/phase-7.md.
 
-`git_ops.require_files_ref_storage` is called in-process: on the CLI, `run`, `project` and `sandbox-profile` check
+`git_ops.require_files_ref_storage` is called in-process: on the CLI, `project` and `sandbox-profile` check
 the path (`require_own_git_dir`, `repo_root`) before it, and those answers are pinned here unchanged.
 """
 
@@ -134,18 +134,16 @@ def _snapshot(repo: Path) -> tuple[list[str], str]:
     return files, refs
 
 
-COMMANDS = [("run", "status"), ("run", "start", "--plan", "{plan}"), ("project", "check"),
-            ("sandbox-profile", "--harness", "claude")]
+COMMANDS = [("project", "check"), ("sandbox-profile", "--harness", "claude")]
 
 
 @pytest.mark.parametrize("kind", ["files", "reftable"])
 @pytest.mark.parametrize("command", COMMANDS, ids=lambda c: " ".join(c[:2]))
 def test_cli_names_a_missing_repo_path_and_changes_nothing(tmp_path: Path, kind: str, command: tuple[str, ...]) -> None:
     repo = _files_repo(tmp_path) if kind == "files" else _reftable_repo(tmp_path)
-    plan = h.run_plan_file(tmp_path / "plan.json")
     before = _snapshot(repo)
     missing = repo / "missing"
-    rc, out = _cli(missing, *(arg.format(plan=plan) for arg in command), home=tmp_path / "home")
+    rc, out = _cli(missing, *command, home=tmp_path / "home")
     assert (rc, out) == (2, {"ok": False, "error": f"Repository path does not exist: {missing}",
                              "code": "invalid_repo_path", "exit_code": 2, "details": {"path": str(missing)}}), out
     assert _snapshot(repo) == before and not missing.exists()
@@ -155,9 +153,8 @@ def test_cli_names_a_missing_repo_path_and_changes_nothing(tmp_path: Path, kind:
 def test_cli_refuses_an_existing_subdirectory_of_a_reftable_repository(tmp_path: Path,
                                                                       command: tuple[str, ...]) -> None:
     repo = _reftable_repo(tmp_path)
-    plan = h.run_plan_file(tmp_path / "plan.json")
     before = _snapshot(repo)
-    rc, out = _cli(repo / "sub", *(arg.format(plan=plan) for arg in command), home=tmp_path / "home")
+    rc, out = _cli(repo / "sub", *command, home=tmp_path / "home")
     assert (rc, out["code"], out["details"]) == (3, "unsupported_ref_storage", {"ref_storage": "reftable"}), out
     assert _snapshot(repo) == before
 

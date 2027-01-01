@@ -490,7 +490,7 @@ def _runner_signals(pgid: list[int], pending: list[int],
     """While a runner is running, forward SIGTERM/SIGHUP to its process group.
 
     The runner leads its own session (debt-w6), so a supervisor that signals lcb's process group (GNU
-    timeout, driver_adapters' worker kills, a closing terminal's SIGHUP) no longer reaches it: these
+    timeout, a closing terminal's SIGHUP) no longer reaches it: these
     handlers kill the runner's group and then re-raise the signal under its previous disposition, so lcb
     still ends with the conventional status instead of leaving the runner behind. SIGINT already raises
     KeyboardInterrupt, whose unwind runs the group kill in `_run_in`'s finally. Three windows:

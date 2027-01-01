@@ -19,7 +19,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from . import host_hooks, host_verify, isolation
+from . import host_hooks
 from .approval import approved_targets, request_for_id, scope_request_id, verify_approval
 from .ci_guard import (
     _PYTEST_ENV_OVERRIDES,
@@ -707,13 +707,8 @@ def _handle_scope_release(args: argparse.Namespace) -> int:
 
 def run_verification(
     root: Path, cmd_list: list[str], *, reply: str | None = None, allow_tree_mutation: bool = False,
-    isolated: bool = False,
 ) -> tuple[dict[str, Any], bool]:
-    """Run `cmd_list` as `verify` does and return its receipt and whether it is an empty oracle; write nothing.
-
-    `isolated` is `run resume`'s own verification (P8.U2, `host_verify`): the run is in its namespace and pytest
-    writes its JUnit report into a file with no name; lcb's own `review check` is re-read and then replayed
-    privately in a namespace (`host_verify.replay_review_check`, P10.U6 — re-read, never trusted alone)."""
+    """Run `cmd_list` as `verify` does and return its receipt and whether it is an empty oracle; write nothing."""
     # The policy comes from git: the active scope's base_ref, else HEAD (unreadable scope -> HEAD).
     active_scope = read_active_scope(root)
     ref = policy_ref(active_scope or None)
@@ -743,20 +738,14 @@ def run_verification(
     is_pytest = is_pytest_command(cmd_list)
     tests_executed, report_error, executed_files, executed_ids = None, None, None, None
     # Every runner gets a fresh bytecode directory outside the tree; only pytest also gets a report directory.
-    caches = nullcontext(host_verify.NS_PYCACHE) if isolated else _fresh_pycache(root, run_env)
-    reports = (host_verify.unlinked_report() if isolated else fresh_report_path(root)) if is_pytest else nullcontext()
-    replay: argparse.Namespace | None = None  # lcb's own `review check`: re-read, then replayed in a namespace
-    with caches as pycache, reports as report:
+    reports = fresh_report_path(root) if is_pytest else nullcontext()
+    with _fresh_pycache(root, run_env) as pycache, reports as report:
         run_argv = _pycache_argv(
             with_pytest_flags(cmd_list, verify_report_args(report, root)) if report is not None else cmd_list,
             pycache,
         )
-        launch: dict[str, Any] = {"env": run_env, "input": reply}
-        if isolated:
-            run_argv, launch, replay = host_verify.prepare_isolated(root, cmd_list, run_argv, run_env, reply, report)
         try:
-            run = isolation.run_bwrap if isolated else subprocess.run
-            proc = host_verify.replay_review_check(root, replay) if replay is not None else run(
+            proc = subprocess.run(
                 run_argv,
                 cwd=str(root), shell=False,
                 capture_output=True,
@@ -764,7 +753,8 @@ def run_verification(
                 encoding="utf-8",
                 errors="replace",
                 check=False,
-                **launch,
+                env=run_env,
+                input=reply,
             )
         except FileNotFoundError as exc:
             raise LcbError(

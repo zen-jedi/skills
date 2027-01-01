@@ -199,13 +199,11 @@ def test_structured_gap_cannot_become_a_finding():
     assert "needs an oracle" in result["gaps"][0]
 
 
-def test_requested_variant_must_match_session_and_assistant():
+def test_the_model_must_match_session_and_assistant():
     from lib.opencode import MODEL, OpenCode
 
-    variant = {"packet_variant": "packet-low"}
-    assert OpenCode.right_model({"model": dict(MODEL, variant="packet-low")}, variant)
-    assert not OpenCode.right_model({"model": dict(MODEL, variant="default")}, variant)
-    assert OpenCode.right_model({"model": dict(MODEL, variant="default")}, {})
+    assert not OpenCode.right_model({"model": dict(MODEL, id="other")})
+    assert OpenCode.right_model({"model": dict(MODEL, variant="default")})
 
 
 def test_ballot_ids_are_global_and_an_unknown_id_stays_unresolved():

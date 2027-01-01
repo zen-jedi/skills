@@ -336,7 +336,7 @@ def test_prove_test_is_a_documented_subcommand_without_touching_the_lcb_module_l
     assert "prove-test" in _help_subcommands()
     source = (ROOT / "scripts" / "lcb.py").read_text(encoding="utf-8")
     assert (
-        "for module in (triage, guard, ground, prove_test, pack, sandbox, run, review, project):\n"
+        "for module in (triage, guard, ground, prove_test, pack, sandbox, review, project):\n"
         "        module.register_subparsers(subparsers)"
     ) in source
     assert "prove-test" not in source

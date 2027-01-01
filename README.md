@@ -152,7 +152,7 @@ Invalid inputs return the normal CLI error without a partial report.
   claims those waves own. A change to source, decisions, assumptions, profile, version
   or entrypoint conservatively affects every wave. Undeclared runtime edges are unknown.
 - `checks` maps each affected wave still present in the new spec to its claim IDs
-  and manual test selector in slice order. These are inspection hints. Always run
+  and test selector in wave order. These are inspection hints. Always run
   the full required checks and obtain fresh approval before building.
 - `stale_evidence` lists evidence categories bound to the old spec ID, including alignment
   when used. Even a whitespace-only edit changes that ID. Equal IDs say nothing about
@@ -193,87 +193,18 @@ may affect any claim. Invalid input, missing approval and failed execution retur
 nonzero. No outcome issues a receipt or permits reuse. Run the full `project check`
 and `project accept` for acceptance.
 
-### Resume a verified wave
-
-`run start` takes a JSON plan. Keep the plan outside the checkout or commit it before claiming work. The example uses an existing project test.
-
-```json
-{
-  "goal": "Deliver the importer and its CLI",
-  "mode": "build",
-  "budget": 2,
-  "tasks": [
-    {"id": "importer", "verify": ["python3", "-m", "pytest", "tests/test_importer.py"]},
-    {"id": "cli", "depends_on": ["importer"], "verify": ["python3", "-m", "pytest", "tests/test_cli.py"]}
-  ]
-}
-```
-
-```sh
-python3 scripts/lcb.py run start --plan ../plan.json
-python3 scripts/lcb.py run resume --worker alice
-python3 scripts/lcb.py run status
-```
-
-Only the caller receiving `event=claimed` starts new work. Its response contains the task, a token and the exact `LCB-Wave` trailer. Retain the same worker name across restarts. Finish the wave on the run's branch as a single direct descendant of the previous wave and include the trailer in its commit message. For an unborn build this is the root commit. Normal repository commit and policy checks apply.
-
-```sh
-wave_token=$(python3 scripts/lcb.py run status | python3 -c 'import json, sys; print(json.load(sys.stdin)["run"]["claim"]["token"])')
-git commit -m "Implement importer" -m "LCB-Wave: $wave_token"
-python3 scripts/lcb.py run resume
-python3 scripts/lcb.py verify -- python3 -m pytest tests/test_importer.py
-python3 scripts/lcb.py run resume --token "$wave_token"
-```
-
-After the commit, `resume` asks for verification of that SHA or integrates an already verified result. Integration advances the run's private checkpoint. A redelivered token returns `already_integrated`, including after another worker claims the next task. A competing writer that loses the Git ref comparison receives `run_changed` (exit 3) and can retry. An unrelated commit, branch or committed policy change stops progress (exit 4) with the original claim intact.
-
-Use `mode: review` to verify tasks on a fixed commit without producing a wave commit. Each claim consumes one budget unit and needs a fresh local receipt for its own command. `budget` defaults to the task count. The `completed` field means the listed waves were verified on their recorded commits. `stale_evidence` lists historical proofs that do not describe the current HEAD and working tree.
-
-Every `run` command prints a `status`, derived from `next` and the state each time and never stored in the checkpoint:
-
-- `running`: the next step is `claim`, `commit`, `verify`, `integrate`, `wait`, or a hosted review's `prepare` or `dispatch`.
-- `waiting_for_input`: a stop (exit 4) requiring input, such as `head_diverged`, `working_tree_changed`, `policy_changed` or `guard_blocked`. Fix what `reason` names, and the next `resume` continues from the same checkpoint.
-- `partial`: the budget is spent or a reply fails verification, with tasks left after at least one task was integrated (exit 4).
-- `failed`: the budget is spent or a reply fails verification before any task was integrated, for example `budget: 0` (exit 4).
-- `accepted`: every planned task is integrated with a matching receipt and the checkout still matches the integrated tip. If that stops holding, the same run reports `waiting_for_input`. This is the run's own bookkeeping, not an acceptance; CI remains the check that counts.
-
-The checkpoint under `refs/worktree/lcb-runs/<id>` belongs to this worktree. Each publication records the normalized plan, policy version, owner, remaining claims and evidence in a single Git journal commit. Its first parent pins the integrated source revision once one exists. The target branch and other worktrees keep their own refs and indexes. Use `--id NAME` on all three commands for a separate run. [Run and plan schema](schemas/run.schema.json)
-
-### Drive a review with OpenCode
-
-On Linux, start OpenCode 2.4.3 with `opencode serve --hostname 127.0.0.1 --port 4096`. Configure its `vllm/glm-5.3` model and supply the server password to LCB in `OPENCODE_SERVER_PASSWORD`. For a `review` plan, add `"opencode": {"server": "http://127.0.0.1:4096", "max_attempts": 2}` and a `prompt` to each task. The task's `verify` argv receives the model's final text on stdin and must check it against the project's expected behavior. Use an independently repeatable verifier. The session uses the plan agent with read, glob and grep permissions.
-
-```sh
-python3 scripts/lcb.py --repo "$project" run start --id review --plan "$plan"
-python3 scripts/lcb.py --repo "$project" run drive --id review --wait-seconds 120
-python3 scripts/lcb.py --repo "$project" run status --id review
-```
-
-Reissue the same `drive` command after a disconnect or a host wait timeout. The journal records the prompt and session/message IDs before dispatch. `run drive --wait-seconds` bounds only the wait for OpenCode: claiming, preparing, verifying and integrating always run. `--verify-seconds` (TD-28, default 900) bounds each verification the coordinator runs itself, including the second host checker; a deliberate expiry is a `verification_timeout` that cannot integrate. Recovery reads the OpenCode session and binds the accepted reply to the verification receipt by SHA-256. A terminal host failure or interruption permits a fresh session within the per-task attempt limit. A rejected reply stops the run. A reply of the form `{"status":"needs_input","question":"..."}` records the question for the owner. The drive response includes the remaining task IDs. Retain the OpenCode session store and the run's Git ref through recovery.
-
-The fault runner creates a disposable inventory repository and kills the first coordinator process. Run it for each fault with the server and password from above.
-
-```sh
-for fault in interrupt lost-reply redelivery; do
-  python3 tests/scenarios/run_opencode_delivery.py --server http://127.0.0.1:4096 --case "$fault"
-done
-```
-
-[Recorded GLM runs](tests/scenarios/results/opencode_delivery.json)
-
 ### Build the import CLI with OpenCode
 
-On Linux, point `--repo` at a new directory outside any existing checkout. The records CLI profile supplies the owner contract, starter and public test. The build records a failing cross-process import test before requesting any implementation. Use the local OpenCode server and password described above.
+On Linux, point `--repo` at a new directory outside any existing checkout. The records CLI profile supplies the owner contract, starter and public test. The build records a failing cross-process import test before requesting any implementation. Start OpenCode 2.4.3 with `opencode serve --hostname 127.0.0.1 --port 4096`, configure its `vllm/glm-5.3` model and supply the server password to LCB in `OPENCODE_SERVER_PASSWORD`. Each attempt has its own session of the plan agent with read, glob and grep permissions.
 
 ```sh
 python3 scripts/lcb.py --repo "$project" project build --server http://127.0.0.1:4096 --brief "$brief"
-python3 scripts/lcb.py --repo "$project" run status
 python3 scripts/lcb.py --repo "$project" project accept --ref HEAD --brief "$brief"
 ```
 
 Omit `--brief` for the standard reading-list contract. To specify JSON-array storage, supply a JSON file containing `{"profile":"records-cli-v1","storage_format":"json"}`. The first wave asks GLM for the store's `load` and `save` functions. LCB supplies the CLI adapter for this profile. The second wave asks for `merge(rows, text)`, which validates input and applies first-ID-wins handling. The coordinator keeps the accepted storage functions and accepts both bare Python and a single Python code block. Existing runs that submitted full files can continue with their original interface. LCB builds each candidate with a private Git index and runs the public test and owner checks on its committed snapshot in Bubblewrap. The final checks use fresh inputs and independently read the requested storage format.
 
-Repeat the same `project build` command after an interruption. Once the journal exists, `run drive` also resumes it. The journal pins the verified candidate before fast-forward and records its token when the wave is accepted. Reaching the host wait limit leaves the active attempt available for recovery. The default `--max-attempts 3` applies per wave. The final receipt is under `run.completed.validate.build_receipt.observation`. Pass it to `project accept --receipt FILE` to replay it against the same commit in a clean clone.
+Repeat the same `project build` command after an interruption. The journal under `refs/worktree/lcb-runs/<id>` belongs to this worktree ([schema](schemas/run.schema.json)). It records the prompt and session/message IDs before dispatch, so keep the OpenCode session store through recovery. It pins the verified candidate before fast-forward and records its token when the wave is accepted. `--wait-seconds` bounds only the wait for OpenCode, and reaching it leaves the active attempt available for recovery. A reply of the form `{"status":"needs_input","question":"..."}` stops the build and records the question for the owner. The default `--max-attempts 3` applies per wave. The final receipt is under `run.completed.validate.build_receipt.observation`. Pass it to `project accept --receipt FILE` to replay it against the same commit in a clean clone.
 
 The [recorded GLM runs](tests/scenarios/results/opencode_build.json) include the wave commits, session IDs, crash checkpoints and independent replay results. The live scenario takes `--case uninterrupted` or `--case recovery` and retains the generated project, its clean clone and receipts in the output directory.
 
@@ -400,7 +331,7 @@ python3 scripts/lcb.py review expand --packet packet.json --reply raw-reply.txt
 
 Packets that older releases saved can still be expanded. The experimental ballot version 6 was removed.
 
-For coordinator runs, `review expand --packet packet.json --run-result workflow.json --task audit` reads the completed answer from the saved `run drive` result. It matches the reviewed SHA, task prompt and submitted message, so a missing model echo of the packet ID is recoverable. A standalone reply must echo the ID. Use the emitted `prompt` as the coordinator task prompt. Set `opencode.packet_only` to `true` in a review plan to close additional file and tool access for that turn. The blind packet combines examples with assertions from a matching in-tree Python test module. The documentation and test observers share each replay’s existing wall-clock limit. Complete observations survive a later timeout and must recur on the second replay. The optional pytest observer uses system Python in the read-only namespace. Missing pytest, collection failures and timeouts leave gaps. The packet prioritizes confirmed defects and working observations on related APIs. The blind ballot uses one string ID per finding. A reply can accept individual public replay IDs (`P1`, etc.) or the `PUBLIC` group with selected public IDs in `omit`. It can also accept a relation (`R`) or a working boundary example (`W`) by the full ID printed for that claim. An unknown ID leaves a gap. Existing saved packets retain their original reply format. Omitted evidence is counted in the coverage gaps.
+`review expand --packet packet.json --run-result workflow.json --task audit` reads the completed answer from a result that the `run drive` command of an earlier version saved. It matches the reviewed SHA, task prompt and submitted message, so a missing model echo of the packet ID is recoverable. A standalone reply must echo the ID. The blind packet combines examples with assertions from a matching in-tree Python test module. The documentation and test observers share each replay’s existing wall-clock limit. Complete observations survive a later timeout and must recur on the second replay. The optional pytest observer uses system Python in the read-only namespace. Missing pytest, collection failures and timeouts leave gaps. The packet prioritizes confirmed defects and working observations on related APIs. The blind ballot uses one string ID per finding. A reply can accept individual public replay IDs (`P1`, etc.) or the `PUBLIC` group with selected public IDs in `omit`. It can also accept a relation (`R`) or a working boundary example (`W`) by the full ID printed for that claim. An unknown ID leaves a gap. Existing saved packets retain their original reply format. Omitted evidence is counted in the coverage gaps.
 
 For named review, add `--cases public-brief.json` with an array of objects containing `id`, `component` (path and function joined with `::`) and `contract`. Expansion checks the packet digest and resolves submitted votes to the original case IDs and source lines. The returned `sha` and `text` envelope can be passed to `review report --response` for independent named-case verification.
 
@@ -409,5 +340,3 @@ The `review expand` result for a blind envelope also carries the packet's `cover
 A blind packet includes small input variations for implicated public functions. The observer derives its seeds from calls in public examples and tests at the reviewed SHA. It replays small numbers, strings, collections and graph shapes within the existing module budget. The ballot prioritizes explicit public examples and documented graph or callback contracts. For graph-valued inputs it can replay a stated result on an edgeless or complete graph, compare a wrapper to the graph operation named in its documentation, and compare whole-graph and selected-edge predicates on a singleton. A documented per-item callback can be checked with a recording predicate. Where a function still lacks a passing public control, the packet includes small boundary witnesses. The prompt shows the expected and observed public mismatches and includes the documented context for boundary judgments. A supplemental finding can refer to a unique packet function by name. Unbound supplemental findings remain in the gaps while valid ballot votes retain their source locations. These samples report observed values. A reviewer must explicitly identify which values satisfy the public contract before they appear as working findings. For nested calls, a failing outer project function leaves the inner function unresolved. Transparent builtin materializers such as `list` can still expose the inner result.
 
 A blind packet can be published once using `review packet --ref SHA --seal FILE`. A later process can supply the same file and `--expect-id ID` to verify that it uses the original evidence, prompt, SHA and replay limits. Omit the seal and retain `--expect-id` to check an independent cold build. A mismatch returns an error. The packet lists selected modules without a public claim. Its envelope retains the runtime gap counters in `probe_diagnostics`.
-
-For an OpenCode server with a configured packet-specific model variant, set `opencode.packet_variant` in a `packet_only` review plan. The coordinator checks the variant on the session and the completed reply, including during recovery. Omitting it uses the existing model default.

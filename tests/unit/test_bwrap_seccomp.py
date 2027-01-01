@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import errno
-import json
 import os
 import shutil
 import struct
@@ -13,9 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import init_git_repo
-from lib import findings, guard, host_verify, isolation
-from lib.git_ops import LcbError
+from lib import findings, isolation
 
 ALLOW, DENY, KILL = 0x7FFF0000, 0x00050000 | errno.EPERM, 0x80000000
 X86, ARM, I386 = 0xC000003E, 0xC00000B7, 0x40000003
@@ -85,12 +82,8 @@ def test_a_host_that_refuses_the_filter_has_no_isolation(tmp_path: Path, monkeyp
     fake = tmp_path / "bwrap"
     fake.write_text('#!/bin/sh\n[ "$1" = --seccomp ] && { echo "bwrap: prctl(PR_SET_SECCOMP)" >&2; exit 1; }\nexit 0\n')
     fake.chmod(0o755)
-    for module in (isolation, host_verify):
-        monkeypatch.setattr(module, "system_binary", lambda name: str(fake))
+    monkeypatch.setattr(isolation, "system_binary", lambda name: str(fake))
     assert findings._namespace_works(tmp_path, 10) is False
-    with pytest.raises(LcbError) as exc:
-        host_verify._host_namespace(tmp_path, ["/usr/bin/true"], {})
-    assert exc.value.code == "isolation_unavailable"
 
 
 def _bwrap_works() -> bool:
@@ -136,11 +129,3 @@ def test_the_snapshot_reviewer_runs_under_the_filter(tmp_path: Path, monkeypatch
     monkeypatch.setattr(isolation, "seccomp_program", lambda: None)
     calls = findings._isolated(tmp_path, argv, 60)["output"]["calls"]
     assert errno.EPERM not in (calls["vsock"], calls["vsock_high_bits"])
-
-
-@live
-def test_run_resumes_own_verification_runs_under_the_filter(tmp_path: Path) -> None:
-    repo = init_git_repo(tmp_path / "repo", files={"probe.py": _PROBE})
-    receipt, _empty = guard.run_verification(repo, ["/usr/bin/python3", "probe.py"], isolated=True)
-    assert receipt["exit_code"] == 0, receipt
-    _check(json.loads(receipt["output_tail"]))

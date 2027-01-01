@@ -37,7 +37,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 ## Phase 3 (docs/specs/phase-3.md)
 
 - [x] P3.U1 Stage A: two benchmark tasks, an external judge and a recorded baseline
-- [x] P3.U2 run start/status/resume keep a crash-safe record of verified waves
+- [x] P3.U2 run start/status/resume keep a crash-safe record of verified waves (removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P3.U3 review start --ref maps one committed snapshot
 - [x] P3.U4 Findings are checked independently on an isolated copy of the snapshot
 
@@ -50,16 +50,16 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P5.U1 Records project: `project init` and `project check`
 - [x] P5.U2 Review discovery, report and `project accept`
 - [x] P5.U3 Review packets: `review packet` and `review expand`
-- [x] P5.U4 OpenCode drive and `project build`
+- [x] P5.U4 OpenCode drive and `project build` (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P5.U5 The final qualification record
 
 ## Phase 6 (docs/specs/phase-6.md)
 
-- [x] P6.U1 The profile denies lcb's refs; `run start` and `run resume` leave the sandbox
+- [x] P6.U1 The profile denies lcb's refs; `run start` and `run resume` leave the sandbox (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P6.U2 lcb trusts only refs it wrote
-- [x] P6.U3 Commands that leave the sandbox read their inputs safely and name themselves
-- [x] P6.U4 `run drive` re-checks what it reads back
-- [x] P6.U5 The drive's wait budget bounds only the wait for OpenCode
+- [x] P6.U3 Commands that leave the sandbox read their inputs safely and name themselves (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
+- [x] P6.U4 `run drive` re-checks what it reads back (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
+- [x] P6.U5 The drive's wait budget bounds only the wait for OpenCode (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P6.U6 On the host, an empty `.lcb/scope.json` with no record is no scope
 - [x] P6.U7 On the host, the sandbox's other mount points are neither a record nor a change
 - [x] P6.U8 On the host, the mount points of the paths lcb's profile denies are not changes
@@ -71,12 +71,12 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P7.U3 The Gemini hook and the OpenCode plugin let `guard` decide whether a scope is active
 - [x] P7.U4 Text that is not valid Unicode gives one JSON answer with a code
 - [x] P7.U5 A config read that fails is not a ref storage
-- [x] P7.U6 `scripts/lib/README.md` describes next commands, denied journal writes and argument files
+- [x] P7.U6 `scripts/lib/README.md` describes next commands, denied journal writes and argument files (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 
 ## Phase 8 (docs/specs/phase-8.md)
 
 - [x] P8.U1 A run checkpoint that does not match its schema is refused cleanly
-- [x] P8.U2 Integration trusts only a receipt the host produced
+- [x] P8.U2 Integration trusts only a receipt the host produced (removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P8.U3 A change that weakens an unlocked test is blocked (removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P8.U4 CI applies the non-test file cap per wave
 - [x] P8.U5 Removing a worktree waits until its sandbox mount points are gone (removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
@@ -87,7 +87,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P9.U2 Validate the agent draft and verify the owner's approval
 - [x] P9.U3 Observe the behavior of a pinned CLI
 - [x] P9.U4 Publish a signed project baseline with a positive RED for every claim
-- [x] P9.U5 Compile approved waves into an ordinary manual run
+- [x] P9.U5 Compile approved waves into an ordinary manual run (removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P9.U6 Replay release behavior against the approved base
 - [x] P9.U7 Make the guard recursion refusal contractual (removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 
@@ -98,7 +98,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P10.U3 Phase 9 CLI, approval, seed, and release hardening
 - [x] P10.U4 `weakened_tests.py` precision and pure-AST assumption footprint (`#print axioms`) (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P10.U5 Operationalize `goldfish` and driver-agnostic Statement Alignment verification (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
-- [x] P10.U6 Independent host `review check` replay and atomic review publication
+- [x] P10.U6 Independent host `review check` replay and atomic review publication (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P10.U7 Epistemic provenance on `review_packet` `extra` findings and release receipts
 
 ## Phase 11 (docs/specs/phase-11.md)
@@ -108,7 +108,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P11.U3 Brownfield test-strength proof (`lcb.py prove-test`) (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P11.U4 First-class Antigravity, Claude and headless OpenCode 2.4 conformance and an honest `pack.py`
 - [x] P11.U5 Seven orthogonal canonical skills and an honest `run_eval.py`
-- [x] P11.U6 Multi-driver worktree coordinator, stall detector, `max_open_waves`, and per-wave `readonly_paths`
+- [x] P11.U6 Multi-driver worktree coordinator, stall detector, `max_open_waves`, and per-wave `readonly_paths` (removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P11.U7 Clean-room `http-sqlite-v1` and `queue-worker-v1` profiles
 
 ## Phase 12 (docs/specs/phase-12.md)

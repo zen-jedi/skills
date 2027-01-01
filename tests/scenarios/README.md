@@ -238,7 +238,7 @@ a loopback server. No model credentials are needed. The output is a single herme
 observation. In the work directory, `repo` contains a Git commit with the queue corpus,
 recipe hashes, `journal.json` and `controls.jsonl`.
 
-An unavailable replay, a skip or incomplete evidence returns exit 3. Inspect the diagnostic
+Unavailable isolation, a skip or incomplete evidence returns exit 3. Inspect the diagnostic
 and use fresh paths for a retry. The driver preserves existing evidence.
 
 ## Optional Python call coverage

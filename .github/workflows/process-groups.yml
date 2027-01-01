@@ -6,8 +6,6 @@ on:
       - '.github/workflows/process-groups.yml'
       - 'scripts/lib/process_group.py'
       - 'scripts/lib/prove_test.py'
-      - 'scripts/lib/verify_budget.py'
-      - 'scripts/lib/driver_adapters.py'
       - 'tests/unit/test_process_portability.py'
       - 'tests/acceptance/phase11/test_u3_prove_test.py'
   push:

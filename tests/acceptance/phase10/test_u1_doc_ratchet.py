@@ -185,7 +185,7 @@ def test_support_md_reconciles_schema_and_subcommand_counts() -> None:
     assert sorted(listed_stems) == actual_schemas
 
     actual_cmds = _help_subcommands()
-    assert len(actual_cmds) >= 13, actual_cmds
+    assert len(actual_cmds) >= 12, actual_cmds
     sub_match = re.search(r"`(\d+)`\s+subcommands\s*\(([^)]+)\)", support)
     assert sub_match is not None, "SUPPORT.md missing subcommand count/list"
     assert int(sub_match.group(1)) == len(actual_cmds)
@@ -333,9 +333,9 @@ def test_negative_subcommand_discovery_empty_fails_closed(tmp_path: Path) -> Non
 
     # 1. Valid stdlib-only scripts/lcb.py whose build_parser registers subcommands opaquely (AST yields []).
     opaque_src = orig_src.replace(
-        "for module in (triage, guard, ground, prove_test, pack, sandbox, run, review, project):\n"
+        "for module in (triage, guard, ground, prove_test, pack, sandbox, review, project):\n"
         "        module.register_subparsers(subparsers)",
-        "mods = [triage, guard, ground, prove_test, pack, sandbox, run, review, project]\n"
+        "mods = [triage, guard, ground, prove_test, pack, sandbox, review, project]\n"
         "    for mod in mods:\n"
         "        getattr(mod, 'register_subparsers')(subparsers)",
         1,
@@ -463,13 +463,9 @@ def test_lib_readme_preserves_frozen_reference_and_sentence_pins(tmp_path: Path)
     rc, out = _run_lcb(ROOT, "ground", "--no-tsc", "--citations", *refs, home=tmp_path / "home")
     assert rc == 0 and out["ok"] is True and out["errors"] == [], out
     flat = " ".join(text.split())
-    # TD-28 replaced the pre-freeze "never cut short" wording: the coordinator's own verifications are
-    # bounded by `--verify-seconds` instead (the sentence P6.U5 pins verbatim).
     assert (
-        "`run drive --wait-seconds` bounds only the wait for OpenCode: claiming, preparing, verifying and "
-        "integrating always run. `--verify-seconds` (TD-28, default 900) bounds each verification the "
-        "coordinator runs itself, including the second host checker; a deliberate expiry is a "
-        "`verification_timeout` that cannot integrate."
+        "`project build --wait-seconds` bounds only the wait for OpenCode: claiming, preparing, checking and landing "
+        "always run."
     ) in flat
     # Decision 12b: stated limitations remain intact after the 5-8% trim.
     assert "Guard modes `cli`, `pre-commit`, `pre-push` and `ci` do not check." in text

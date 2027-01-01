@@ -78,7 +78,7 @@ def _step(out: dict[str, Any]) -> tuple[Any, Any, Any]:
 
 
 def _status(repo: Path) -> tuple[int, dict[str, Any]]:
-    rc, out = h.lcb(repo, "run", "status")
+    rc, out = h.journal(repo, "status")
     out.pop("_stderr", None)
     return rc, out
 
@@ -131,7 +131,7 @@ def test_run_goes_on_over_an_empty_state_dir(tmp_path: Path, mode: int) -> None:
     _state_placeholder(repo, mode)
     rc, out = _status(repo)
     assert (rc, _step(out)) == (0, CLAIM), "an empty <git-dir>/lcb is no record, not a tampered one"
-    rc, claimed = h.lcb(repo, "run", "resume", "--worker", "w1")
+    rc, claimed = h.journal(repo, "claim")
     assert rc == 0 and claimed.get("event") == "claimed", claimed
 
 
@@ -214,7 +214,7 @@ def test_anything_else_at_the_state_dir_is_still_tampering(tmp_path: Path, kind:
         os.link(path, h.git_dir(repo) / "lcb-second-name")
     else:
         os.mkfifo(path)
-    proc = h.lcb_timeout(repo, "run", "status")
+    proc = h.lcb_timeout(repo, "status", lcb_py=h.JOURNAL_CLI)
     assert proc is not None, "reading <git-dir>/lcb must never block"
     assert proc.returncode == 4 and json.loads(proc.stdout)["next"] == STOPPED, proc.stdout
     rc, out = h.lcb(repo, "guard", "--mode", "cli")
@@ -248,11 +248,9 @@ def test_run_goes_on_over_the_protected_paths(tmp_path: Path, mode: int) -> None
 def test_a_recorded_scope_and_its_receipt_stay_good(tmp_path: Path) -> None:
     """The live run with a scope written beforehand stopped with `working_tree_changed`; guard named every
     placeholder `out_of_scope` and counted it against the non-test file cap."""
-    repo = _repo(tmp_path)
+    repo = _repo(tmp_path, run=False)
     _verified(repo)
     _tree_placeholders(repo)
-    rc, out = _status(repo)
-    assert (rc, _step(out)) == (0, CLAIM), out
     for mode in ("cli", "ci"):
         rc, out = h.lcb(repo, "guard", "--mode", mode)
         assert rc == 0 and h.violation_codes(out) == set(), out
