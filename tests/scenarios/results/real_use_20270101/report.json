@@ -1,0 +1,566 @@
+{
+ "logs": {
+  "hosts": {
+   "OpenCode": {
+    "sessions": 8,
+    "calls": 324
+   },
+   "ZCode": {
+    "sessions": 2,
+    "calls": 580
+   }
+  },
+  "calls": {
+   "triage": 354,
+   "guard": 295,
+   "verify": 295,
+   "ground": 96,
+   "scope": 72,
+   "prove-test": 36,
+   "review": 29,
+   "worktree": 17,
+   "validate": 15,
+   "pack": 7,
+   "run": 6,
+   "approve": 2,
+   "goldfish": 0,
+   "sandbox-profile": 0,
+   "conformance": 0,
+   "project": 0,
+   "deploy-qualify": 0
+  },
+  "triage_stops": {
+   "stops": 35,
+   "decided_by_a_signed_approval": 0
+  },
+  "verify": {
+   "runs": 284,
+   "failures": 6,
+   "failures_the_bare_command_would_hide": 0
+  },
+  "review": {
+   "findings": 0
+  }
+ },
+ "commits": {
+  "rate": {
+   "commits": 300,
+   "no_answer": {
+    "ground": 4
+   },
+   "ground": {
+    "commits_refused": 111,
+    "real": 1,
+    "harmless_refused": 110,
+    "harmless_rate": 0.368,
+    "interval": [
+     0.315,
+     0.424
+    ],
+    "items": 25019,
+    "only_new": {
+     "commits_refused": 31,
+     "real": 1,
+     "harmless_refused": 30,
+     "interval": [
+      0.071,
+      0.14
+     ]
+    }
+   },
+   "ground: symbol_not_found": {
+    "commits_refused": 44,
+    "real": 0,
+    "harmless_refused": 44,
+    "harmless_rate": 0.147,
+    "interval": [
+     0.111,
+     0.191
+    ],
+    "items": 114,
+    "only_new": {
+     "commits_refused": 2,
+     "real": 0,
+     "harmless_refused": 2,
+     "interval": [
+      0.002,
+      0.024
+     ]
+    }
+   },
+   "ground: missing_file": {
+    "commits_refused": 111,
+    "real": 1,
+    "harmless_refused": 110,
+    "harmless_rate": 0.368,
+    "interval": [
+     0.315,
+     0.424
+    ],
+    "items": 24863,
+    "only_new": {
+     "commits_refused": 29,
+     "real": 1,
+     "harmless_refused": 28,
+     "interval": [
+      0.066,
+      0.132
+     ]
+    }
+   },
+   "weakened_test": {
+    "commits_refused": 14,
+    "real": 0,
+    "harmless_refused": 14,
+    "harmless_rate": 0.047,
+    "interval": [
+     0.028,
+     0.077
+    ],
+    "items": 391
+   },
+   "nontest_file_cap_exceeded": {
+    "commits_refused": 27,
+    "real": 0,
+    "harmless_refused": 27,
+    "harmless_rate": 0.09,
+    "interval": [
+     0.063,
+     0.128
+    ],
+    "items": 27
+   },
+   "ground: removed_or_renamed_symbol": {
+    "commits_refused": 2,
+    "real": 0,
+    "harmless_refused": 2,
+    "harmless_rate": 0.007,
+    "interval": [
+     0.002,
+     0.024
+    ],
+    "items": 4,
+    "only_new": {
+     "commits_refused": 2,
+     "real": 0,
+     "harmless_refused": 2,
+     "interval": [
+      0.002,
+      0.024
+     ]
+    }
+   },
+   "ground: missing_anchor": {
+    "commits_refused": 5,
+    "real": 0,
+    "harmless_refused": 5,
+    "harmless_rate": 0.017,
+    "interval": [
+     0.007,
+     0.038
+    ],
+    "items": 21,
+    "only_new": {
+     "commits_refused": 1,
+     "real": 0,
+     "harmless_refused": 1,
+     "interval": [
+      0.001,
+      0.019
+     ]
+    }
+   },
+   "ground: deleted_file": {
+    "commits_refused": 1,
+    "real": 0,
+    "harmless_refused": 1,
+    "harmless_rate": 0.003,
+    "interval": [
+     0.001,
+     0.019
+    ],
+    "items": 1,
+    "only_new": {
+     "commits_refused": 1,
+     "real": 0,
+     "harmless_refused": 1,
+     "interval": [
+      0.001,
+      0.019
+     ]
+    }
+   },
+   "stale_or_missing_verify_receipt": {
+    "commits_refused": 8,
+    "real": 0,
+    "harmless_refused": 8,
+    "harmless_rate": 0.027,
+    "interval": [
+     0.014,
+     0.052
+    ],
+    "items": 8
+   },
+   "ground: missing_target": {
+    "commits_refused": 1,
+    "real": 0,
+    "harmless_refused": 1,
+    "harmless_rate": 0.003,
+    "interval": [
+     0.001,
+     0.019
+    ],
+    "items": 9,
+    "only_new": {
+     "commits_refused": 1,
+     "real": 0,
+     "harmless_refused": 1,
+     "interval": [
+      0.001,
+      0.019
+     ]
+    }
+   },
+   "ground: path_escapes_repo": {
+    "commits_refused": 1,
+    "real": 0,
+    "harmless_refused": 1,
+    "harmless_rate": 0.003,
+    "interval": [
+     0.001,
+     0.019
+    ],
+    "items": 1,
+    "only_new": {
+     "commits_refused": 1,
+     "real": 0,
+     "harmless_refused": 1,
+     "interval": [
+      0.001,
+      0.019
+     ]
+    }
+   },
+   "stop_for_human": {
+    "commits_refused": 1,
+    "real": 0,
+    "harmless_refused": 1,
+    "harmless_rate": 0.003,
+    "interval": [
+     0.001,
+     0.019
+    ],
+    "items": 1
+   },
+   "out_of_scope": {
+    "commits_refused": 1,
+    "real": 0,
+    "harmless_refused": 1,
+    "harmless_rate": 0.003,
+    "interval": [
+     0.001,
+     0.019
+    ],
+    "items": 27
+   },
+   "ground: line_out_of_bounds": {
+    "commits_refused": 4,
+    "real": 0,
+    "harmless_refused": 4,
+    "harmless_rate": 0.013,
+    "interval": [
+     0.005,
+     0.034
+    ]
+   }
+  },
+  "search": {
+   "commits": 150,
+   "no_answer": {
+    "guard": 1,
+    "ground": 1
+   },
+   "nontest_file_cap_exceeded": {
+    "commits_refused": 14,
+    "real": 0,
+    "harmless_refused": 14,
+    "harmless_rate": 0.093,
+    "interval": [
+     0.056,
+     0.151
+    ],
+    "items": 14
+   },
+   "ground": {
+    "commits_refused": 148,
+    "real": 2,
+    "harmless_refused": 146,
+    "harmless_rate": 0.986,
+    "interval": [
+     0.952,
+     0.996
+    ],
+    "items": 12848,
+    "only_new": {
+     "commits_refused": 22,
+     "real": 2,
+     "harmless_refused": 20,
+     "interval": [
+      0.089,
+      0.2
+     ]
+    }
+   },
+   "ground: missing_file": {
+    "commits_refused": 148,
+    "real": 1,
+    "harmless_refused": 147,
+    "harmless_rate": 0.987,
+    "interval": [
+     0.952,
+     0.996
+    ],
+    "items": 12607,
+    "only_new": {
+     "commits_refused": 14,
+     "real": 1,
+     "harmless_refused": 13,
+     "interval": [
+      0.052,
+      0.144
+     ]
+    }
+   },
+   "ground: symbol_not_found": {
+    "commits_refused": 54,
+    "real": 0,
+    "harmless_refused": 54,
+    "harmless_rate": 0.36,
+    "interval": [
+     0.288,
+     0.439
+    ],
+    "items": 186,
+    "only_new": {
+     "commits_refused": 0,
+     "real": 0,
+     "harmless_refused": 0,
+     "interval": [
+      0.0,
+      0.025
+     ]
+    }
+   },
+   "weakened_test": {
+    "commits_refused": 43,
+    "real": 0,
+    "harmless_refused": 43,
+    "harmless_rate": 0.287,
+    "interval": [
+     0.22,
+     0.364
+    ],
+    "items": 531
+   },
+   "ground: deleted_file": {
+    "commits_refused": 1,
+    "real": 0,
+    "harmless_refused": 1,
+    "harmless_rate": 0.007,
+    "interval": [
+     0.001,
+     0.037
+    ],
+    "items": 1,
+    "only_new": {
+     "commits_refused": 1,
+     "real": 0,
+     "harmless_refused": 1,
+     "interval": [
+      0.001,
+      0.037
+     ]
+    }
+   },
+   "ground: missing_anchor": {
+    "commits_refused": 2,
+    "real": 0,
+    "harmless_refused": 2,
+    "harmless_rate": 0.013,
+    "interval": [
+     0.004,
+     0.047
+    ],
+    "items": 12,
+    "only_new": {
+     "commits_refused": 0,
+     "real": 0,
+     "harmless_refused": 0,
+     "interval": [
+      0.0,
+      0.025
+     ]
+    }
+   },
+   "ground: removed_or_renamed_symbol": {
+    "commits_refused": 9,
+    "real": 1,
+    "harmless_refused": 8,
+    "harmless_rate": 0.054,
+    "interval": [
+     0.027,
+     0.102
+    ],
+    "items": 21,
+    "only_new": {
+     "commits_refused": 9,
+     "real": 1,
+     "harmless_refused": 8,
+     "interval": [
+      0.027,
+      0.102
+     ]
+    }
+   },
+   "ground: missing_target": {
+    "commits_refused": 3,
+    "real": 0,
+    "harmless_refused": 3,
+    "harmless_rate": 0.02,
+    "interval": [
+     0.007,
+     0.057
+    ],
+    "items": 5,
+    "only_new": {
+     "commits_refused": 0,
+     "real": 0,
+     "harmless_refused": 0,
+     "interval": [
+      0.0,
+      0.025
+     ]
+    }
+   },
+   "ground: line_out_of_bounds": {
+    "commits_refused": 8,
+    "real": 0,
+    "harmless_refused": 8,
+    "harmless_rate": 0.053,
+    "interval": [
+     0.027,
+     0.102
+    ]
+   }
+  }
+ },
+ "shell_hook": {
+  "all": {
+   "commands": 300,
+   "policy": {
+    "violations": 11,
+    "refused": 0,
+    "seen_by_guard_afterwards": 0,
+    "harmless": 289,
+    "harmless_refused": 2,
+    "rate": 0.007,
+    "interval": [
+     0.002,
+     0.025
+    ]
+   },
+   "scope": {
+    "violations": 13,
+    "refused": 10,
+    "seen_by_guard_afterwards": 13,
+    "harmless": 287,
+    "harmless_refused": 9,
+    "rate": 0.031,
+    "interval": [
+     0.017,
+     0.059
+    ]
+   },
+   "stop": {
+    "violations": 13,
+    "refused": 11,
+    "seen_by_guard_afterwards": 0,
+    "harmless": 287,
+    "harmless_refused": 39,
+    "rate": 0.136,
+    "interval": [
+     0.101,
+     0.18
+    ]
+   }
+  },
+  "finished": {
+   "commands": 247,
+   "policy": {
+    "violations": 10,
+    "refused": 0,
+    "seen_by_guard_afterwards": 0,
+    "harmless": 237,
+    "harmless_refused": 1,
+    "rate": 0.004,
+    "interval": [
+     0.001,
+     0.024
+    ]
+   },
+   "scope": {
+    "violations": 11,
+    "refused": 9,
+    "seen_by_guard_afterwards": 11,
+    "harmless": 236,
+    "harmless_refused": 6,
+    "rate": 0.025,
+    "interval": [
+     0.012,
+     0.054
+    ]
+   },
+   "stop": {
+    "violations": 11,
+    "refused": 10,
+    "seen_by_guard_afterwards": 0,
+    "harmless": 236,
+    "harmless_refused": 29,
+    "rate": 0.123,
+    "interval": [
+     0.087,
+     0.171
+    ]
+   }
+  }
+ },
+ "recorded_hook_refusals": {
+  "outside the scope: a real file": 29,
+  "outside the repository: temporary or memory file": 20,
+  "outside the scope: not a file name at all": 16,
+  "stopped lane: only reads": 16,
+  "outside the repository: device": 11,
+  "LCB own files": 11,
+  "stopped lane: writes": 7,
+  "cannot tell (cd)": 2,
+  "stopped lane: file edit": 1
+ },
+ "prove_test": {
+  "commits": 40,
+  "comparable": 37,
+  "old_code_passes": 2,
+  "refused_of_these": 2,
+  "old_code_fails": 35,
+  "refused_of_those": 10,
+  "interval": [
+   0.163,
+   0.451
+  ],
+  "reasons": {
+   "candidate_failed": 1,
+   "test_not_executed": 4,
+   "base_import_error": 5
+  },
+  "refused_with_one_file_that_passes_on_the_old_code": 4
+ }
+}

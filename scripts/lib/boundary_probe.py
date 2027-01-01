@@ -10,56 +10,6 @@ from collections.abc import Iterator
 from types import ModuleType
 
 
-def direct_assertions(tree, lines):
-    """Keep static ranking based on literal equality checks only."""
-    for call, expected, operator in direct_comparisons(tree, lines):
-        if isinstance(operator, ast.Eq):
-            yield call, expected
-
-
-def direct_comparisons(tree, lines):
-    """Single-call equalities and identity checks for isolated v6 replay."""
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.Assert, ast.Expr)) or node.lineno != node.end_lineno:
-            continue
-        statement = lines[node.lineno - 1].strip()
-        if len(statement) >= 200 or not statement.startswith(("assert ", "self.assertEqual(")):
-            continue
-        # AST columns are UTF-8 byte offsets. A semicolon in a string
-        # (for example an HTML entity) is part of the value.
-        line = lines[node.lineno - 1].encode()
-        if line[:node.col_offset].strip() or line[node.end_col_offset:].lstrip().startswith(b";"):
-            continue
-        if (isinstance(node, ast.Assert) and isinstance(node.test, ast.Compare)
-                and len(node.test.ops) == 1 and isinstance(node.test.ops[0], (ast.Eq, ast.Is, ast.IsNot))):
-            if node.msg and any(isinstance(v, ast.Call) for v in ast.walk(node.msg)):
-                continue
-            sides = node.test.left, node.test.comparators[0]
-            operator = node.test.ops[0]
-        elif (isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
-              and isinstance(node.value.func, ast.Attribute) and node.value.func.attr == "assertEqual"
-              and isinstance(node.value.func.value, ast.Name) and node.value.func.value.id == "self"
-              and len(node.value.args) == 2 and not node.value.keywords):
-            sides = node.value.args
-            operator = ast.Eq()
-        else:
-            continue
-        for call, expected in (sides, sides[::-1]):
-            if not isinstance(call, ast.Call) or not isinstance(call.func, (ast.Name, ast.Attribute)):
-                continue
-            if any(isinstance(v, ast.Call) and v is not call for v in ast.walk(call)):
-                continue
-            if not isinstance(operator, ast.Eq):
-                if isinstance(expected, ast.Constant) and (expected.value is None or type(expected.value) is bool):
-                    yield call, expected.value, operator
-                continue
-            if isinstance(expected, ast.Constant) or (
-                isinstance(expected, ast.UnaryOp) and isinstance(expected.op, (ast.UAdd, ast.USub))
-                and isinstance(expected.operand, ast.Constant) and type(expected.operand.value) in (int, float)
-            ):
-                yield call, ast.literal_eval(expected), operator
-
-
 def scalar(value):
     return value is None or type(value) in (str, int, bool, float) and len(repr(value)) <= 64
 

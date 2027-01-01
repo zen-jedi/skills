@@ -1,0 +1,60 @@
+{"id": "tianocore__edk2-pytool-library-698", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "gouline__dbt-metabase-158", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "jlusiardi__tlv8_python-14", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "JelleZijlstra__ast_decompiler-34", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "neo4j__neo4j-python-driver-498", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "iluvcapra__pycmx-12", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "zooba__deck-13", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "mc706__changelog-cli-34", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "probe_error"], "shown": []}
+{"id": "sclorg__spec2scl-22", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "kangasta__fdbk-72", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "EmilStenstrom__conllu-64", "right": false, "right_anywhere": false, "observed": 10, "defects": 0, "gaps": [], "shown": []}
+{"id": "abhinavsingh__proxy.py-277", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "SAP__python-pyodata-232", "right": false, "right_anywhere": false, "observed": 3, "defects": 0, "gaps": [], "shown": []}
+{"id": "nose-devs__nose2-615", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "d3dave__cough-3", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "nackjicholson__aiosql-25", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "dalibo__pgtoolkit-120", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle"], "shown": []}
+{"id": "antirotor__speedcopy-6", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "eliben__pycparser-364", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "adamchainz__pip-lock-208", "right": false, "right_anywhere": false, "observed": 12, "defects": 0, "gaps": [], "shown": []}
+{"id": "unt-libraries__edtf-validate-30", "right": false, "right_anywhere": false, "observed": 105, "defects": 0, "gaps": [], "shown": []}
+{"id": "scrapinghub__price-parser-43", "right": false, "right_anywhere": false, "observed": 29, "defects": 0, "gaps": ["paired_tests_unavailable"], "shown": []}
+{"id": "collective__zpretty-36", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "adbar__simplemma-114", "right": false, "right_anywhere": false, "observed": 2, "defects": 0, "gaps": [], "shown": []}
+{"id": "timvink__mkdocs-table-reader-plugin-10", "right": false, "right_anywhere": false, "observed": 5, "defects": 0, "gaps": ["example_error", "paired_tests_unavailable"], "shown": []}
+{"id": "r1chardj0n3s__parse-184", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle"], "shown": []}
+{"id": "pre-commit__pre-commit-hooks-483", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "ilevkivskyi__com2ann-21", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "Nicoretti__crc-153", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "DevoInc__python-sdk-109", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable", "probe_error"], "shown": []}
+{"id": "christiansandberg__canopen-446", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "tkrajina__gpxpy-282", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle"], "shown": []}
+{"id": "stfc__fparser-378", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "python-tap__tappy-112", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "pavdmyt__yaspin-35", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "maxfischer2781__asyncstdlib-49", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle"], "shown": []}
+{"id": "barrust__pyspellchecker-87", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "omni-us__jsonargparse-707", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle"], "shown": []}
+{"id": "aio-libs__multidict-628", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "doccano__doccano-1558", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "lundberg__respx-206", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle"], "shown": []}
+{"id": "Open-EO__openeo-pg-parser-python-7", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable", "probe_error"], "shown": []}
+{"id": "django__asgiref-471", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["example_error"], "shown": []}
+{"id": "goerz__zip_files-5", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle"], "shown": []}
+{"id": "mesonbuild__meson-14291", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["example_error", "paired_tests_unavailable"], "shown": []}
+{"id": "kiorky__croniter-13", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "Sceptre__sceptre-1249", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "pypa__auditwheel-367", "right": false, "right_anywhere": false, "observed": 5, "defects": 0, "gaps": [], "shown": []}
+{"id": "awdeorio__mailmerge-135", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "csdms__model_metadata-30", "right": false, "right_anywhere": false, "observed": 6, "defects": 0, "gaps": ["paired_tests_unavailable"], "shown": []}
+{"id": "Turbo87__utm-110", "right": false, "right_anywhere": false, "observed": 17, "defects": 0, "gaps": [], "shown": []}
+{"id": "tobgu__pyrsistent-281", "right": false, "right_anywhere": false, "observed": 14, "defects": 0, "gaps": [], "shown": []}
+{"id": "numpy__numpydoc-500", "right": false, "right_anywhere": false, "observed": 7, "defects": 0, "gaps": [], "shown": []}
+{"id": "thesimj__envyaml-10", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "ethereum__py_ecc-6", "right": false, "right_anywhere": false, "observed": 1, "defects": 0, "gaps": [], "shown": []}
+{"id": "vidstige__ar-17", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "sayanarijit__expandvars-41", "right": false, "right_anywhere": true, "observed": 48, "defects": 1, "gaps": [], "shown": [["expandvars", 468, "importlib.reload(expandvars) assert expandvars.expandvars(\"${FOO:-$ALTERNATE}\") == \"Alternate\""]]}
+{"id": "andrewgodwin__urlman-12", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}
+{"id": "pypa__cibuildwheel-1613", "right": false, "right_anywhere": false, "observed": 4, "defects": 0, "gaps": [], "shown": []}
+{"id": "encode__typesystem-122", "right": false, "right_anywhere": false, "observed": 0, "defects": 0, "gaps": ["no_observed_public_oracle", "paired_tests_unavailable"], "shown": []}

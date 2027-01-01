@@ -3,29 +3,10 @@
 from __future__ import annotations
 
 import ast
-import re
 import sys
 from collections import Counter, defaultdict
 from pathlib import PurePosixPath
 
-from .boundary_probe import direct_assertions
-from .contract_probe import (
-    _range_contract,
-    _table,
-    callable_export,
-    direct_tables,
-    duration_checks,
-    empty_generator_checks,
-    generator_checks,
-    item_checks,
-    saved_expected_checks,
-    saved_list_checks,
-    script_checks,
-    surface,
-    testcase_methods,
-    text_checks,
-    unittest_tables,
-)
 from .git_ops import EXIT_CLI_ERROR, EXIT_INTERNAL, LcbError, is_test_path, run_git
 from .polyglot_graph import POLYGLOT_SUFFIXES, PolyglotIndex
 from .review_imports import generated_js_imports, test_setup
@@ -333,217 +314,16 @@ def _js_imports(path, source, files, area):
             area["evidence"].append(dict(kind="unresolved_import", owner=path, line=line, detail=spec))
 
 
-def spacing_comparison(tree):
-    """Locate both sides of an ignore-whitespace comparison through one imported helper."""
-    imports = [stmt for stmt in tree.body if isinstance(stmt, ast.ImportFrom) and stmt.level == 1
-               and any(item.name == "remove_whitespace" and not item.asname for item in stmt.names)]
-    if len(imports) != 1 or not imports[0].module:
-        return
-    name = "remove_whitespace"
-    if any((alias.asname or alias.name) in (name, "*")
-           for stmt in ast.walk(tree) if isinstance(stmt, (ast.ImportFrom, ast.Import)) and stmt is not imports[0]
-           for alias in stmt.names):
-        return
-    if any(isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Store)
-           or isinstance(n, ast.arg) and n.arg == name
-           or isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name == name for n in ast.walk(tree)):
-        return
-    for branch in ast.walk(tree):
-        if not (isinstance(branch, ast.If) and isinstance(branch.test, ast.Name)
-                and branch.test.id == "ignore_whitespace" and len(branch.body) == 1
-                and isinstance(branch.body[0], ast.Return)):
-            continue
-        expr = branch.body[0].value
-        if not (isinstance(expr, ast.Compare) and len(expr.ops) == 1 and isinstance(expr.ops[0], ast.NotEq)):
-            continue
-        args = []
-        for side in (expr.left, expr.comparators[0]):
-            if not (isinstance(side, ast.Call) and not side.args and not side.keywords
-                    and isinstance(side.func, ast.Attribute) and side.func.attr == "strip"):
-                break
-            call = side.func.value
-            if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == name
-                    and len(call.args) == 1 and isinstance(call.args[0], ast.Name)
-                    and all(k.arg == "line_separator" and isinstance(k.value, ast.Name)
-                            and k.value.id == k.arg for k in call.keywords)):
-                break
-            args.append(call.args[0].id)
-        if len(set(args)) == 2:
-            return imports[0].module, branch.lineno, ast.unparse(expr)
-
-
-def _inventory_contracts(module, source, public, test_module):
-    if test_module:
-        # Literal pytest tables can run without importing a broken test suite.
-        for test in module.body:
-            if not isinstance(test, ast.FunctionDef) or not test.name.startswith("test_") or not test.decorator_list:
-                continue
-            names = {ast.unparse(n.func): test.name for n in ast.walk(test)
-                     if isinstance(n, ast.Call) and (isinstance(n.func, ast.Name) or
-                     isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name))}
-            if next(_table(test, names), None):
-                yield "table"
-                break
-        return
-    # The layout belongs to the module. A consumer need not repeat the formula.
-    if _range_contract({n.name: n for n in module.body if n in public and not n.decorator_list}):
-        yield "packed_range"
-    for node in public:
-        kind = surface(node, source)
-        if kind:
-            yield kind
-    if "ignore_whitespace" in source and spacing_comparison(module):
-        yield "caller"
-
-
-def _standalone_unittest(module):
-    """Recognise a dedicated suite with its own explicit unittest entry point."""
-    if not module.body or not isinstance(module.body[-1], ast.If):
-        return False
-    guard = module.body[-1]
-    if (guard.orelse or len(guard.body) != 1 or not isinstance(guard.body[0], ast.Expr)
-            or ast.unparse(guard.test) != "__name__ == '__main__'"):
-        return False
-    launch = guard.body[0].value
-    if not isinstance(launch, ast.Call) or launch.args or launch.keywords:
-        return False
-
-    # Restrict this fallback to unambiguous imports followed by test classes.
-    # Ordinary application code or reassignment is not an entry-point hint.
-    bases, runners, bound = set(), set(), {"__name__"}
-    classes = False
-    for index, node in enumerate(module.body[:-1]):
-        if index == 0 and isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
-            continue
-        if isinstance(node, ast.ClassDef):
-            if (node.name in bound or node.decorator_list or node.keywords or len(node.bases) != 1
-                    or ast.unparse(node.bases[0]) not in bases):
-                return False
-            bound.add(node.name)
-            classes = True
-            continue
-        if classes or not isinstance(node, (ast.Import, ast.ImportFrom)):
-            return False
-        for alias in node.names:
-            name = alias.asname or alias.name.split(".")[0]
-            if name == "*" or name in bound:
-                return False
-            bound.add(name)
-            if isinstance(node, ast.Import) and alias.name == "unittest":
-                bases.add(f"{name}.TestCase")
-                runners.add(f"{name}.main")
-            elif isinstance(node, ast.ImportFrom) and not node.level and node.module == "unittest":
-                if alias.name == "TestCase":
-                    bases.add(name)
-                elif alias.name == "main":
-                    runners.add(name)
-    return classes and ast.unparse(launch.func) in runners
-
-
-def _root_unittest_lines(module, lines):
-    """Collect direct checks from imported TestCase subclasses in a root suite."""
-    for method in testcase_methods(module):
-        yield from (call.lineno for call, _ in direct_assertions(method, lines))
-
-
-def _boolean_defaults(function):
-    """Keyword-addressable switches only. True and 1 are different contracts."""
-    args = function.args
-    positional = args.posonlyargs + args.args
-    pairs = zip(positional[len(positional) - len(args.defaults):], args.defaults, strict=True)
-    for param, value in (*pairs, *zip(args.kwonlyargs, args.kw_defaults, strict=True)):
-        if param not in args.posonlyargs and isinstance(value, ast.Constant) and type(value.value) is bool:
-            yield param.arg, value.value
-
-
-def _switch_inputs(module, lines):
-    """Static leads. A prior assertion in the same test can stop execution."""
-    for method in testcase_methods(module):
-        for stmt in method.body:
-            if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
-                continue
-            for call, expected in direct_assertions(stmt, lines):
-                if (not isinstance(call.func, ast.Name) or call is not stmt.value.args[0]
-                        or type(expected) not in (int, str, bool)
-                        or not all(isinstance(arg, ast.Constant) for arg in call.args)
-                        or not all(kw.arg and isinstance(kw.value, ast.Constant) for kw in call.keywords)):
-                    continue
-                for kw in call.keywords:
-                    if type(kw.value.value) is bool:
-                        signature = repr(([a.value for a in call.args],
-                                          sorted((k.arg, k.value.value) for k in call.keywords)))
-                        yield [call.func.id, kw.arg, kw.value.value, signature, call.lineno, stmt is method.body[0]]
-
-
-def _example_inventory(module, source, area, *, contracts=False):
+def _example_inventory(module, source):
     """Find executable docs and static leads. Neither an unused input nor a no-op proves a defect."""
     lines = source.splitlines()
     documented = False
     leads = []
-    public = {n for n in module.body if isinstance(n, ast.FunctionDef) and not n.name.startswith("_")}
-    area["public_functions"] = sorted(n.name for n in public)
-    area["example_owners"] = []
-    area["assertion_lines"] = []
-    test_module = "test" in area["roles"]
-    if contracts and len(source) <= 512_000:
-        area["contract_hints"] = sorted(set(_inventory_contracts(module, source, public, test_module)))
-        if not test_module and public and area.get("path"):
-            defaults = {n.name: dict(_boolean_defaults(n)) for n in sorted(public, key=lambda n: n.lineno)
-                        if not n.decorator_list}
-            if any(defaults.values()):
-                area["boolean_defaults"] = {k: v for k, v in defaults.items() if v}
-            export = callable_export(module, PurePosixPath(area["path"]).stem)
-            if export:
-                area["callable_export"] = export
-    if test_module:
-        area["direct_assertions"] = [call.lineno for call, _ in direct_assertions(module, lines)]
-        if contracts and len(source) <= 512_000:
-            switches = list(_switch_inputs(module, lines))
-            if switches:
-                area["switch_inputs"] = switches
-            if len(source) <= 256_000 and area.get("path"):
-                script = script_checks(module, area["path"])
-                if script:
-                    area["script_lines"] = [line for line, _, _ in script[1]]
-            area["direct_assertions"].extend(call.lineno for call, _ in direct_tables(module))
-            area["direct_assertions"].extend(call.lineno for call, *_ in generator_checks(module))
-            area["direct_assertions"].extend(call.lineno for call, *_ in unittest_tables(module))
-    elif contracts and area.get("path") == "test.py" and len(source) <= 512_000:
-        # This v6 lead does not reclassify the file for guard or test locking.
-        area["direct_assertions"] = list(_root_unittest_lines(module, lines))
-    elif (contracts and len(source) <= 512_000 and area.get("path", "").endswith(".py")
-          and "/" not in area["path"] and _standalone_unittest(module)):
-        # Store separately. Only blind v6 may use this lead, even on a cache hit.
-        area["runner_assertions"] = list(_root_unittest_lines(module, lines))
-    if contracts and len(source) <= 512_000 and ("direct_assertions" in area or "runner_assertions" in area):
-        for line, check in item_checks(module, lines):
-            if check.identity:
-                area.setdefault("boolean_assertions", []).append(line)
-                continue
-            key = "parameter_assertions" if check.parameter else "item_assertions"
-            area.setdefault(key, []).append(line)
-        text_calls = [check.call for check in text_checks(module, lines)]
-        if text_calls:
-            area["text_calls"] = text_calls
-        generators = [spec.line for spec in empty_generator_checks(module, lines)]
-        if generators:
-            area["generator_assertions"] = generators
-        saved = [line for line, _ in saved_expected_checks(module, lines)]
-        if saved:
-            area["saved_assertions"] = saved
-    if contracts and len(source) <= 512_000 and (test_module or area.get("path") == "test.py"):
-        area["direct_assertions"].extend(line for line, *_ in saved_list_checks(module))
-        area["direct_assertions"].extend(line for line, _ in duration_checks(module))
     for node in ast.walk(module):
-        if test_module and isinstance(node, ast.Assert):
-            area["assertion_lines"].append(node.lineno)
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Module)):
             continue
         doc = ast.get_docstring(node) or ""
-        commands = [line for line in doc.splitlines() if line.lstrip().startswith(">>> ")]
-        documented |= bool(commands)
-        if node in public and any(re.search(rf"\b{node.name}\s*\(", line) for line in commands):
-            area["example_owners"].append(node.name)
+        documented |= any(line.lstrip().startswith(">>> ") for line in doc.splitlines())
         if not doc or not isinstance(node, ast.FunctionDef) or node.name.startswith("_"):
             continue
         body = [stmt for stmt in node.body if not isinstance(stmt, ast.Expr)]
@@ -592,37 +372,7 @@ def _example_inventory(module, source, area, *, contracts=False):
     return documented, sorted(leads, key=lambda lead: -lead["rank"])[:4]
 
 
-def _package_exports(module, names, package, files):
-    """Follow explicit imports only within the same regular Python package."""
-    if not package.parts:
-        return {}
-    while package.parent.parts and str(package.parent / "__init__.py") in files:
-        package = package.parent
-    bindings = Counter()
-    for node in ast.walk(module):
-        if isinstance(node, ast.alias):
-            if node.name == "*":
-                return {}
-            bindings[node.asname or node.name.split(".")[0]] += 1
-        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            bindings[node.id] += 1
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            bindings[node.name] += 1
-    exports = {}
-    for stmt in module.body:
-        if not isinstance(stmt, ast.ImportFrom):
-            continue
-        for alias in stmt.names:
-            name = alias.name
-            if alias.asname not in (None, name) or bindings[name] != 1:
-                continue
-            path, _, member = names.get(name, "").partition("::")
-            if member == name and package in PurePosixPath(path).parents:
-                exports[name] = path
-    return exports
-
-
-def _analyse(root, path, oid, files, packages, area, *, discovery=False, index=None, read=None, fixtures=(), contracts=False):
+def _analyse(root, path, oid, files, packages, area, *, discovery=False, index=None, read=None, fixtures=()):
     """Read one supported source file from the snapshot; return its edges.
 
     With `index` (an opt-in `--polyglot` `PolyglotIndex` already finalized over the whole
@@ -653,16 +403,12 @@ def _analyse(root, path, oid, files, packages, area, *, discovery=False, index=N
     try:
         module = ast.parse(source, filename=path)
         if discovery:
-            area["documented_examples"], area["example_leads"] = _example_inventory(
-                module, source, area, contracts=contracts
-            )
+            area["documented_examples"], area["example_leads"] = _example_inventory(module, source)
         # Search this package and the directory of a directly invoked script.
         search_roots = {packages[path]}
         if str(name.parent / "__init__.py") not in files:
             search_roots.add(str(name.parent))
         scan = _PythonMap(path, module, files, search_roots, area, fixtures)
-        if discovery and contracts and name.name == "__init__.py":
-            area["package_exports"] = _package_exports(module, scan.names, name.parent, files)
     except (SyntaxError, ValueError, RecursionError):
         area.update(status="boundary", reason="unparseable_python", evidence=[])
         return []

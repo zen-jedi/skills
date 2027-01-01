@@ -29,7 +29,6 @@ import json
 import os
 import signal
 import sys
-import time
 
 CALL_SECONDS = 20
 VALUE_LIMIT = 32768  # bytes of the return value's compact JSON form; one byte more prints the digest
@@ -141,7 +140,7 @@ def call(entry, path, raw):
         return emit({"return": serialize(value)})
     except Deadline:
         return emit({"error": "timeout"})
-    except (Exception,) as exc:  # noqa: B014 - the exact allowed set, no subclasses filtered out
+    except Exception as exc:  # noqa: B014 - the exact allowed set, no subclasses filtered out
         if type(exc).__name__ in ("ValueError", "TypeError", "KeyError"):
             return emit({"exception": type(exc).__name__})
         return emit({"error": "internal_exception"})
