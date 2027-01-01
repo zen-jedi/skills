@@ -173,22 +173,26 @@ def test_command_line_config_from_the_environment_cannot_hide_an_untracked_file(
 
 
 def test_pre_commit_still_judges_the_index_git_is_committing(tmp_path: Path) -> None:
-    """`git commit -a` hands its hooks `GIT_INDEX_FILE=<git-dir>/index.lock`; only that index holds the
-    weakened test. Dropping the variable in `pre-commit` would let the commit through."""
+    """A commit from a private index hands its hooks `GIT_INDEX_FILE`; only that index holds the out-of-scope
+    edit. Dropping the variable in `pre-commit` would let the commit through."""
     repo = _repo(tmp_path)
-    _triage(repo, "src/app.py", "tests/test_more.py")
+    _triage(repo, "src/app.py")
     hook = repo / ".git" / "hooks" / "pre-commit"
     hook.parent.mkdir(parents=True, exist_ok=True)
     hook.write_text(f'#!/bin/sh\nexec "{PY}" "{LCB}" --repo "$(pwd)" guard --mode pre-commit\n', encoding="utf-8")
     hook.chmod(0o755)
-    write(repo, "tests/test_more.py", "from src.app import f\n\n\ndef test_more():\n    f()\n")
     rc, out = _lcb(repo, "verify", "--", PY, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests")
     assert rc == 0, out
+    env = _env(repo, {"GIT_INDEX_FILE": str(tmp_path / "private-index")})
+    write(repo, "migrations/001.sql", "drop table t;\n")
+    for args in (["read-tree", "HEAD"], ["add", "--", "migrations/001.sql"]):
+        subprocess.run(["git", "-C", str(repo), *args], env=env, check=True, capture_output=True)
+    write(repo, "migrations/001.sql", FILES["migrations/001.sql"])
     head = git(repo, "rev-parse", "HEAD")
-    proc = subprocess.run(["git", "-C", str(repo), "commit", "-q", "-a", "-m", "weaken"], env=_env(repo),
+    proc = subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "out of scope"], env=env,
                           capture_output=True, text=True, timeout=240, check=False)
     assert proc.returncode != 0, proc.stdout + proc.stderr
-    assert '"weakened_test"' in proc.stdout + proc.stderr, proc.stdout + proc.stderr
+    assert '"out_of_scope"' in proc.stdout + proc.stderr, proc.stdout + proc.stderr
     assert git(repo, "rev-parse", "HEAD") == head
 
 

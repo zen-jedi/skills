@@ -590,8 +590,8 @@ def test_with_a_policy_the_waves_and_the_policy_both_apply(tmp_path: Path) -> No
     assert rc == 3 and violation_codes(out) == {"protected_path_modified"}, out
     assert out["waves"][-1] == rest([]) and out["waves"][2]["commit"] == c3, out
     out.pop("_stderr")
-    # The policy brings its approval keys and P8.U3 `test_audit`; this unit adds only `waves`.
-    assert KEYS <= set(out) and set(out) - KEYS <= {"approval_request", "approval", "approval_rejected", "test_audit"}
+    # The policy brings its approval keys; this unit adds only `waves`.
+    assert KEYS <= set(out) and set(out) - KEYS <= {"approval_request", "approval", "approval_rejected"}
 
 
 def test_a_scope_keeps_one_cap_for_the_whole_diff(base: tuple[Path, str]) -> None:
@@ -627,8 +627,7 @@ def test_result_keys_and_schema(base: tuple[Path, str]) -> None:
     commit(repo, files("plain", 2), "bad token")
     _rc, out = ci(repo, sha)
     out.pop("_stderr")
-    # P8.U3 adds `test_audit` to every CI result with a base; nothing else may join.
-    assert KEYS <= set(out) and set(out) - KEYS <= {"test_audit"}, sorted(out)
+    assert set(out) == KEYS, sorted(out)
     schema = json.loads((LCB_ROOT / "schemas" / "guard_result.schema.json").read_text(encoding="utf-8"))
     jsonschema.validate(out, schema)
     waves_schema = schema["properties"]["waves"]

@@ -18,7 +18,6 @@ ALLOWED = {
     "find_args": {"shell_tokens"},
     "interpreter_check": {"git_ops"},
     "junit": {"git_ops", "shell_commands"},
-    "weakened_tests": {"git_ops"},
     "project_spec": {"approval", "git_ops", "policy", "sandbox", "schema_check"},
     "alignment": {"git_ops", "project_spec", "schema_check"},
     "process_group": {"git_ops"},

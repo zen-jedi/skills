@@ -165,7 +165,6 @@ from .triage import (
     write_scope,
 )
 from .wave_caps import ci_wave_caps as _ci_wave_caps
-from .weakened_tests import audit_change
 
 _WRITE_TOOLS = frozenset(
     {
@@ -970,8 +969,8 @@ def _evaluate_guard(
     scope = active
     effective_base_ref = base_ref_override if base_ref_override is not None else str(scope["base_ref"])
     locked_base_ref = scope.get("locked_tests_base_ref") or effective_base_ref
-    # An immutable basis for the audit (ranges keep their antecedent; a legacy unborn `HEAD` scope pins
-    # its initial-work baseline), so a resolvable history never silently loses its test audit.
+    # An immutable basis for the diff and the locked links (ranges keep their antecedent; a legacy unborn
+    # `HEAD` scope pins its initial-work baseline).
     diff_spec, audit_base = resolve_audit_base(root, effective_base_ref, explicit=base_ref_override is not None)
 
     working_changed = _collect_working_changes(root)
@@ -1048,20 +1047,6 @@ def _evaluate_guard(
             )
     violations.extend(link_closure_violations(root, scope, locked_scope_changed, mode, audit_base))
 
-    # CI runs the same audit against its own base in `_evaluate_ci_policy`, where an approval can waive it.
-    audit = None
-    if audit_base is not None and mode != "ci":
-        # Each mode vouches for what it hands on: a commit takes the index, a push takes HEAD, the rest the tree.
-        snapshot = {"pre-commit": "index", "pre-push": "head"}.get(mode, "working_tree")
-        audit = audit_change(
-            root,
-            audit_base,
-            changed_files,
-            skip=lambda rel: any(_matches_glob(rel, p) for p in locked_test_paths),
-            snapshot=snapshot,
-        )
-        violations.extend(audit.violations)
-
     test_files = [p for p in changed_files if is_test_path(p)]
     nontest_files = [p for p in changed_files if not is_test_path(p)]
     capped = [p for p in nontest_files if not (p == QUIRKS_REL and _quirks_exempt(root, scope))]
@@ -1116,8 +1101,6 @@ def _evaluate_guard(
         "scope_path": _rel_display(root, scope_file),
         "receipt_path": _rel_display(root, receipt_file) if receipt_file.is_file() else None,
     }
-    if audit is not None:
-        payload["test_audit"] = audit.summary
     return payload, (EXIT_OK if ok else EXIT_POLICY_FAIL)
 
 

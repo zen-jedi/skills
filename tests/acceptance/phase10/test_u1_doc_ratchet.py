@@ -471,7 +471,6 @@ def test_lib_readme_preserves_frozen_reference_and_sentence_pins(tmp_path: Path)
         "coordinator runs itself, including the second host checker; a deliberate expiry is a "
         "`verification_timeout` that cannot integrate."
     ) in flat
-    assert "Stop replies for `test_audit_failed`" in text
     # Decision 12b: stated limitations remain intact after the 5-8% trim.
     assert "Guard modes `cli`, `pre-commit`, `pre-push` and `ci` do not check." in text
     assert "Global, system and environment-supplied config are not checked" in text

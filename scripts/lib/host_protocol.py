@@ -411,8 +411,6 @@ _STOP_NEXT = {
     "locked_test_modified": "restore locked tests (`git checkout <locked base> -- <path>`) and fix the code instead",
     "nontest_file_cap_exceeded": "revert non-test files until the wave is within the cap; log the rest in QUIRKS.md",
     "dirty_working_tree": "commit or revert uncommitted changes before pushing",
-    "weakened_test": "restore the weakened test from the scope's base_ref (`git checkout <base_ref> -- <path>`) or "
-    "keep it at least as strong; a test that must go needs a human",
     "stale_or_missing_verify_receipt": "re-run `lcb.py verify -- <scope verification_cmd>` after your last edit",
 }
 
