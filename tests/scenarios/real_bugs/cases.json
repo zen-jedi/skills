@@ -1,0 +1,1444 @@
+[
+ {
+  "id": "tianocore__edk2-pytool-library-698",
+  "repo": "tianocore/edk2-pytool-library",
+  "base": "12a2956838eafaa6ee36c0aba94b6819850fd2ec",
+  "file": "edk2toollib/uefi/edk2/parsers/base_parser.py",
+  "functions": {
+   "BaseParser.ReplaceVariables": [
+    349,
+    387
+   ]
+  },
+  "tests": [
+   "tests.unit/parsers/test_base_parser.py"
+  ],
+  "f2p": [
+   "tests.unit/parsers/test_base_parser.py::TestBaseParserConditionals::test_def_conditional_with_empty_define",
+   "tests.unit/parsers/test_base_parser.py::TestBaseParserConditionals::test_replace_macro_ifdef",
+   "tests.unit/parsers/test_base_parser.py::TestBaseParserConditionals::test_replace_macro_ifdef_dollarsign",
+   "tests.unit/parsers/test_base_parser.py::TestBaseParserConditionals::test_replace_macro_ifndef",
+   "tests.unit/parsers/test_base_parser.py::TestBaseParserConditionals::test_replace_macro_ifndef_dollarsign"
+  ],
+  "passed_fixed": 53,
+  "created": "2025-02-20 21:16:39",
+  "license": "BSD-2-Clause-Patent"
+ },
+ {
+  "id": "gouline__dbt-metabase-158",
+  "repo": "gouline/dbt-metabase",
+  "base": "1b8af327f46bf34c3f79d6c1890e6ce0d226c46c",
+  "file": "dbtmetabase/parsers/dbt_manifest.py",
+  "functions": {
+   "DbtManifestReader._read_model": [
+    152,
+    285
+   ]
+  },
+  "tests": [
+   "tests/test_dbt_parsers.py"
+  ],
+  "f2p": [
+   "tests/test_dbt_parsers.py::TestDbtManifestReader::test_read_models"
+  ],
+  "passed_fixed": 2,
+  "created": "2023-02-16 14:33:35",
+  "license": "MIT License"
+ },
+ {
+  "id": "jlusiardi__tlv8_python-14",
+  "repo": "jlusiardi/tlv8_python",
+  "base": "55cdbf71d41d25c24ba5b05e3f43a4d5e1d32274",
+  "file": "tlv8/__init__.py",
+  "functions": {
+   "_internal_decode": [
+    200,
+    237
+   ],
+   "deep_decode": [
+    240,
+    258
+   ],
+   "decode": [
+    261,
+    347
+   ]
+  },
+  "tests": [
+   "tests/tlv8_real_world_test.py"
+  ],
+  "f2p": [
+   "tests/tlv8_real_world_test.py::TestTLV8RealWorld::test_3"
+  ],
+  "passed_fixed": 3,
+  "created": "2020-05-13 17:01:15",
+  "license": "Apache License 2.0"
+ },
+ {
+  "id": "JelleZijlstra__ast_decompiler-34",
+  "repo": "JelleZijlstra/ast_decompiler",
+  "base": "f347ea7ddf9162d5b0e89edec73b4af0fa5fc9f7",
+  "file": "ast_decompiler/decompiler.py",
+  "functions": {
+   "Decompiler.write_string": [
+    834,
+    844
+   ]
+  },
+  "tests": [
+   "tests/test_basic.py"
+  ],
+  "f2p": [
+   "tests/test_basic.py::test_Str"
+  ],
+  "passed_fixed": 51,
+  "created": "2022-05-11 03:53:35",
+  "license": "Apache License 2.0"
+ },
+ {
+  "id": "neo4j__neo4j-python-driver-498",
+  "repo": "neo4j/neo4j-python-driver",
+  "base": "48b989955e85ff718da4e604f029275a860ab0cb",
+  "file": "neo4j/spatial/__init__.py",
+  "functions": {
+   "Point.__new__": [
+    55,
+    56
+   ]
+  },
+  "tests": [
+   "tests/unit/spatial/__init__.py",
+   "tests/unit/spatial/test_cartesian_point.py",
+   "tests/unit/spatial/test_point.py",
+   "tests/unit/spatial/test_wgs84_point.py"
+  ],
+  "f2p": [
+   "tests/unit/spatial/test_cartesian_point.py::CartesianPointTestCase::test_dehydration_2d",
+   "tests/unit/spatial/test_cartesian_point.py::CartesianPointTestCase::test_dehydration_3d",
+   "tests/unit/spatial/test_point.py::PointTestCase::test_dehydration",
+   "tests/unit/spatial/test_point.py::PointTestCase::test_wrong_type_arguments",
+   "tests/unit/spatial/test_wgs84_point.py::WGS84PointTestCase::test_dehydration_2d",
+   "tests/unit/spatial/test_wgs84_point.py::WGS84PointTestCase::test_dehydration_3d"
+  ],
+  "passed_fixed": 8,
+  "created": "2021-02-15 13:41:35",
+  "license": "Apache License 2.0"
+ },
+ {
+  "id": "iluvcapra__pycmx-12",
+  "repo": "iluvcapra/pycmx",
+  "base": "b6379ec1fe7c300ec1c18a3ef0c2c680e65007c8",
+  "file": "pycmx/parse_cmx_statements.py",
+  "functions": {
+   "_parse_cmx3600_line": [
+    54,
+    89
+   ]
+  },
+  "tests": [
+   "tests/test_parse.py"
+  ],
+  "f2p": [
+   "tests/test_parse.py::TestParse::test_adobe_wide"
+  ],
+  "passed_fixed": 9,
+  "created": "2025-01-04 21:22:11",
+  "license": "MIT License"
+ },
+ {
+  "id": "zooba__deck-13",
+  "repo": "zooba/deck",
+  "base": "c8ace02770146b674eaeb184a5ebebed36cd2edd",
+  "file": "deck.py",
+  "functions": {
+   "get_poker_hand": [
+    254,
+    316
+   ],
+   "Hand.__format__": [
+    522,
+    535
+   ]
+  },
+  "tests": [
+   "deck-tests.py"
+  ],
+  "f2p": [
+   "deck-tests.py::PokerHandTests::test_straight_flush_with_low_ace",
+   "deck-tests.py::PokerHandTests::test_straight_with_low_ace"
+  ],
+  "passed_fixed": 36,
+  "created": "2022-04-03 20:44:57",
+  "license": null
+ },
+ {
+  "id": "mc706__changelog-cli-34",
+  "repo": "mc706/changelog-cli",
+  "base": "c7b6d92cafd7b261f22ecdccbe36434ed8e268a6",
+  "file": "src/changelog/commands.py",
+  "functions": {
+   "release": [
+    52,
+    69
+   ]
+  },
+  "tests": [
+   "tests/integration/test_cli.py"
+  ],
+  "f2p": [
+   "tests/integration/test_cli.py::CliIntegrationTestCase::test_cli_release_y_specify_type"
+  ],
+  "passed_fixed": 21,
+  "created": "2021-04-30 04:39:56",
+  "license": "MIT License"
+ },
+ {
+  "id": "sclorg__spec2scl-22",
+  "repo": "sclorg/spec2scl",
+  "base": "02c275cab61c480a7ba24be9cc92c846cb375616",
+  "file": "spec2scl/transformers/generic.py",
+  "functions": {
+   "GenericTransformer.handle_dependency_tag": [
+    18,
+    43
+   ],
+   "GenericTransformer.handle_dependency_tag_modified_by_list": [
+    45,
+    48
+   ]
+  },
+  "tests": [
+   "tests/test_generic_transformer.py"
+  ],
+  "f2p": [
+   "tests/test_generic_transformer.py::TestGenericTransformer::test_handle_dependency_tag[Provides: bundled(libname)-Provides: bundled(libname)]"
+  ],
+  "passed_fixed": 46,
+  "created": "2017-01-10 17:51:37",
+  "license": "MIT License"
+ },
+ {
+  "id": "kangasta__fdbk-72",
+  "repo": "kangasta/fdbk",
+  "base": "2bb2f886a860d85c74284053124d92c0d4dd9d07",
+  "file": "fdbk/_db_connection.py",
+  "functions": {
+   "DBConnection._run_data_tools_for_many": [
+    274,
+    334
+   ]
+  },
+  "tests": [
+   "tst/test_db_connection.py"
+  ],
+  "f2p": [
+   "tst/test_db_connection.py::DBConnectionTest::test_overview_ignores_templates"
+  ],
+  "passed_fixed": 20,
+  "created": "2020-09-12 22:42:46",
+  "license": "MIT License"
+ },
+ {
+  "id": "EmilStenstrom__conllu-64",
+  "repo": "EmilStenstrom/conllu",
+  "base": "e9c8f2c6ab390c706680c6077d344cecffb71397",
+  "file": "conllu/serializer.py",
+  "functions": {
+   "serialize": [
+    33,
+    48
+   ]
+  },
+  "tests": [
+   "tests/test_parser.py"
+  ],
+  "f2p": [
+   "tests/test_parser.py::TestSerialize::test_non_str_metadata"
+  ],
+  "passed_fixed": 64,
+  "created": "2022-04-28 19:09:01",
+  "license": "MIT License"
+ },
+ {
+  "id": "abhinavsingh__proxy.py-277",
+  "repo": "abhinavsingh/proxy.py",
+  "base": "f75e21c4b159f2ef7ecb421768fbf3a15bf2bee3",
+  "file": "proxy/http/parser.py",
+  "functions": {
+   "HttpParser.set_line_attributes": [
+    111,
+    123
+   ]
+  },
+  "tests": [
+   "proxy/testing/__init__.py",
+   "proxy/testing/test_case.py",
+   "tests/http/test_http_parser.py"
+  ],
+  "f2p": [
+   "tests/http/test_http_parser.py::TestHttpParser::test_urlparse"
+  ],
+  "passed_fixed": 32,
+  "created": "2020-01-31 05:43:01",
+  "license": "BSD 3-Clause \"New\" or \"Revised\" License"
+ },
+ {
+  "id": "SAP__python-pyodata-232",
+  "repo": "SAP/python-pyodata",
+  "base": "5d1490871f4b824a82dd6eaa148444a99ea4f47d",
+  "file": "pyodata/v2/model.py",
+  "functions": {
+   "EdmDateTimeOffsetTypTraits.from_json": [
+    531,
+    543
+   ]
+  },
+  "tests": [
+   "tests/test_model_v2.py"
+  ],
+  "f2p": [
+   "tests/test_model_v2.py::test_traits_datetimeoffset_from_json"
+  ],
+  "passed_fixed": 79,
+  "created": "2022-09-23 14:08:18",
+  "license": "Apache License 2.0"
+ },
+ {
+  "id": "nose-devs__nose2-615",
+  "repo": "nose-devs/nose2",
+  "base": "439d82c7dac0ab598dcb57bd1d911bac367efee3",
+  "file": "nose2/session.py",
+  "functions": {
+   "Session.loadConfigFiles": [
+    114,
+    134
+   ]
+  },
+  "tests": [
+   "nose2/tests/functional/test_session.py"
+  ],
+  "f2p": [
+   "nose2/tests/functional/test_session.py::test_loading_config_from_ini_file_without_cfg_suffix"
+  ],
+  "passed_fixed": 9,
+  "created": "2024-06-01 03:10:21",
+  "license": "BSD"
+ },
+ {
+  "id": "d3dave__cough-3",
+  "repo": "d3dave/cough",
+  "base": "b2a4ebe62f953e35beff00a9a7d7426cc20f6350",
+  "file": "cough/file.py",
+  "functions": {
+   "ObjectModule.dump_sections": [
+    127,
+    149
+   ]
+  },
+  "tests": [
+   "tests/test_coff.py"
+  ],
+  "f2p": [
+   "tests/test_coff.py::test_uninit_before_init"
+  ],
+  "passed_fixed": 1,
+  "created": "2017-06-10 20:39:05",
+  "license": "MIT License"
+ },
+ {
+  "id": "nackjicholson__aiosql-25",
+  "repo": "nackjicholson/aiosql",
+  "base": "b9b5c03999106f5bdd6543f8c3e0a820dc338eeb",
+  "file": "aiosql/query_loader.py",
+  "functions": {
+   "QueryLoader._make_query_datum": [
+    20,
+    68
+   ]
+  },
+  "tests": [
+   "tests/test_loading.py"
+  ],
+  "f2p": [
+   "tests/test_loading.py::test_trailing_space_on_lines_does_not_error"
+  ],
+  "passed_fixed": 5,
+  "created": "2020-08-07 05:37:00",
+  "license": "BSD License"
+ },
+ {
+  "id": "dalibo__pgtoolkit-120",
+  "repo": "dalibo/pgtoolkit",
+  "base": "a431f15e0d084437bb4f0e17e53cb95f94b42dc4",
+  "file": "pgtoolkit/service.py",
+  "functions": {
+   "Service.__init__": [
+    127,
+    136
+   ]
+  },
+  "tests": [
+   "tests/test_service.py"
+  ],
+  "f2p": [
+   "tests/test_service.py::test_render"
+  ],
+  "passed_fixed": 2,
+  "created": "2024-02-23 08:26:58",
+  "license": "PostgreSQL License"
+ },
+ {
+  "id": "antirotor__speedcopy-6",
+  "repo": "antirotor/speedcopy",
+  "base": "78dee74fa0f0aef2c61f9f48f6389969f63272f7",
+  "file": "speedcopy/__init__.py",
+  "functions": {
+   "copyfile": [
+    186,
+    242
+   ]
+  },
+  "tests": [
+   "tests/test_speedcopy.py"
+  ],
+  "f2p": [
+   "tests/test_speedcopy.py::test_copy_rel"
+  ],
+  "passed_fixed": 4,
+  "created": "2020-01-09 11:44:18",
+  "license": "Apache License 2.0"
+ },
+ {
+  "id": "eliben__pycparser-364",
+  "repo": "eliben/pycparser",
+  "base": "1166ea11785ce12cdfd5e8bf8b3a69b5e6b76f9c",
+  "file": "pycparser/c_parser.py",
+  "functions": {
+   "CParser.p_offsetof_member_designator": [
+    1735,
+    1748
+   ]
+  },
+  "tests": [
+   "tests/test_c_parser.py"
+  ],
+  "f2p": [
+   "tests/test_c_parser.py::TestCParser_fundamentals::test_offsetof"
+  ],
+  "passed_fixed": 49,
+  "created": "2020-02-25 16:22:57",
+  "license": "BSD License"
+ },
+ {
+  "id": "adamchainz__pip-lock-208",
+  "repo": "adamchainz/pip-lock",
+  "base": "a70ab3c56a094044a1de38f9c66c29d9f022b274",
+  "file": "src/pip_lock.py",
+  "functions": {
+   "get_package_versions": [
+    24,
+    46
+   ]
+  },
+  "tests": [
+   "tests/test_pip_lock.py"
+  ],
+  "f2p": [
+   "tests/test_pip_lock.py::TestGetPackageVersion::test_ignore_arguments"
+  ],
+  "passed_fixed": 23,
+  "created": "2021-01-22 11:34:16",
+  "license": "MIT License"
+ },
+ {
+  "id": "unt-libraries__edtf-validate-30",
+  "repo": "unt-libraries/edtf-validate",
+  "base": "f67d495a81d8bd1e7530ee6b68504180dc81c96f",
+  "file": "edtf_validate/valid_edtf.py",
+  "functions": {
+   "is_valid_interval": [
+    438,
+    528
+   ]
+  },
+  "tests": [
+   "tests/test_valid_edtf.py"
+  ],
+  "f2p": [
+   "tests/test_valid_edtf.py::TestIsValidInterval::test_interval_malformed[2005-07-25/2006-01-01T10:10:10Z]",
+   "tests/test_valid_edtf.py::TestIsValidInterval::test_interval_malformed[2005-07-25T10:10:10Z/2006-01-01T10:10:10Z]",
+   "tests/test_valid_edtf.py::TestIsValidInterval::test_interval_malformed[2005-07-25T10:10:10Z/2006-01]"
+  ],
+  "passed_fixed": 1643,
+  "created": "2020-08-03 21:22:47",
+  "license": "BSD 3-Clause \"New\" or \"Revised\" License"
+ },
+ {
+  "id": "scrapinghub__price-parser-43",
+  "repo": "scrapinghub/price-parser",
+  "base": "7e368bff169b504d9fcb1dd852308e36d5b10f7b",
+  "file": "price_parser/parser.py",
+  "functions": {
+   "extract_price_text": [
+    159,
+    219
+   ]
+  },
+  "tests": [
+   "tests/test_price_parsing.py"
+  ],
+  "f2p": [
+   "tests/test_price_parsing.py::test_parsing[example183]",
+   "tests/test_price_parsing.py::test_parsing[example184]",
+   "tests/test_price_parsing.py::test_parsing[example185]"
+  ],
+  "passed_fixed": 942,
+  "created": "2020-11-21 19:09:38",
+  "license": "BSD 3-Clause \"New\" or \"Revised\" License"
+ },
+ {
+  "id": "collective__zpretty-36",
+  "repo": "collective/zpretty",
+  "base": "78402172b55d68f4d9ee4df341a0652891c83264",
+  "file": "zpretty/prettifier.py",
+  "functions": {
+   "ZPrettifier.__init__": [
+    21,
+    36
+   ]
+  },
+  "tests": [
+   "zpretty/tests/test_zpretty.py"
+  ],
+  "f2p": [
+   "zpretty/tests/test_zpretty.py::TestZpretty::test_elements_with_new_lines"
+  ],
+  "passed_fixed": 16,
+  "created": "2021-01-30 17:35:40",
+  "license": "BSD License"
+ },
+ {
+  "id": "adbar__simplemma-114",
+  "repo": "adbar/simplemma",
+  "base": "fa1d96469ca601b5249b8d5cbb42c1474cfd83bb",
+  "file": "simplemma/language_detector.py",
+  "functions": {
+   "LanguageDetector.proportion_in_target_languages": [
+    188,
+    208
+   ]
+  },
+  "tests": [
+   "tests/test_language_detector.py"
+  ],
+  "f2p": [
+   "tests/test_language_detector.py::test_in_target_language"
+  ],
+  "passed_fixed": 3,
+  "created": "2023-09-12 17:03:16",
+  "license": "MIT License"
+ },
+ {
+  "id": "timvink__mkdocs-table-reader-plugin-10",
+  "repo": "timvink/mkdocs-table-reader-plugin",
+  "base": "31f80de456e36005d4dcb5d610cb5ec2e89cabf7",
+  "file": "mkdocs_table_reader_plugin/safe_eval.py",
+  "functions": {
+   "parse_argkwarg": [
+    58,
+    92
+   ]
+  },
+  "tests": [
+   "tests/test_build.py",
+   "tests/test_safe_eval.py"
+  ],
+  "f2p": [
+   "tests/test_safe_eval.py::test_parseargkwarg_6",
+   "tests/test_safe_eval.py::test_parseargkwarg_7"
+  ],
+  "passed_fixed": 14,
+  "created": "2020-07-07 06:21:03",
+  "license": "MIT License"
+ },
+ {
+  "id": "r1chardj0n3s__parse-184",
+  "repo": "r1chardj0n3s/parse",
+  "base": "e0c19dcf7b8192630fcf4692c771860585b669e8",
+  "file": "parse.py",
+  "functions": {
+   "Parser.named_fields": [
+    477,
+    479
+   ],
+   "Parser.fixed_fields": [
+    481,
+    483
+   ],
+   "Parser._to_group_name": [
+    619,
+    638
+   ]
+  },
+  "tests": [
+   "tests/test_parse.py"
+  ],
+  "f2p": [
+   "tests/test_parse.py::test_hyphen_inside_field_name",
+   "tests/test_parse.py::test_hyphen_inside_field_name_collision_handling"
+  ],
+  "passed_fixed": 50,
+  "created": "2024-06-11 04:30:46",
+  "license": "MIT License"
+ },
+ {
+  "id": "pre-commit__pre-commit-hooks-483",
+  "repo": "pre-commit/pre-commit-hooks",
+  "base": "3d379a962d0f8bca3ad9bc59781c562b12f303b3",
+  "file": "pre_commit_hooks/requirements_txt_fixer.py",
+  "functions": {
+   "Requirement.name": [
+    17,
+    24
+   ]
+  },
+  "tests": [
+   "tests/requirements_txt_fixer_test.py"
+  ],
+  "f2p": [
+   "tests/requirements_txt_fixer_test.py::test_integration[a==1\\nc>=1\\nbbbb!=1\\nc-a>=1;python_version>=\"3.6\"\\ne>=2\\nd>2\\ng<2\\nf<=2\\n-1-a==1\\nbbbb!=1\\nc>=1\\nc-a>=1;python_version>=\"3.6\"\\nd>2\\ne>=2\\nf<=2\\ng<2\\n]",
+   "tests/requirements_txt_fixer_test.py::test_integration[pyramid-foo==1\\npyramid>=2\\n-1-pyramid>=2\\npyramid-foo==1\\n]"
+  ],
+  "passed_fixed": 25,
+  "created": "2020-05-18 02:50:11",
+  "license": "MIT License"
+ },
+ {
+  "id": "ilevkivskyi__com2ann-21",
+  "repo": "ilevkivskyi/com2ann",
+  "base": "bb8a37fa473060623ff4589b3cf3f4ebf4f1eb09",
+  "file": "src/com2ann.py",
+  "functions": {
+   "wrap_function_header": [
+    457,
+    504
+   ]
+  },
+  "tests": [
+   "src/test_com2ann.py"
+  ],
+  "f2p": [
+   "src/test_com2ann.py::FunctionTestCase::test_wrap_lines"
+  ],
+  "passed_fixed": 38,
+  "created": "2019-06-12 01:01:12",
+  "license": "MIT License"
+ },
+ {
+  "id": "Nicoretti__crc-153",
+  "repo": "Nicoretti/crc",
+  "base": "8d928145df5caf588d9ff5af83bd72feb241fd1e",
+  "file": "src/crc/_crc.py",
+  "functions": {
+   "BasicRegister.digest": [
+    252,
+    258
+   ]
+  },
+  "tests": [
+   "test/unit/regression/test_unstable_digest.py"
+  ],
+  "f2p": [
+   "test/unit/regression/test_unstable_digest.py::test_digest_is_stable[Crc16.MODBUS-10-21978]",
+   "test/unit/regression/test_unstable_digest.py::test_digest_is_stable[Crc32.AUTOSAR-10-1260180594]",
+   "test/unit/regression/test_unstable_digest.py::test_digest_is_stable[Crc32.CRC32-10-472456355]",
+   "test/unit/regression/test_unstable_digest.py::test_digest_is_stable[Crc8.BLUETOOTH-10-81]",
+   "test/unit/regression/test_unstable_digest.py::test_digest_is_stable[Crc8.MAXIM_DOW-10-158]",
+   "test/unit/regression/test_unstable_digest.py::test_original_regression"
+  ],
+  "passed_fixed": 17,
+  "created": "2024-04-14 08:21:29",
+  "license": "BSD 2-Clause \"Simplified\" License"
+ },
+ {
+  "id": "DevoInc__python-sdk-109",
+  "repo": "DevoInc/python-sdk",
+  "base": "805bb8561837e83ced05d8326e5cd24658a870ba",
+  "file": "devo/sender/lookup.py",
+  "functions": {
+   "Lookup.send_headers": [
+    64,
+    78
+   ],
+   "Lookup.list_to_headers": [
+    307,
+    348
+   ],
+   "Lookup.process_fields": [
+    359,
+    373
+   ]
+  },
+  "tests": [
+   "tests/sender/cli.py",
+   "tests/sender/send_lookup.py"
+  ],
+  "f2p": [
+   "tests/sender/send_lookup.py::TestLookup::test_process_fields_does_not_modify_arguments"
+  ],
+  "passed_fixed": 4,
+  "created": "2021-11-22 15:30:15",
+  "license": "MIT License"
+ },
+ {
+  "id": "christiansandberg__canopen-446",
+  "repo": "christiansandberg/canopen",
+  "base": "5367d83ec953e2eaefcbf654ca3f6b65c8ee088c",
+  "file": "canopen/pdo/base.py",
+  "functions": {
+   "PdoMap.__getitem__": [
+    217,
+    230
+   ],
+   "PdoMap.read": [
+    316,
+    370
+   ],
+   "PdoMap.save": [
+    372,
+    426
+   ],
+   "PdoMap.remote_request": [
+    519,
+    524
+   ],
+   "PdoVariable.set_data": [
+    576,
+    607
+   ]
+  },
+  "tests": [
+   "test/test_pdo.py"
+  ],
+  "f2p": [
+   "test/test_pdo.py::TestPDO::test_save_pdo"
+  ],
+  "passed_fixed": 2,
+  "created": "2024-05-27 09:13:52",
+  "license": "MIT License"
+ },
+ {
+  "id": "tkrajina__gpxpy-282",
+  "repo": "tkrajina/gpxpy",
+  "base": "017d9961ee9aa86ccdbf5bb50a4e2341d5c42f4b",
+  "file": "gpxpy/gpxfield.py",
+  "functions": {
+   "GPXExtensionsField._ETree_to_xml": [
+    372,
+    422
+   ]
+  },
+  "tests": [
+   "test.py"
+  ],
+  "f2p": [
+   "test.py::GPXTests::test_xml_chars_encode_decode_extensions"
+  ],
+  "passed_fixed": 141,
+  "created": "2024-06-10 18:06:51",
+  "license": "Apache License 2.0"
+ },
+ {
+  "id": "stfc__fparser-378",
+  "repo": "stfc/fparser",
+  "base": "a9c7a7df29b96cf8d4e7c6d6a80f6b39aa946291",
+  "file": "src/fparser/two/Fortran2003.py",
+  "functions": {
+   "Program.match": [
+    274,
+    311
+   ]
+  },
+  "tests": [
+   "src/fparser/two/tests/fortran2003/test_program_r201.py"
+  ],
+  "f2p": [
+   "src/fparser/two/tests/fortran2003/test_program_r201.py::test_only_comments"
+  ],
+  "passed_fixed": 18,
+  "created": "2022-09-14 16:20:06",
+  "license": "BSD License"
+ },
+ {
+  "id": "python-tap__tappy-112",
+  "repo": "python-tap/tappy",
+  "base": "015c21c1a98b88f23844a44e346604f2398b11d5",
+  "file": "tap/parser.py",
+  "functions": {
+   "Parser._extract_yaml_block": [
+    177,
+    191
+   ]
+  },
+  "tests": [
+   "tap/tests/test_parser.py"
+  ],
+  "f2p": [
+   "tap/tests/test_parser.py::TestParser::test_parses_yaml_more_complex"
+  ],
+  "passed_fixed": 27,
+  "created": "2020-05-09 16:50:51",
+  "license": "BSD 2-Clause \"Simplified\" License"
+ },
+ {
+  "id": "pavdmyt__yaspin-35",
+  "repo": "pavdmyt/yaspin",
+  "base": "dd2fd2187fbdef81aede3ea6d2053c1ccd2d8034",
+  "file": "yaspin/core.py",
+  "functions": {
+   "Yaspin.__init__": [
+    46,
+    90
+   ],
+   "Yaspin.hide": [
+    245,
+    258
+   ],
+   "Yaspin.show": [
+    260,
+    270
+   ],
+   "Yaspin.write": [
+    272,
+    286
+   ],
+   "Yaspin._freeze": [
+    301,
+    309
+   ],
+   "Yaspin._spin": [
+    311,
+    329
+   ]
+  },
+  "tests": [
+   "tests/test_in_out.py"
+  ],
+  "f2p": [
+   "tests/test_in_out.py::test_spinner_write_race_condition"
+  ],
+  "passed_fixed": 833,
+  "created": "2019-04-18 15:28:04",
+  "license": "MIT License"
+ },
+ {
+  "id": "maxfischer2781__asyncstdlib-49",
+  "repo": "maxfischer2781/asyncstdlib",
+  "base": "2b7038d1f3e93c39ef5e6490e3566b79b632febe",
+  "file": "asyncstdlib/functools.py",
+  "functions": {
+   "CachedProperty._get_attribute": [
+    118,
+    126
+   ]
+  },
+  "tests": [
+   "unittests/test_functools.py"
+  ],
+  "f2p": [
+   "unittests/test_functools.py::test_cache_property_order"
+  ],
+  "passed_fixed": 19,
+  "created": "2021-06-27 12:54:36",
+  "license": "MIT License"
+ },
+ {
+  "id": "barrust__pyspellchecker-87",
+  "repo": "barrust/pyspellchecker",
+  "base": "aa9668243fef58ff62c505a727b4a7284b81f42a",
+  "file": "spellchecker/utils.py",
+  "functions": {
+   "_parse_into_words": [
+    66,
+    72
+   ]
+  },
+  "tests": [
+   "tests/spellchecker_test.py"
+  ],
+  "f2p": [
+   "tests/spellchecker_test.py::TestSpellChecker::test_split_words"
+  ],
+  "passed_fixed": 36,
+  "created": "2021-02-22 20:09:34",
+  "license": "MIT License"
+ },
+ {
+  "id": "omni-us__jsonargparse-707",
+  "repo": "omni-us/jsonargparse",
+  "base": "e90e8e088cfd006ca416dd4ad2df742f63d4fdd8",
+  "file": "jsonargparse/_actions.py",
+  "functions": {
+   "ActionParser._move_parser_actions": [
+    539,
+    592
+   ]
+  },
+  "tests": [
+   "jsonargparse_tests/test_signatures.py"
+  ],
+  "f2p": [
+   "jsonargparse_tests/test_signatures.py::test_add_class_and_action_parser"
+  ],
+  "passed_fixed": 39,
+  "created": "2025-04-16 05:25:35",
+  "license": "MIT License"
+ },
+ {
+  "id": "aio-libs__multidict-628",
+  "repo": "aio-libs/multidict",
+  "base": "9dde0bd53dc238e585eb1c3b86bc89539782e29e",
+  "file": "multidict/_multidict_py.py",
+  "functions": {
+   "_ViewBase.__init__": [
+    436,
+    438
+   ],
+   "_ItemsView.__iter__": [
+    453,
+    454
+   ],
+   "_ItemsView._iter": [
+    456,
+    460
+   ],
+   "_ValuesView.__iter__": [
+    477,
+    478
+   ],
+   "_ValuesView._iter": [
+    480,
+    484
+   ],
+   "_KeysView.__iter__": [
+    501,
+    502
+   ],
+   "_KeysView._iter": [
+    504,
+    508
+   ]
+  },
+  "tests": [
+   "tests/test_mutable_multidict.py"
+  ],
+  "f2p": [
+   "tests/test_mutable_multidict.py::TestCIMutableMultiDict::test_issue_620_items[multidict._multidict_py]",
+   "tests/test_mutable_multidict.py::TestCIMutableMultiDict::test_issue_620_keys[multidict._multidict_py]",
+   "tests/test_mutable_multidict.py::TestCIMutableMultiDict::test_issue_620_values[multidict._multidict_py]"
+  ],
+  "passed_fixed": 51,
+  "created": "2021-09-30 11:45:10",
+  "license": "Apache License 2.0"
+ },
+ {
+  "id": "doccano__doccano-1558",
+  "repo": "doccano/doccano",
+  "base": "0d7bf054e619c144ec84fcf18f9457af8822a204",
+  "file": "backend/api/views/download/writer.py",
+  "functions": {
+   "CsvWriter.create_line": [
+    83,
+    89
+   ],
+   "FastTextWriter.create_line": [
+    145,
+    149
+   ]
+  },
+  "tests": [
+   "backend/api/tests/download/test_writer.py"
+  ],
+  "f2p": [
+   "backend/api/tests/download/test_writer.py::TestCSVWriter::test_label_order"
+  ],
+  "passed_fixed": 4,
+  "created": "2021-11-12 01:01:49",
+  "license": "MIT License"
+ },
+ {
+  "id": "lundberg__respx-206",
+  "repo": "lundberg/respx",
+  "base": "019a8a839193af265b15c92a2b7f8dec67c6cb65",
+  "file": "respx/patterns.py",
+  "functions": {
+   "M": [
+    503,
+    545
+   ]
+  },
+  "tests": [
+   "tests/test_patterns.py"
+  ],
+  "f2p": [
+   "tests/test_patterns.py::test_m_pattern[kwargs1-https://foo.bar/?x=y-False]"
+  ],
+  "passed_fixed": 103,
+  "created": "2022-05-24 10:48:35",
+  "license": "BSD 3-Clause \"New\" or \"Revised\" License"
+ },
+ {
+  "id": "Open-EO__openeo-pg-parser-python-7",
+  "repo": "Open-EO/openeo-pg-parser-python",
+  "base": "fbc4daccbc518e19099a72b9891530c57de9fc17",
+  "file": "src/openeo_pg_parser_python/translate_process_graph.py",
+  "functions": {
+   "translate_graph": [
+    217,
+    231
+   ]
+  },
+  "tests": [
+   "tests/test_translate_pg.py"
+  ],
+  "f2p": [
+   "tests/test_translate_pg.py::PGTranslateTester::test_pg_not_found"
+  ],
+  "passed_fixed": 1,
+  "created": "2019-12-05 10:35:30",
+  "license": "Apache License 2.0"
+ },
+ {
+  "id": "django__asgiref-471",
+  "repo": "django/asgiref",
+  "base": "b7aaa795fbbea7ca88458279cf8302533d249101",
+  "file": "asgiref/sync.py",
+  "functions": {
+   "AsyncToSync.__call__": [
+    164,
+    254
+   ],
+   "AsyncToSync.main_wrap": [
+    299,
+    339
+   ]
+  },
+  "tests": [
+   "tests/test_sync.py"
+  ],
+  "f2p": [
+   "tests/test_sync.py::test_async_to_sync_overlapping_kwargs"
+  ],
+  "passed_fixed": 18,
+  "created": "2024-09-29 18:27:32",
+  "license": "BSD 3-Clause \"New\" or \"Revised\" License"
+ },
+ {
+  "id": "goerz__zip_files-5",
+  "repo": "goerz/zip_files",
+  "base": "8eda31078c4dc1274b2acb0354942741313f311b",
+  "file": "src/zip_files/backend.py",
+  "functions": {
+   "zip_files": [
+    190,
+    261
+   ],
+   "_add_to_zip": [
+    264,
+    307
+   ]
+  },
+  "tests": [
+   "tests/test_zip_files.py"
+  ],
+  "f2p": [
+   "tests/test_zip_files.py::test_zip_files_preserve_executable"
+  ],
+  "passed_fixed": 10,
+  "created": "2021-04-21 05:34:34",
+  "license": "BSD License"
+ },
+ {
+  "id": "mesonbuild__meson-14291",
+  "repo": "mesonbuild/meson",
+  "base": "4386e2afe17f8a399d7c202476261c760cdce1e3",
+  "file": "mesonbuild/options.py",
+  "functions": {
+   "OptionStore.get_value_object_for": [
+    806,
+    828
+   ]
+  },
+  "tests": [
+   "unittests/optiontests.py"
+  ],
+  "f2p": [
+   "unittests/optiontests.py::OptionTests::test_project_yielding_not_defined_in_top_project"
+  ],
+  "passed_fixed": 11,
+  "created": "2025-02-22 12:41:28",
+  "license": "Apache License 2.0"
+ },
+ {
+  "id": "kiorky__croniter-13",
+  "repo": "kiorky/croniter",
+  "base": "95ea501bd97df25334d804fdf3c526eb17b09be9",
+  "file": "src/croniter/croniter.py",
+  "functions": {
+   "croniter.set_current": [
+    178,
+    187
+   ]
+  },
+  "tests": [
+   "src/croniter/tests/test_croniter.py"
+  ],
+  "f2p": [
+   "src/croniter/tests/test_croniter.py::CroniterTest::test_issue_12"
+  ],
+  "passed_fixed": 80,
+  "created": "2022-02-18 09:44:24",
+  "license": "MIT License"
+ },
+ {
+  "id": "Sceptre__sceptre-1249",
+  "repo": "Sceptre/sceptre",
+  "base": "880fba9bd11e5167adfee0167608aede2439228a",
+  "file": "sceptre/resolvers/__init__.py",
+  "functions": {
+   "ResolvableContainerProperty.get_resolved_value": [
+    199,
+    244
+   ]
+  },
+  "tests": [
+   "tests/test_resolvers/test_resolver.py"
+  ],
+  "f2p": [
+   "tests/test_resolvers/test_resolver.py::TestResolvableContainerPropertyDescriptor::test_get__resolvers_resolves_to_none__value_is_list__deletes_all_items_from_list",
+   "tests/test_resolvers/test_resolver.py::TestResolvableContainerPropertyDescriptor::test_get__resolvers_resolves_to_none__value_is_list__deletes_those_items_from_list"
+  ],
+  "passed_fixed": 42,
+  "created": "2022-07-22 15:10:39",
+  "license": "Apache License 2.0"
+ },
+ {
+  "id": "pypa__auditwheel-367",
+  "repo": "pypa/auditwheel",
+  "base": "68aad23937225a629d70cb4b3e224abd07f16f44",
+  "file": "src/auditwheel/tools.py",
+  "functions": {
+   "dir2zip": [
+    53,
+    87
+   ]
+  },
+  "tests": [
+   "tests/unit/test_tools.py"
+  ],
+  "f2p": [
+   "tests/unit/test_tools.py::test_dir2zip_deflate"
+  ],
+  "passed_fixed": 8,
+  "created": "2022-01-07 22:20:14",
+  "license": "MIT License"
+ },
+ {
+  "id": "awdeorio__mailmerge-135",
+  "repo": "awdeorio/mailmerge",
+  "base": "930bc506f0f8d0c9c057019c399a491c1641909c",
+  "file": "mailmerge/__main__.py",
+  "functions": {
+   "read_csv_database": [
+    258,
+    278
+   ]
+  },
+  "tests": [
+   "tests/test_main.py"
+  ],
+  "f2p": [
+   "tests/test_main.py::test_database_bom"
+  ],
+  "passed_fixed": 26,
+  "created": "2021-07-19 19:08:23",
+  "license": "MIT License"
+ },
+ {
+  "id": "csdms__model_metadata-30",
+  "repo": "csdms/model_metadata",
+  "base": "9a319b4e12a6ea844f3c9050bfa12efa11d868ac",
+  "file": "src/model_metadata/model_parameter.py",
+  "functions": {
+   "NumberParameter.__init__": [
+    229,
+    254
+   ],
+   "IntParameter.__init__": [
+    378,
+    390
+   ]
+  },
+  "tests": [
+   "tests/parameter_test.py"
+  ],
+  "f2p": [
+   "tests/parameter_test.py::test_float_parameter[3.14_0]",
+   "tests/parameter_test.py::test_float_parameter[3.14_1]",
+   "tests/parameter_test.py::test_int_parameter[1973.0]",
+   "tests/parameter_test.py::test_int_parameter[1973.5]"
+  ],
+  "passed_fixed": 6,
+  "created": "2024-01-30 03:50:31",
+  "license": "MIT License"
+ },
+ {
+  "id": "Turbo87__utm-110",
+  "repo": "Turbo87/utm",
+  "base": "e45377c40c36b729618230a9320e441062c94e6a",
+  "file": "utm/conversion.py",
+  "functions": {
+   "latlon_to_zone_number": [
+    301,
+    323
+   ]
+  },
+  "tests": [
+   "test/test_utm.py"
+  ],
+  "f2p": [
+   "test/test_utm.py::test_from_latlon[latlon10-utm10-utm_kw10]",
+   "test/test_utm.py::test_from_latlon_zones[0-180-1-N]",
+   "test/test_utm.py::test_from_latlon_zones[84-180-1-X]"
+  ],
+  "passed_fixed": 107,
+  "created": "2023-11-15 07:14:05",
+  "license": "MIT License"
+ },
+ {
+  "id": "tobgu__pyrsistent-281",
+  "repo": "tobgu/pyrsistent",
+  "base": "b091106b970fc45e0e0bee7fdb9484a80f3510ec",
+  "file": "pyrsistent/_helpers.py",
+  "functions": {
+   "freeze": [
+    6,
+    45
+   ]
+  },
+  "tests": [
+   "tests/freeze_test.py"
+  ],
+  "f2p": [
+   "tests/freeze_test.py::test_freeze_recurse_in_defaultdict_values"
+  ],
+  "passed_fixed": 26,
+  "created": "2023-10-14 06:38:53",
+  "license": "MIT License"
+ },
+ {
+  "id": "numpy__numpydoc-500",
+  "repo": "numpy/numpydoc",
+  "base": "ecd24ab011634fd16cd7d811fd4adad3f305073c",
+  "file": "numpydoc/validate.py",
+  "functions": {
+   "Validator.source_file_name": [
+    277,
+    290
+   ],
+   "Validator.source_file_def_line": [
+    292,
+    313
+   ]
+  },
+  "tests": [
+   "numpydoc/tests/test_validate.py"
+  ],
+  "f2p": [
+   "numpydoc/tests/test_validate.py::TestValidatorClass::test_source_file_def_line_with_decorators[numpydoc.tests.test_validate.DecoratorClass.test_cached_property-1565]",
+   "numpydoc/tests/test_validate.py::TestValidatorClass::test_source_file_def_line_with_decorators[numpydoc.tests.test_validate.DecoratorClass.test_property-1560]",
+   "numpydoc/tests/test_validate.py::TestValidatorClass::test_source_file_name_with_properties[numpydoc.tests.test_validate.DecoratorClass.test_cached_property-/snapshot/numpydoc/tests/test_validate.py]",
+   "numpydoc/tests/test_validate.py::TestValidatorClass::test_source_file_name_with_properties[numpydoc.tests.test_validate.DecoratorClass.test_property-/snapshot/numpydoc/tests/test_validate.py]"
+  ],
+  "passed_fixed": 94,
+  "created": "2023-08-30 15:37:11",
+  "license": "BSD License"
+ },
+ {
+  "id": "thesimj__envyaml-10",
+  "repo": "thesimj/envyaml",
+  "base": "7fa3fe20524bada64bad7db2008ee872a8ccde09",
+  "file": "envyaml/envyaml.py",
+  "functions": {
+   "EnvYAML.__read_env_file": [
+    120,
+    147
+   ]
+  },
+  "tests": [
+   "tests/test_envyaml.py"
+  ],
+  "f2p": [
+   "tests/test_envyaml.py::test_it_should_access_all_keys_in_config",
+   "tests/test_envyaml.py::test_it_should_access_keys_and_lists",
+   "tests/test_envyaml.py::test_it_should_convert_config_to_dict",
+   "tests/test_envyaml.py::test_it_should_get_default_values",
+   "tests/test_envyaml.py::test_it_should_get_lists_values_by_number",
+   "tests/test_envyaml.py::test_it_should_parser_environment_inside_array_and_object",
+   "tests/test_envyaml.py::test_it_should_populate_env_variable",
+   "tests/test_envyaml.py::test_it_should_proper_complex_variable",
+   "tests/test_envyaml.py::test_it_should_proper_complex_variable_2",
+   "tests/test_envyaml.py::test_it_should_proper_handle_dollar_sign_with_number",
+   "tests/test_envyaml.py::test_it_should_raise_key_error_when_no_values",
+   "tests/test_envyaml.py::test_it_should_read_config_from_env_variable",
+   "tests/test_envyaml.py::test_it_should_read_custom_file",
+   "tests/test_envyaml.py::test_it_should_read_env_file",
+   "tests/test_envyaml.py::test_it_should_return_dict_on_export",
+   "tests/test_envyaml.py::test_it_should_return_proper_formatted_string",
+   "tests/test_envyaml.py::test_it_should_use_default_value"
+  ],
+  "passed_fixed": 29,
+  "created": "2020-12-22 21:23:55",
+  "license": "MIT License"
+ },
+ {
+  "id": "ethereum__py_ecc-6",
+  "repo": "ethereum/py_ecc",
+  "base": "812722660d87c5c7366b1b4927dbf49a8ecbf3f9",
+  "file": "py_ecc/secp256k1/secp256k1.py",
+  "functions": {
+   "safe_ord": [
+    9,
+    10
+   ]
+  },
+  "tests": [
+   "tests/test_secp256k1.py"
+  ],
+  "f2p": [
+   "tests/test_secp256k1.py::test_issue_4_bug"
+  ],
+  "passed_fixed": 3,
+  "created": "2017-11-15 03:22:45",
+  "license": "MIT License"
+ },
+ {
+  "id": "vidstige__ar-17",
+  "repo": "vidstige/ar",
+  "base": "e0275f79281c1cc5d9f3f4622b8de3f76cf95a42",
+  "file": "ar/archive.py",
+  "functions": {
+   "lookup": [
+    76,
+    79
+   ]
+  },
+  "tests": [
+   "ar/tests/test_roundtrip.py",
+   "ar/tests/test_windows.py"
+  ],
+  "f2p": [
+   "ar/tests/test_windows.py::test_list",
+   "ar/tests/test_windows.py::test_read_binary",
+   "ar/tests/test_windows.py::test_seek_basic",
+   "ar/tests/test_windows.py::test_tell"
+  ],
+  "passed_fixed": 5,
+  "created": "2024-09-09 19:10:53",
+  "license": null
+ },
+ {
+  "id": "sayanarijit__expandvars-41",
+  "repo": "sayanarijit/expandvars",
+  "base": "128143fb31af000679e71d7cee876b71879fe664",
+  "file": "expandvars.py",
+  "functions": {
+   "expand_default": [
+    388,
+    409
+   ]
+  },
+  "tests": [
+   "tests/test_expandvars.py"
+  ],
+  "f2p": [
+   "tests/test_expandvars.py::test_expandvars_get_default"
+  ],
+  "passed_fixed": 24,
+  "created": "2021-04-08 17:36:25",
+  "license": "MIT License"
+ },
+ {
+  "id": "andrewgodwin__urlman-12",
+  "repo": "andrewgodwin/urlman",
+  "base": "a750ba9a9922b32d46a90f8a2e69cea7f1103296",
+  "file": "urlman.py",
+  "functions": {
+   "UrlsMetaclass.__get__": [
+    53,
+    54
+   ],
+   "Urls.__init__": [
+    65,
+    69
+   ]
+  },
+  "tests": [
+   "test_urlman.py"
+  ],
+  "f2p": [
+   "test_urlman.py::test_qualname"
+  ],
+  "passed_fixed": 16,
+  "created": "2020-12-25 08:03:05",
+  "license": "Apache License 2.0"
+ },
+ {
+  "id": "pypa__cibuildwheel-1613",
+  "repo": "pypa/cibuildwheel",
+  "base": "e5d0cc0b0d37d20a053b85112e4e1f137079c85e",
+  "file": "cibuildwheel/projectfiles.py",
+  "functions": {
+   "Analyzer.visit_keyword": [
+    21,
+    30
+   ]
+  },
+  "tests": [
+   "unit_test/projectfiles_test.py"
+  ],
+  "f2p": [
+   "unit_test/projectfiles_test.py::test_read_setup_py_if_main",
+   "unit_test/projectfiles_test.py::test_read_setup_py_if_main_reversed"
+  ],
+  "passed_fixed": 12,
+  "created": "2023-09-13 19:47:54",
+  "license": "BSD 2-clause license"
+ },
+ {
+  "id": "encode__typesystem-122",
+  "repo": "encode/typesystem",
+  "base": "2e9dc5671d72fde45a1684cc28434b56ee3eda06",
+  "file": "typesystem/json_schema.py",
+  "functions": {
+   "from_json_schema": [
+    110,
+    147
+   ],
+   "to_json_schema": [
+    402,
+    575
+   ]
+  },
+  "tests": [
+   "tests/test_schemas.py"
+  ],
+  "f2p": [
+   "tests/test_schemas.py::test_definitions_to_json_schema",
+   "tests/test_schemas.py::test_nested_schema_to_json_schema"
+  ],
+  "passed_fixed": 18,
+  "created": "2021-11-18 08:48:50",
+  "license": "BSD 3-Clause \"New\" or \"Revised\" License"
+ }
+]

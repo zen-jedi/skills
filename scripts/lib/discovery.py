@@ -23,6 +23,7 @@ FIELDS = (
     "public_functions", "example_owners", "assertion_lines", "direct_assertions", "runner_assertions",
     "contract_hints", "package_exports", "callable_export", "script_lines", "saved_assertions", "item_assertions",
     "parameter_assertions", "text_calls", "boolean_assertions", "boolean_defaults", "switch_inputs",
+    "generator_assertions",
 )
 
 # Cache schema of the static inventory. Generation 2 adds the review ballot
@@ -201,11 +202,11 @@ def _observe(source, path, timeout, findings, gaps, local, test=None, boundary=F
 
 def _review_input(rows, gaps, leads):
     """Deliver whole replay observations, reserving space for controls on implicated APIs."""
-    failed = {(r["path"], r["name"]) for r in rows if r["status"] == "defect" and not r.get("switch_check")}
+    failed = {(r["path"], r["name"]) for r in rows if r["status"] == "defect" and not r.get("switch_check") and not r.get("generator_check")}
     seen = set()
     selected = []
     for r in sorted(rows, key=lambda r: (
-        bool(r.get("switch_check")), bool(r.get("boolean_check")), bool(r.get("rstrip_check")),
+        bool(r.get("generator_check")), bool(r.get("switch_check")), bool(r.get("boolean_check")), bool(r.get("rstrip_check")),
         r["status"] != "defect", (r["path"], r["name"]) not in failed,
     )):
         key = (r["path"], r["name"], r["status"])
@@ -231,7 +232,7 @@ def _unittest_shadowed(areas):
 
 
 def _saved_lines(areas):
-    fields = ("saved_assertions", "item_assertions", "parameter_assertions")
+    fields = ("saved_assertions", "item_assertions", "parameter_assertions", "generator_assertions")
     return {a["path"]: [line for key in fields for line in a.get(key, ())]
             for a in areas if any(a.get(key) for key in fields)}
 
@@ -584,7 +585,8 @@ def _interventions(source, findings, timeout, gaps):
         # Spare comparisons establish only a disagreement.
         # Keep them outside the bounded batch so earlier evidence cannot be displaced.
         if (row["status"] in ("defect", "guarded") and not row.get("contract_probe")
-            and not row.get("rstrip_check") and not row.get("boolean_check") and not row.get("switch_check"))
+            and not row.get("rstrip_check") and not row.get("boolean_check") and not row.get("switch_check")
+            and not row.get("generator_check"))
     ]
     # Do not drop a conflicting oracle just to fit the batch.
     if len(cases) > 64:

@@ -50,6 +50,8 @@ def check(report: dict) -> dict:
                 continue
         elif item["doc"] in HISTORICAL_DOCS:
             continue
+        elif item["reason"] == "removed_or_renamed_symbol" and item["file"].startswith("tests/"):
+            continue  # documents describe no test helpers: `run` or `plan` there is another word
         bad.append(item)
     links = [link for link in report["links"] if not link["ok"] and link["source_file"] not in HISTORICAL_DOCS]
     return {"ok": not (links or bad), "range": drift["base_ref"], "links_checked": len(report["links"]),

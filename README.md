@@ -436,6 +436,8 @@ A successful survey command exits 0 and returns its coverage status. Unavailable
 
 ### Review from a bounded packet
 
+LCB makes no claim that this review finds bugs: on 60 real bugs from 60 projects it found none ([decision](docs/adr/0003-blind-review.md)). It explains examples that already fail.
+
 For a single OpenCode turn, prepare the evidence at the reviewed commit and keep the original reply alongside it.
 
 ```sh
