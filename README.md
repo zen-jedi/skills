@@ -309,7 +309,7 @@ For C, `review start --ref HEAD --polyglot` reads lowercase `.c` and `.h` files.
 It follows directly included, quoted headers relative to the including file.
 A direct call needs a visible definition or a declaration with a unique external
 definition in the indexed files. File-local functions stay local, and an included
-header can supply a static inline definition. The map marks `main` as an entrypoint.
+header can supply a static inline definition. The map marks a main function as an entrypoint.
 Pointers, member calls, macros, conditional branches and missing headers can
 leave unresolved evidence. The analyzer recognizes simple header guards. It
 does not expand macros, search compiler include paths, resolve transitive

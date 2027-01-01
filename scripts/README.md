@@ -22,7 +22,7 @@
 ## Side Effects
 
 - **Process import state:** `[scripts/lcb.py:_SCRIPTS_DIR]` prepends the `scripts/` directory to `sys.path` if not already present.
-- **Process execution & stdio:** `[scripts/lcb.py:main]` delegates filesystem/git/subprocess work to the active subcommand handler in [`./lib/README.md`](./lib/README.md), writes structured error JSON to stdout via `[scripts/lib/git_ops.py:json_emit]`, logs unexpected exceptions to stderr via `[scripts/lib/git_ops.py:diag]`, and terminates via `SystemExit(main())` when executed as `__main__`.
+- **Process execution & stdio:** `[scripts/lcb.py:main]` delegates filesystem/git/subprocess work to the active subcommand handler in [`./lib/README.md`](./lib/README.md), writes structured error JSON to stdout via `[scripts/lib/git_ops.py:json_emit]`, logs unexpected exceptions to stderr via `[scripts/lib/git_ops.py:diag]`, and exits with the code of its entry function when executed as `__main__`.
 
 ## Verification
 
