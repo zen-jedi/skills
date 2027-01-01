@@ -1,12 +1,12 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://lcb.local/schemas/release_receipt.schema.json",
-  "title": "LCB final project or review verdict",
+  "title": "LCB final project verdict",
   "type": "object",
   "required": ["schema_version", "route", "artifact", "checker_sha256", "checker_files", "inputs", "results", "replay", "problems", "status"],
   "properties": {
     "schema_version": {"const": "1.0"},
-    "route": {"enum": ["project", "review"]},
+    "route": {"const": "project"},
     "artifact": {
       "type": "object", "required": ["commit", "tree"],
       "properties": {"commit": {"$ref":"#/$defs/git"}, "tree": {"$ref":"#/$defs/git"}}
@@ -20,7 +20,7 @@
         "properties": {
           "requirement_sha256": {"$ref": "#/$defs/hash"},
           "evidence_sha256": {"$ref": "#/$defs/hash"},
-          "outcome": {"enum": ["passed", "failed", "guarded", "defect", "hypothesis"]}
+          "outcome": {"enum": ["passed", "failed"]}
         }
       }
     },

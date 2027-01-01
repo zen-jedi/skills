@@ -730,8 +730,8 @@ def test_lcb_subcommands_review_fixes(cmd: str, expected: list[str]) -> None:
 
 def test_lcb_known_subcommands_come_from_this_repos_parser() -> None:
     known = run_eval.lcb_known_subcommands()
-    assert {"triage", "scope", "verify", "guard", "prove-test", "review", "project"} <= known
-    assert not {"help", "lock-tests", "frobnicate"} & known
+    assert {"triage", "scope", "verify", "guard", "prove-test", "project"} <= known
+    assert not {"help", "review", "lock-tests", "frobnicate"} & known
 
 
 def _fake_lcb_repo(root: Path, *subcommands: str) -> Path:
@@ -779,7 +779,6 @@ def test_lcb_subcommands_follow_the_lcb_repo_under_evaluation(tmp_path: Path) ->
     [
         ("scope frobnicate", []),
         ("scope", []),
-        ("review --pretty", []),
         ("project --repo example frobnicate", []),
         ("--pretty scope --repo 'a b' show", ["scope"]),
         ("--repo=x project --pretty spec-check --spec a.json", ["project"]),

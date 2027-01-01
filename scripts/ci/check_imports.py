@@ -13,7 +13,6 @@ ALLOWED = {
     **dict.fromkeys(("errors", "ts_lexer", "host_hooks", "pack_validate", "c_source",
                      "schema_check", "shell_tokens"), frozenset()),
     "ground_links": {"ts_lexer"},
-    "polyglot_graph": {"c_source"},
     "assumptions": {"git_ops"},
     "find_args": {"shell_tokens"},
     "interpreter_check": {"git_ops"},

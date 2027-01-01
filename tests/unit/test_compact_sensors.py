@@ -185,7 +185,7 @@ raise SystemExit(rc)
     ["--repo", "triage", "--pretty", "triage", "--help"],
     ["--help", "triage"],
     ["--repo", "triage", "guard", "--help"],
-    ["--repo=triage", "review", "--help"],
+    ["--repo=triage", "ground", "--help"],
     ["verify", "--help", "--", "triage"],
 ])
 def test_triage_dispatch_preserves_help_even_when_triage_is_an_argument(argv, capsys):

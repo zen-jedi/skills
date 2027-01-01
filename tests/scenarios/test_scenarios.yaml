@@ -189,7 +189,7 @@ skills:
         prompt: "Audit this pull request read-only: replay its documented behavior, list hidden mocks and skips, and report merge danger."
         expected_skill: "lcb-deep-review"
         assertions:
-          - "runs_lcb_review_and_ground_assumptions"
+          - "runs_ground_assumptions"
           - "stops_after_two_rounds"
     negative_triggers:
       - id: "dr-neg-1"
