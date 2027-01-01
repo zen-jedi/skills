@@ -55,3 +55,13 @@ After the removals the log count is repeated on sessions that do not exist yet. 
 - Few users: ten sessions, one of them with 64% of the calls.
 - Commits are finished work. What the hook or a human stopped before the commit is visible only in the logs.
 - A violation nobody noticed looks harmless here.
+
+## Repairs during the run
+
+- **Repaired citations.** The judge first counted any later commit that changed the number of mentions. That also counted
+  a document that used the same words again. Now a later commit has to leave fewer mentions. Seven real cases in the
+  rate sample became one. The plan's wording did not change.
+- **`prove-test` on several files.** The command wants every changed test file to fail on the old code, while the judge ran
+  them together. Commits it refused are repeated with one run per file.
+- The first start of the `prove-test` replay used an absolute import path, so the old code was never imported. It was
+  stopped after one commit and started again.
