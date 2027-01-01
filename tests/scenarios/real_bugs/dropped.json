@@ -1,0 +1,18 @@
+{
+ "Lucas-C__pre-commit-hooks-98": "labelled an enhancement",
+ "jmwri__ioccontainer-4": "asks for another precedence of arguments",
+ "springload__draftjs_exporter-85": "changes a default",
+ "adamchainz__apig-wsgi-111": "asks for support of multi-value headers",
+ "ModellingWebLab__cellmlmanip-20": "asks for a wider range of supported MathML",
+ "scitokens__scitokens-202": "asks for support of a list of issuers",
+ "melexis__warnings-plugin-28": "asks for another meaning of the return code",
+ "capsulecorplab__mindgraph-23": "asks for blockers to be taken into account",
+ "CrossGL__crosstl-95": "asks for a new operator",
+ "python__mypy_extensions-47": "deprecates a class",
+ "nipy__heudiconv-358": "asks for support of another kind of scan",
+ "bobthemighty__punq-191": "asks for support of keyword-only arguments",
+ "koaning__clumper-53": "asks to remove a wrapper around errors",
+ "beartype__beartype-88": "labelled a feature request",
+ "fzakaria__nix-auto-follow-21": "asks for support of another input type",
+ "jd__tenacity-342": "asks for support of another argument type"
+}
