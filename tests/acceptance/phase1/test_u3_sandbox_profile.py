@@ -263,24 +263,6 @@ def test_profile_creates_a_missing_hooks_dir(tmp_path: Path) -> None:
     assert "Edit(./.git/hooks/**)" in out["settings"]["permissions"]["deny"]
 
 
-def test_worktree_at_a_custom_path_is_recognised(tmp_path: Path) -> None:
-    repo = h.make_repo(tmp_path, with_policy=h.policy())
-    custom = tmp_path / "custom"
-    rc, out = h.lcb(repo, "worktree", "create", "beta", "--path", str(custom))
-    assert rc == 0, out
-    rc, out = h.lcb(custom, "triage", "--targets", "src/app.py", "--verification-cmd", h.PYTEST_CMD)
-    assert rc == 0, out
-    assert h.read_scope(custom)["base_ref"] == h.git(repo, "rev-parse", "HEAD").stdout.strip()
-
-    admin = [p for p in (repo / ".git" / "worktrees").iterdir() if (p / "commondir").exists()]
-    assert len(admin) == 1, admin
-    other = tmp_path / "other.git"
-    h.git(tmp_path, "init", "-q", "--bare", str(other))
-    (admin[0] / "commondir").write_text(f"{other}\n", encoding="utf-8")
-    rc, out = h.lcb(custom, "scope", "show")
-    assert rc == 3 and "unexpected_commondir" in h.violation_codes(out), out
-
-
 def _bind_null(path: Path, *cmd: str, cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     """Run cmd with /dev/null bound over path in a private mount namespace, as the Linux sandbox does."""
     script = 'mount --bind /dev/null "$0" && exec "$@"'

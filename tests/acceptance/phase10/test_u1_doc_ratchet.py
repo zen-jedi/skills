@@ -333,9 +333,9 @@ def test_negative_subcommand_discovery_empty_fails_closed(tmp_path: Path) -> Non
 
     # 1. Valid stdlib-only scripts/lcb.py whose build_parser registers subcommands opaquely (AST yields []).
     opaque_src = orig_src.replace(
-        "for module in (triage, guard, ground, worktree, pack, sandbox, run, review, project):\n"
+        "for module in (triage, guard, ground, prove_test, pack, sandbox, run, review, project):\n"
         "        module.register_subparsers(subparsers)",
-        "mods = [triage, guard, ground, worktree, pack, sandbox, run, review, project]\n"
+        "mods = [triage, guard, ground, prove_test, pack, sandbox, run, review, project]\n"
         "    for mod in mods:\n"
         "        getattr(mod, 'register_subparsers')(subparsers)",
         1,

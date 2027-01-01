@@ -81,15 +81,13 @@ def _scoped(repo: Path) -> None:
 
 READERS: dict[str, tuple[str, ...]] = {
     "run status": ("run", "status"),
-    "worktree land-check": ("worktree", "land-check", "--path", "{repo}"),
-    "worktree status": ("worktree", "status"),
     "ground --diff": ("ground", "--diff", "HEAD"),
     "guard --mode cli": ("guard", "--mode", "cli"),
     "triage": ("triage", "--dry-run", "--targets", "src/app.py", "--verification-cmd", h.PYTEST_CMD),
 }
 # Readers whose other git calls do not grow with the number of new files (`ground` reads each changed source
 # file, `guard` and `triage` classify each changed path).
-FLAT = {"run status", "worktree land-check", "worktree status"}
+FLAT = {"run status"}
 
 
 def _measure(tmp_path: Path, reader: str, n: int, *, with_policy: bool = True, kind: str = "empty_init"
@@ -101,8 +99,7 @@ def _measure(tmp_path: Path, reader: str, n: int, *, with_policy: bool = True, k
     if reader == "guard --mode cli":
         _scoped(repo)
     _files(repo, n, kind)
-    args = tuple(a.replace("{repo}", str(repo)) for a in READERS[reader])
-    rc, _out, reads, calls = _traced(repo, *args)
+    rc, _out, reads, calls = _traced(repo, *READERS[reader])
     return rc, reads, calls
 
 
@@ -144,20 +141,20 @@ def test_a_file_that_needs_no_policy_costs_no_read(tmp_path: Path, reader: str, 
 
 
 def test_the_next_listing_sees_a_new_policy(tmp_path: Path) -> None:
-    """Nothing is kept between listings: after a commit that adds `NOTICE` to the protected paths, an empty
-    `NOTICE` is a mount point for the next command, as it was a change before."""
+    """Nothing is kept between listings: after a commit that adds `src/notice.py` to the protected paths, an
+    empty `src/notice.py` is a mount point for the next command, as it was a change before."""
     repo = _repo(tmp_path, run=False)
-    notice = repo / "NOTICE"
+    notice = repo / "src" / "notice.py"
     notice.touch()
-    rc, out, _reads, _calls = _traced(repo, "worktree", "land-check", "--path", str(repo))
-    assert (rc, out.get("dirty_count")) == (3, 1), out
+    _rc, out, _reads, _calls = _traced(repo, "ground", "--diff", "HEAD")
+    assert out["diff_drift"]["changed_source_files"] == ["src/notice.py"], out
     notice.unlink()
-    data = h.policy(**{**POLICY, "protected_paths": [*POLICY["protected_paths"], "NOTICE"]})
+    data = h.policy(**{**POLICY, "protected_paths": [*POLICY["protected_paths"], "src/notice.py"]})
     h.write(repo, ".lcb-policy.json", json.dumps(data, indent=2) + "\n")
-    h.commit_all(repo, "protect NOTICE")
+    h.commit_all(repo, "protect src/notice.py")
     notice.touch()
-    rc, out, _reads, _calls = _traced(repo, "worktree", "land-check", "--path", str(repo))
-    assert (rc, out.get("ok"), out.get("dirty_count")) == (0, True, 0), out
+    rc, out, _reads, _calls = _traced(repo, "ground", "--diff", "HEAD")
+    assert (rc, out.get("ok"), out["diff_drift"]["changed_source_files"]) == (0, True, []), out
     h.start_run(repo, tmp_path)
     rc, out, _reads, _calls = _traced(repo, "run", "status")
     assert rc == 0 and out.get("next", {}).get("action") == "claim", out
@@ -169,8 +166,8 @@ def test_the_selection_is_unchanged(tmp_path: Path) -> None:
     _files(repo, 10)
     for rel in ("tests/test_later.py", "config/secret.json", "LICENSE", "deploy"):
         os.close(os.open(repo / rel, os.O_CREAT | os.O_WRONLY, 0o444))
-    rc, out, _reads, _calls = _traced(repo, "worktree", "land-check", "--path", str(repo))
-    assert (rc, out.get("dirty_count")) == (3, 10), out
+    _rc, out, _reads, _calls = _traced(repo, "ground", "--diff", "HEAD")
+    assert out["diff_drift"]["changed_source_files"] == [f"pkg/m{i}/__init__.py" for i in range(10)], out
 
 
 # --- Docs --------------------------------------------------------------------------------------------------------

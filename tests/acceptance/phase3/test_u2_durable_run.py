@@ -427,16 +427,12 @@ def test_an_unborn_build_starts_with_the_root_commit(tmp_path: Path) -> None:
     assert done["event"] == "integrated" and done["run"]["integrated_sha"] == root
 
 
-def test_runs_are_per_worktree_and_per_id(tmp_path: Path) -> None:
+def test_runs_are_per_id(tmp_path: Path) -> None:
     repo, initial = _start(tmp_path)
     token = _claim(repo)
     other = _run(repo, "start", "--id", "other", "--plan", str(_plan(tmp_path)))
     assert other["journal_ref"] == "refs/worktree/lcb-runs/other" and other["run"]["claim"] is None
     assert _run(repo, "status")["run"]["claim"]["token"] == token
-    linked = tmp_path / "linked"
-    rc, out = h.lcb(repo, "worktree", "create", "linked", "--path", str(linked))
-    assert rc == 0, out
-    assert _run(linked, "status", rc=2)["code"] == "run_not_found"
 
 
 # Phase 2 still holds for every git call `run` makes.
