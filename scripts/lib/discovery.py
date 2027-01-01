@@ -22,7 +22,7 @@ FIELDS = (
     "status", "reason", "evidence", "documented_examples", "example_leads", "_pytest_setup",
     "public_functions", "example_owners", "assertion_lines", "direct_assertions", "runner_assertions",
     "contract_hints", "package_exports", "callable_export", "script_lines", "saved_assertions", "item_assertions",
-    "parameter_assertions",
+    "parameter_assertions", "text_calls",
 )
 
 # Cache schema of the static inventory. Generation 2 adds the review ballot
@@ -204,7 +204,9 @@ def _review_input(rows, gaps, leads):
     failed = {(r["path"], r["name"]) for r in rows if r["status"] == "defect"}
     seen = set()
     selected = []
-    for r in sorted(rows, key=lambda r: (r["status"] != "defect", (r["path"], r["name"]) not in failed)):
+    for r in sorted(rows, key=lambda r: (
+        bool(r.get("rstrip_check")), r["status"] != "defect", (r["path"], r["name"]) not in failed,
+    )):
         key = (r["path"], r["name"], r["status"])
         if key in seen:
             continue
@@ -233,7 +235,7 @@ def _saved_lines(areas):
             for a in areas if any(a.get(key) for key in fields)}
 
 
-def _linked_tests(areas, edges, *, with_owners=False, standalone=False, parameter_pairs=None):
+def _linked_tests(areas, edges, *, with_owners=False, standalone=False, parameter_pairs=None, text_pairs=None):
     """Index prospective pytest owners once. Only replay can confirm an assertion."""
     assertions = {a["path"]: set(a["assertion_lines"]) for a in areas if a.get("assertion_lines")}
     direct = {a["path"]: set(a["direct_assertions"]) for a in areas if a.get("direct_assertions")}
@@ -242,7 +244,10 @@ def _linked_tests(areas, edges, *, with_owners=False, standalone=False, paramete
     runners = {}
     saved = {}
     parameters = {}
+    text = {}
     if standalone and not _unittest_shadowed(areas):
+        if text_pairs is not None:
+            text = {a["path"]: set(a["text_calls"]) for a in areas if a.get("text_calls")}
         if parameter_pairs is not None:
             parameters = {a["path"]: set(a["parameter_assertions"]) for a in areas if a.get("parameter_assertions")}
         saved = {a["path"]: set(a["saved_assertions"]) for a in areas if a.get("saved_assertions")}
@@ -262,7 +267,8 @@ def _linked_tests(areas, edges, *, with_owners=False, standalone=False, paramete
             continue
         local = edge["line"] in saved.get(test, ())
         literal = local or edge["line"] in direct.get(test, ())
-        if not literal and edge["line"] not in assertions.get(test, ()):
+        saved_return = edge["line"] in text.get(test, ())
+        if not saved_return and not literal and edge["line"] not in assertions.get(test, ()):
             continue
         path, separator, api = edge["target"].partition("::")
         if not separator and literal:
@@ -275,6 +281,10 @@ def _linked_tests(areas, edges, *, with_owners=False, standalone=False, paramete
                 break
             path = target
         if api not in public.get(path, ()):
+            continue
+        if saved_return:
+            # A call on a separate line must never buy a primary pair.
+            text_pairs.setdefault(path, {}).setdefault(test, set()).add(api)
             continue
         owner = edge["source"].rsplit("::", 1)[-1]
         named = owner == f"test_{api}" or owner.startswith(f"test_{api}_")
@@ -330,7 +340,7 @@ def _script_args(path, test, scripts, names, gaps):
     return {"script_names": sorted(names)}
 
 
-def _observe_extra(source, path, test, names, timeout, findings, gaps, *, scripts=(), saved_lines=(), parameters_only=False):
+def _observe_extra(source, path, test, names, timeout, findings, gaps, *, scripts=(), saved_lines=(), require=None):
     """Only new owners witnessed by this test can extend the primary evidence."""
     rows = []
     extra = _script_args(path, test, scripts, names, gaps)
@@ -339,7 +349,7 @@ def _observe_extra(source, path, test, names, timeout, findings, gaps, *, script
     _observe(source, path, timeout, rows, gaps, True, test, boundary=True, witness=True, **extra)
     confirmed = set()
     for row in rows:
-        if parameters_only and not row.get("parameter_check"):
+        if require and not row.get(require):
             continue
         name = row["name"].rsplit(".", 1)[-1] if row.get("script_replay") else row["name"]
         if ((row.get("source") == "test" or row.get("script_replay")) and name in names
@@ -509,7 +519,9 @@ def _interventions(source, findings, timeout, gaps):
     """Check a bounded batch twice, sharing a single additional time allowance."""
     cases = [
         i for i, row in enumerate(findings)
-        if row["status"] in ("defect", "guarded") and not row.get("contract_probe")
+        # File comparisons identify a disagreement, not a causal intervention.
+        # Keep them outside the bounded batch so earlier evidence cannot be displaced.
+        if row["status"] in ("defect", "guarded") and not row.get("contract_probe") and not row.get("rstrip_check")
     ]
     # Do not drop a conflicting oracle just to fit the batch.
     if len(cases) > 64:
@@ -604,9 +616,10 @@ def discover(args):
     reference = getattr(args, "preserve_behavior_from", None) if extended_pairing else None
     partial = extended_pairing and not reference and any(a.get("reason") == "submodule" for a in areas)
     parameter_pairs = {}
+    text_pairs = {}
     linked, owners_by_test, fallback = (
         _linked_tests(areas, mapped["edges"], with_owners=True, standalone=not reference and not partial,
-                      parameter_pairs=parameter_pairs)
+                      parameter_pairs=parameter_pairs, text_pairs=text_pairs)
         if extended_pairing else ({}, {}, {})
     )
 
@@ -687,6 +700,8 @@ def discover(args):
         areas.sort(key=fallback_priority)
 
     spare = []
+    text_spare = []
+    text_lines = {a["path"]: a["text_calls"] for a in areas if a.get("text_calls")}
     for area in areas:
         path = area["path"]
         for signal in area["evidence"]:
@@ -699,13 +714,14 @@ def discover(args):
                 planned.append(path)
                 continue
             reason = "budget_exhausted"
-        elif path in parameter_pairs and not area["reason"] and not is_test_path(path):
-            spare.append(path)
+        elif (path in parameter_pairs or path in text_pairs) and not area["reason"] and not is_test_path(path):
+            (spare if path in parameter_pairs else text_spare).append(path)
             continue
         else:
             reason = area["reason"] or "no_executable_docstring"
         gaps.append({"path": path, "reason": reason})
 
+    spare.extend(text_spare)
     # An explicit preservation request can use spare slots for changed modules
     # without a local test. Never displace a normal blind selection.
     if reference and len(planned) < args.budget:
@@ -781,11 +797,15 @@ def discover(args):
                     _observe_extra(source, path, test, names, args.timeout, findings, gaps, scripts=scripts,
                                    saved_lines=saved.get(test, ()))
                 for path in spare[:remaining]:
-                    pairs = parameter_pairs[path]
+                    text_only = path not in parameter_pairs
+                    pairs = (text_pairs if text_only else parameter_pairs)[path]
                     test = _paired_test(path, (), {t: len(names) for t, names in pairs.items()})
                     planned.append(path)
+                    lines = saved.get(test, [])
+                    if text_only:
+                        lines = [*lines, *text_lines[test]]
                     _observe_extra(source, path, test, pairs[test], args.timeout, findings, gaps,
-                                   saved_lines=saved[test], parameters_only=True)
+                                   saved_lines=lines, require="rstrip_check" if text_only else "parameter_check")
             if partial and not problem:
                 # A missing test tree is never a passing suite. In particular
                 # do not infer a defect from an opaque repr or exception.

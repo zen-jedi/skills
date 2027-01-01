@@ -22,6 +22,7 @@ from .contract_probe import (
     script_checks,
     surface,
     testcase_methods,
+    text_checks,
     unittest_tables,
 )
 from .git_ops import EXIT_CLI_ERROR, EXIT_INTERNAL, LcbError, is_test_path, run_git
@@ -481,6 +482,9 @@ def _example_inventory(module, source, area, *, contracts=False):
         for line, check in item_checks(module, lines):
             key = "parameter_assertions" if check.parameter else "item_assertions"
             area.setdefault(key, []).append(line)
+        text_calls = [check.call for check in text_checks(module, lines)]
+        if text_calls:
+            area["text_calls"] = text_calls
         saved = [line for line, _ in saved_expected_checks(module, lines)]
         if saved:
             area["saved_assertions"] = saved

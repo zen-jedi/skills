@@ -1264,6 +1264,81 @@ def _bound_function(scope, name, frame):
             and binding.__globals__ is frame.f_globals and frame.f_globals.get(name) is binding)
 
 
+class TextCheck(NamedTuple):
+    method: int
+    call: int
+    expected_call: int
+    assertion: int
+    package: str
+    name: str
+    helper: str
+    helper_line: int
+    path: str
+    keywords: str
+    stream: str
+    actual: str
+    expected: str
+
+
+def _rstrip_operand(expr):
+    match expr:
+        case ast.Call(func=ast.Attribute(value=ast.Name(id=name), attr="rstrip"), args=[], keywords=[]):
+            return name
+    return None
+
+
+def _read_call(stmt):
+    match stmt:
+        case ast.With(
+            items=[ast.withitem(
+                context_expr=ast.Call(func=ast.Name(id="open"), args=[ast.Name(id=path)], keywords=[]),
+                optional_vars=ast.Name(id=stream),
+            )],
+            body=[ast.Assign(targets=[ast.Name(id=actual)], value=ast.Call(
+                func=ast.Attribute(value=ast.Name(id=package), attr=name),
+                args=[ast.Call(func=ast.Attribute(value=ast.Name(id=fd), attr="read"), args=[], keywords=[])],
+                keywords=[ast.keyword(arg=None, value=ast.Name(id=keywords))],
+            )) as assignment],
+        ) if stream == fd and assignment.lineno == assignment.end_lineno:
+            return assignment.lineno, path, stream, actual, package, name, keywords
+    return None
+
+
+def text_checks(module, lines):
+    """A read, a saved API return and a separate helper result. Only replay can bind them."""
+    helpers = {f.name: f.lineno for f in module.body
+               if isinstance(f, ast.FunctionDef) and not f.decorator_list and len(f.args.args) == 1}
+    for fn in module.body:
+        if not (isinstance(fn, ast.FunctionDef) and fn.name.startswith("test_")
+                and len(fn.decorator_list) == 1 and len(fn.body) == 3):
+            continue
+        opened, saved, check = fn.body
+        read = _read_call(opened)
+        if not read:
+            continue
+        call, path, stream, actual, package, name, keywords = read
+        if [arg.arg for arg in fn.args.args] != [path, keywords]:
+            continue
+        match saved:
+            case ast.Assign(targets=[ast.Name(id=expected)], value=ast.Call(
+                func=ast.Name(id=helper), args=[ast.Name(id=source)], keywords=[],
+            )) if source == path and helper in helpers:
+                pass
+            case _:
+                continue
+        if len({actual, expected, path, keywords, stream, package, helper, "open"}) != 8:
+            continue
+        if not (opened.lineno < call < saved.lineno == saved.end_lineno < check.lineno == check.end_lineno):
+            continue
+        if any(len(lines[n - 1]) > 200 or ";" in lines[n - 1] for n in (call, saved.lineno, check.lineno)):
+            continue
+        match check:
+            case ast.Assert(test=ast.Compare(left=a, ops=[ast.Eq()], comparators=[b]), msg=None):
+                if (_rstrip_operand(a), _rstrip_operand(b)) == (actual, expected):
+                    yield TextCheck(fn.decorator_list[0].lineno, call, saved.lineno, check.lineno,
+                                    package, name, helper, helpers[helper], path, keywords, stream, actual, expected)
+
+
 class ItemCheck(NamedTuple):
     method: int
     name: str
