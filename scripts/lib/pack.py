@@ -67,6 +67,9 @@ _AT_LOAD_RE = re.compile(
     r"|[A-Za-z0-9_-]+\.(?:md|py|ts|tsx|js|jsx|json|yaml|yml|sh|txt)\b)"
 )
 _MD_LINK_RE = re.compile(r"!?\[([^\]]*)\]\(([^)]+)\)")
+# A parenthesized title ends before the link's own closing parenthesis. Require
+# both delimiters and allow escaped parentheses, without trimming a filename.
+_MD_PAREN_TITLE_RE = re.compile(r"[ \t\n]*([^\s()<>]+)[ \t\n]+\((?:[^()\\]|\\.)*\)[ \t\n]*\)")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$", re.MULTILINE)
 _FENCED_CODE_RE = re.compile(r"(^```[^\n]*\n.*?^```[ \t]*$|^~~~[^\n]*\n.*?^~~~[ \t]*$)", re.MULTILINE | re.DOTALL)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
@@ -450,10 +453,13 @@ def _validate_markdown_links_and_at_loads(
         raw_target = match.group(2).strip()
         if not raw_target:
             continue
-        # Strip optional Markdown link title: path "title" or path 'title'
+        # Keep only the destination. The simple link match stops at the first closing parenthesis.
         target_part = raw_target
         if target_part.startswith("<") and ">" in target_part:
             target_part = target_part[1 : target_part.index(">")].strip()
+        elif titled := _MD_PAREN_TITLE_RE.match(masked, match.start(2)):
+            if not re.search(r"\n[ \t]*\n", titled.group()):
+                target_part = titled.group(1)
         else:
             target_part = re.split(r'\s+(?=["\'])', target_part, maxsplit=1)[0].strip()
 
