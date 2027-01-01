@@ -107,12 +107,10 @@ def _triage(repo: Path) -> tuple[int, dict[str, Any]]:
     return rc, out
 
 
-def _verified(repo: Path) -> None:
-    """A scope (recorded under a policy) and a fresh receipt: `guard` then has nothing to report."""
+def _scoped(repo: Path) -> None:
+    """A scope (recorded under a policy) on a clean tree: `guard` then has nothing to report."""
     rc, out = _triage(repo)
     assert rc == 0 and out.get("lane") == "direct", out
-    rc, out = h.lcb(repo, "verify", "--", *h.PYTEST_CMD.split())
-    assert rc == 0, out
     rc, out = h.lcb(repo, "guard", "--mode", "cli")
     assert rc == 0 and h.violation_codes(out) == set(), out
 
@@ -146,9 +144,9 @@ def test_triage_takes_its_lane_and_leaves_the_empty_policy_file_alone(tmp_path: 
     assert _same_file(path, inode)
 
 
-def test_a_scope_and_its_receipt_stay_good_over_an_empty_policy_file(tmp_path: Path) -> None:
+def test_a_scope_stays_good_over_an_empty_policy_file(tmp_path: Path) -> None:
     repo = _repo(tmp_path, run=False, with_policy=False)
-    _verified(repo)
+    _scoped(repo)
     _policy_placeholder(repo)
     for mode in ("cli", "ci"):
         rc, out = h.lcb(repo, "guard", "--mode", mode)
@@ -158,7 +156,7 @@ def test_a_scope_and_its_receipt_stay_good_over_an_empty_policy_file(tmp_path: P
 @pytest.mark.parametrize("hook", ["hook-claude-stop", "hook-zcode-stop"])
 def test_the_stop_hooks_let_the_agent_stop_over_an_empty_policy_file(tmp_path: Path, hook: str) -> None:
     repo = _repo(tmp_path, run=False, with_policy=False)
-    _verified(repo)
+    _scoped(repo)
     assert _stop(repo, hook) == (0, {})
     _policy_placeholder(repo)
     assert _stop(repo, hook) == (0, {})
@@ -197,9 +195,9 @@ def test_run_goes_on_over_the_policy_paths(tmp_path: Path, mode: int) -> None:
     assert (rc, _step(out)) == (0, CLAIM), "an empty file at a missing protected path is not a change"
 
 
-def test_a_recorded_scope_and_its_receipt_stay_good_over_the_policy_paths(tmp_path: Path) -> None:
+def test_a_recorded_scope_stays_good_over_the_policy_paths(tmp_path: Path) -> None:
     repo = _repo(tmp_path, run=False)
-    _verified(repo)
+    _scoped(repo)
     _policy_paths(repo)
     for mode in ("cli", "ci"):
         rc, out = h.lcb(repo, "guard", "--mode", mode)
@@ -211,7 +209,7 @@ def test_a_recorded_scope_and_its_receipt_stay_good_over_the_policy_paths(tmp_pa
 @pytest.mark.parametrize("hook", ["hook-claude-stop", "hook-zcode-stop"])
 def test_the_stop_hooks_let_the_agent_stop_over_the_policy_paths(tmp_path: Path, hook: str) -> None:
     repo = _repo(tmp_path, run=False)
-    _verified(repo)
+    _scoped(repo)
     assert _stop(repo, hook) == (0, {})
     _policy_paths(repo)
     assert _stop(repo, hook) == (0, {})
@@ -227,7 +225,7 @@ def test_triage_takes_its_lane_over_the_policy_paths(tmp_path: Path) -> None:
 def test_the_pretool_hook_still_denies_a_write_there(tmp_path: Path) -> None:
     """The file is invisible as a change, not as a protected path: a write to it is still denied."""
     repo = _repo(tmp_path, run=False)
-    _verified(repo)
+    _scoped(repo)
     _policy_paths(repo)
     rc, out = _pretool(repo, "hook-claude-pretool", "config/secret.json")
     assert rc == 0 and _decision(out) == "deny", out
@@ -301,7 +299,7 @@ def test_an_emptied_tracked_file_at_a_policy_path_is_still_a_change(tmp_path: Pa
 
 def test_a_real_file_at_a_policy_path_is_still_reported(tmp_path: Path) -> None:
     repo = _repo(tmp_path, run=False)
-    _verified(repo)
+    _scoped(repo)
     (repo / "config" / "secret.json").write_text("{}\n", encoding="utf-8")
     rc, out = h.lcb(repo, "guard", "--mode", "cli")
     assert rc == 3 and h.violation_codes(out), out

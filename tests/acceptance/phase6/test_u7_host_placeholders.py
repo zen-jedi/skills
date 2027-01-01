@@ -108,12 +108,10 @@ def _triage(repo: Path) -> tuple[int, dict[str, Any]]:
     return rc, out
 
 
-def _verified(repo: Path) -> None:
-    """A recorded scope and a fresh receipt: `guard` then has nothing to report."""
+def _scoped(repo: Path) -> None:
+    """A recorded scope on a clean tree: `guard` then has nothing to report."""
     rc, out = _triage(repo)
     assert rc == 0 and out.get("lane") == "direct", out
-    rc, out = h.lcb(repo, "verify", "--", *h.PYTEST_CMD.split())
-    assert rc == 0, out
     rc, out = h.lcb(repo, "guard", "--mode", "cli")
     assert rc == 0 and h.violation_codes(out) == set(), out
 
@@ -245,11 +243,11 @@ def test_run_goes_on_over_the_protected_paths(tmp_path: Path, mode: int) -> None
     assert (rc, _step(out)) == (0, CLAIM), "an empty file at a protected path is not a working-tree change"
 
 
-def test_a_recorded_scope_and_its_receipt_stay_good(tmp_path: Path) -> None:
+def test_a_recorded_scope_stays_good(tmp_path: Path) -> None:
     """The live run with a scope written beforehand stopped with `working_tree_changed`; guard named every
     placeholder `out_of_scope` and counted it against the non-test file cap."""
     repo = _repo(tmp_path, run=False)
-    _verified(repo)
+    _scoped(repo)
     _tree_placeholders(repo)
     for mode in ("cli", "ci"):
         rc, out = h.lcb(repo, "guard", "--mode", mode)
@@ -261,7 +259,7 @@ def test_a_recorded_scope_and_its_receipt_stay_good(tmp_path: Path) -> None:
 @pytest.mark.parametrize("hook", ["hook-claude-stop", "hook-zcode-stop"])
 def test_the_stop_hooks_let_the_agent_stop_over_the_protected_paths(tmp_path: Path, hook: str) -> None:
     repo = _repo(tmp_path, run=False)
-    _verified(repo)
+    _scoped(repo)
     assert _stop(repo, hook) == (0, {})
     _tree_placeholders(repo)
     assert _stop(repo, hook) == (0, {})
@@ -335,7 +333,7 @@ def test_an_emptied_tracked_file_on_the_list_is_still_a_change(tmp_path: Path) -
 
 def test_a_real_untracked_settings_file_is_still_out_of_scope(tmp_path: Path) -> None:
     repo = _repo(tmp_path, run=False)
-    _verified(repo)
+    _scoped(repo)
     (repo / ".claude").mkdir()
     (repo / ".claude" / "settings.local.json").write_text("{}\n", encoding="utf-8")
     rc, out = h.lcb(repo, "guard", "--mode", "cli")

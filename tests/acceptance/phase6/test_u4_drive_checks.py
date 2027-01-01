@@ -1,24 +1,17 @@
-"""P6.U4: lcb checks the server address and the reply bytes it reads back. See docs/specs/phase-6.md."""
+"""P6.U4: lcb checks the server address it reads back from the journal. See docs/specs/phase-6.md."""
 
 from __future__ import annotations
 
-import hashlib
-import json
-import subprocess
 from pathlib import Path
 from typing import Any
 
-import p6_helpers as h
+import p6_helpers  # noqa: F401  (puts scripts/ on sys.path)
 import pytest
 
 from lib import opencode
 from lib.git_ops import LcbError
 
 PASSWORD = "p6-secret-password"
-ANSWER = [h.PY, "-c", "import sys; assert sys.stdin.read() == '73'"]
-
-
-# The server address read back from the journal.
 
 
 @pytest.mark.parametrize("bad", ["http://127.0.0.2:8080", "http://127.0.0.1:8080/api", "http://user@127.0.0.1:8080",
@@ -51,41 +44,3 @@ def test_every_request_checks_the_address_before_the_transport(monkeypatch, bad:
             host.submit(attempt)
     assert exc.value.code == "run_changed" and exc.value.exit_code == 3, exc.value
     assert connections == [] and encoded == [], "no transport call, no credentials"
-
-
-# `verify --reply-stdin`.
-
-
-def _verify_repo(tmp_path: Path) -> tuple[Path, Path, list[str]]:
-    repo = h.make_repo(tmp_path, with_policy=h.review_policy())
-    marker = tmp_path / "verifier-ran"
-    verifier = [h.PY, "-c", f"import sys, pathlib; pathlib.Path({str(marker)!r}).touch(); "
-                            "assert sys.stdin.buffer.read() == b'73\\r\\n'"]
-    return repo, marker, verifier
-
-
-def _verify(repo: Path, verifier: list[str], reply: bytes) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run([h.PY, str(h.LCB), "--repo", str(repo), "verify", "--reply-stdin", "--", *verifier],
-                          cwd=repo, env=h.clean_env(repo.parent / "home"), input=reply, capture_output=True,
-                          timeout=120, check=False)
-
-
-@pytest.mark.parametrize("reply", [b"\xff\xfe73", b"73\xc3", b"\xed\xa0\x80"], ids=["bom", "truncated", "surrogate"])
-def test_verify_refuses_a_reply_that_is_not_utf8_before_the_verifier_runs(tmp_path: Path, reply: bytes) -> None:
-    repo, marker, verifier = _verify_repo(tmp_path)
-    proc = _verify(repo, verifier, reply)
-    assert proc.returncode == 2, (proc.stdout, proc.stderr)
-    out = json.loads(proc.stdout)
-    assert out["code"] == "invalid_reply", out
-    assert b"Traceback" not in proc.stderr, proc.stderr
-    assert not marker.exists(), "the verifier did not run"
-    assert not (repo / ".lcb" / "verify_receipt.json").exists()
-
-
-def test_verify_passes_valid_utf8_with_crlf_unchanged(tmp_path: Path) -> None:
-    repo, marker, verifier = _verify_repo(tmp_path)
-    proc = _verify(repo, verifier, b"73\r\n")
-    assert proc.returncode == 0, (proc.stdout, proc.stderr)
-    receipt = json.loads((repo / ".lcb" / "verify_receipt.json").read_text(encoding="utf-8"))
-    assert receipt["passed"] is True and receipt["stdin_sha256"] == hashlib.sha256(b"73\r\n").hexdigest()
-    assert marker.exists()

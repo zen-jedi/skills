@@ -82,8 +82,6 @@ def test_claude_stop_blocks_even_when_stop_hook_active(tmp_path: Path) -> None:
     rc, out = h.lcb(repo, "triage", "--targets", "src/app.py", "--verification-cmd", h.PYTEST_CMD,
                     "--allowed-paths", "src/**", "tests/**")
     assert rc == 0, out
-    rc, out = h.lcb(repo, "verify", "--", *h.PYTEST_CMD.split())
-    assert rc == 0, out
     clean = _claude(repo, "hook-claude-stop", {"cwd": str(repo), "stop_hook_active": True})
     assert clean.get("decision") != "block", clean
     h.write(repo, "README.md", "# out of scope\n")
@@ -164,8 +162,6 @@ def test_claude_stop_releases_an_unchanged_repeat_for_untracked_files(tmp_path: 
     repo = h.make_repo(tmp_path, with_policy=h.policy())
     rc, out = h.lcb(repo, "triage", "--targets", "src/app.py", "--verification-cmd", h.PYTEST_CMD,
                     "--allowed-paths", "src/**", "tests/**")
-    assert rc == 0, out
-    rc, out = h.lcb(repo, "verify", "--", *h.PYTEST_CMD.split())
     assert rc == 0, out
     h.write(repo, "notes/human.txt", "an untracked file the agent did not create\n")
     first = _claude(repo, "hook-claude-stop", {"cwd": str(repo), "stop_hook_active": False})

@@ -262,7 +262,7 @@ def test_the_docs_describe_the_new_boundary() -> None:
 
     flat = " ".join(adapter.split())
     for sentence in (
-        "A manual `verify` through Claude's Bash tool runs under the profile.",
+        "A manual `prove-test` through Claude's Bash tool runs under the profile.",
         "A passing receipt does not by itself show where the command ran or how it was isolated.",
     ):
         assert sentence in flat, f"the README states, verbatim: {sentence}"

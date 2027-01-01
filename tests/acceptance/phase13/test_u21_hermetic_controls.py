@@ -12,7 +12,7 @@ from p13_helpers import ROOT, clean_env, git
 DRIVER = ROOT / "tests/scenarios/r3_controls.py"
 EXPECTED = {
     "empty_test_set", "stale_sha", "missing_policy", "changed_contract",
-    "run-before-publish", "run-after-publish", "verify-before-receipt", "build-after-fast-forward",
+    "run-before-publish", "run-after-publish", "build-after-fast-forward",
     "project_before_base", "project_after_base", "opencode-after-submit",
     "opencode-before-record-reply", "opencode-after-integration",
 }
@@ -39,7 +39,7 @@ def test_current_transition_set_and_hermetic_evidence(tmp_path):
         for call in ast.walk(ast.parse(source.read_text())):
             if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "crash_point":
                 labels.add(ast.literal_eval(call.args[0]))
-    assert len(labels) == 9 and labels <= EXPECTED
+    assert len(labels) == 8 and labels <= EXPECTED
     proc, repo, out = run(tmp_path)
     assert proc.returncode == 0, (proc.stdout[-800:], proc.stderr[-1600:])
     doc = json.loads(out.read_text())
@@ -54,7 +54,7 @@ def test_current_transition_set_and_hermetic_evidence(tmp_path):
     assert rows == doc["control_rows"] and len(rows) == len(EXPECTED)
     assert {row["control"] for row in rows} == EXPECTED
     evidence = json.loads((repo / "journal.json").read_text())
-    assert evidence["exitstatus"] == 0 and evidence["collected"] >= 12
+    assert evidence["exitstatus"] == 0 and evidence["collected"] >= 11
     calls = {r["nodeid"] for r in evidence["reports"] if r["phase"] == "call" and r["outcome"] == "passed"}
     assert calls == {node for row in rows for node in row["evidence"]}
     for row in rows:

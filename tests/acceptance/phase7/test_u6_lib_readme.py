@@ -76,7 +76,7 @@ def test_every_reference_in_the_new_sentences_resolves() -> None:
 
 def test_every_reference_in_the_readme_resolves() -> None:
     refs = sorted(set(REF.findall(_text())))
-    assert len(refs) > 250
+    assert len(refs) > 240
     out = _resolve(refs)
     assert out["ok"] is True and out["errors"] == [], out["errors"]
 

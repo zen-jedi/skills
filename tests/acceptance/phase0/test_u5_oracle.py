@@ -1,55 +1,49 @@
-"""P0.U5: verify only runs policy-approved commands and rejects empty oracles."""
+"""P0.U5: only policy-approved commands become the test command, and CI rejects empty oracles."""
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from p0_helpers import PY, PYTEST, lcb, make_repo, policy
 
-RECEIPT = Path(".lcb") / "verify_receipt.json"
 
-
-def _receipt(repo: Path) -> dict:
-    path = repo / RECEIPT
-    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+def _ci(repo: Path) -> tuple[int, dict]:
+    return lcb(repo, "guard", "--mode", "ci", "--base-ref", "HEAD", "--run-verify")
 
 
 def test_command_outside_policy_is_refused(tmp_path: Path) -> None:
     repo = make_repo(tmp_path, with_policy=policy())
-    for cmd in (["true"], [PY, "-c", "print('ok')"]):
-        rc, out = lcb(repo, "verify", "--", *cmd)
-        assert rc == 3, (cmd, out)
-        assert out.get("code") == "verify_command_not_allowed", out
-        assert _receipt(repo).get("passed") is not True
-
-
-def test_triage_rejects_verification_cmd_outside_policy(tmp_path: Path) -> None:
-    repo = make_repo(tmp_path, with_policy=policy())
-    rc, out = lcb(repo, "triage", "--targets", "src/app.py", "--verification-cmd", "true")
+    rc, out = lcb(repo, "prove-test", "--test", "tests/test_app.py", "--", PY, "-m", "unittest", "tests.test_app")
     assert rc == 3, out
     assert out.get("code") == "verify_command_not_allowed", out
 
 
-def test_collect_only_is_an_empty_oracle(tmp_path: Path) -> None:
+def test_triage_rejects_verification_cmd_outside_policy(tmp_path: Path) -> None:
     repo = make_repo(tmp_path, with_policy=policy())
-    rc, out = lcb(repo, "verify", "--", *PYTEST, "-p", "no:cacheprovider", "--collect-only", "-q", "tests")
-    assert rc == 3, out
-    assert out.get("code") == "empty_oracle", out
-    assert _receipt(repo).get("passed") is not True
+    for cmd in ("true", f"{PY} -c pass"):
+        rc, out = lcb(repo, "triage", "--targets", "src/app.py", "--verification-cmd", cmd)
+        assert rc == 3, (cmd, out)
+        assert out.get("code") == "verify_command_not_allowed", out
 
 
-def test_empty_oracle_detected_without_policy_too(tmp_path: Path) -> None:
-    repo = make_repo(tmp_path)
-    rc, out = lcb(repo, "verify", "--", *PYTEST, "-p", "no:cacheprovider", "--collect-only", "-q", "tests")
+def test_collect_only_is_an_empty_oracle(tmp_path: Path) -> None:
+    collect = [*PYTEST, "-p", "no:cacheprovider", "--collect-only", "-q", "tests"]
+    repo = make_repo(tmp_path, with_policy=policy(ci_commands=[collect], locked_tests=[]))
+    rc, out = _ci(repo)
     assert rc == 3, out
-    assert out.get("code") == "empty_oracle", out
+    [failed] = [v for v in out["violations"] if v["code"] == "verify_failed"]
+    assert "empty oracle" in failed["message"], out
 
 
 def test_real_test_run_records_executed_count(tmp_path: Path) -> None:
     repo = make_repo(tmp_path, with_policy=policy())
-    rc, out = lcb(repo, "verify", "--", *PYTEST, "-q", "-p", "no:cacheprovider", "tests")
+    rc, out = _ci(repo)
     assert rc == 0, out
-    receipt = _receipt(repo)
-    assert receipt.get("passed") is True, receipt
-    assert receipt.get("tests_executed") == 1, receipt
+    assert out.get("tests_executed") == 1, out
+
+
+def test_verify_is_gone(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path, with_policy=policy())
+    rc, out = lcb(repo, "verify", "--", *PYTEST, "tests")
+    assert rc == 2 and out.get("code") == "cli_error", out
+    assert not (repo / ".lcb").exists()

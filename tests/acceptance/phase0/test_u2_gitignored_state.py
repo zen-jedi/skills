@@ -1,4 +1,4 @@
-"""P0.U2: verify/guard work when .lcb/ is ignored by .gitignore or .git/info/exclude."""
+"""P0.U2: triage and guard work when .lcb/ is ignored by .gitignore or .git/info/exclude."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from p0_helpers import PYTEST_CMD, commit_all, lcb, make_repo, write
 
 
 @pytest.mark.parametrize("where", ["gitignore", "info_exclude"])
-def test_verify_and_guard_with_ignored_lcb_dir(tmp_path: Path, where: str) -> None:
+def test_triage_and_guard_with_ignored_lcb_dir(tmp_path: Path, where: str) -> None:
     repo = make_repo(tmp_path)
     if where == "gitignore":
         write(repo, ".gitignore", "__pycache__/\n.pytest_cache/\n.lcb/\n")
@@ -20,10 +20,6 @@ def test_verify_and_guard_with_ignored_lcb_dir(tmp_path: Path, where: str) -> No
 
     rc, out = lcb(repo, "triage", "--targets", "src/app.py", "--verification-cmd", PYTEST_CMD)
     assert rc == 0, out
-
-    rc, out = lcb(repo, "verify", "--", *PYTEST_CMD.split())
-    assert rc == 0, out
-    assert out.get("passed") is True, out
 
     rc, out = lcb(repo, "guard", "--mode", "cli")
     assert rc == 0, out

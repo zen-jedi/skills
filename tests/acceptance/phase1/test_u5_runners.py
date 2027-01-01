@@ -20,30 +20,32 @@ def uv(tmp_path: Path) -> list[Path]:
     return dirs
 
 
+def _ci(tmp_path: Path, uv: list[Path], *cmd: str) -> tuple[int, dict]:
+    """`guard --mode ci --run-verify` with `uv run <cmd>` as the one ci_commands entry and no locked test."""
+    repo = h.make_repo(
+        tmp_path,
+        with_policy=h.policy(ci_commands=[["uv", "run", *cmd]], locked_tests=[]),
+        extra_files={"pytest.ini": "[pytest]\npythonpath = .\n"},
+    )
+    return h.lcb(repo, "guard", "--mode", "ci", "--base-ref", "HEAD", "--run-verify", path_prefix=uv)
+
+
 def test_uv_run_python_m_pytest_is_counted(tmp_path: Path, uv: list[Path]) -> None:
-    repo = h.make_repo(tmp_path, with_policy=h.policy(verify_commands=[["uv", "run", *h.PYTEST]]))
-    rc, out = h.lcb(repo, "verify", "--", "uv", "run", *h.PYTEST, "-q", "-p", "no:cacheprovider", "tests",
-                    path_prefix=uv)
+    rc, out = _ci(tmp_path, uv, *h.PYTEST, "-q", "-p", "no:cacheprovider", "tests")
     assert rc == 0, out
-    assert h.read_receipt(repo).get("tests_executed") == 1
+    assert out.get("tests_executed") == 1, out
 
 
 def test_uv_run_pytest_counts_and_rejects_empty_oracle(tmp_path: Path, uv: list[Path]) -> None:
     if not shutil.which("pytest"):
         pytest.fail("a pytest executable must be on PATH")
-    repo = h.make_repo(
-        tmp_path,
-        with_policy=h.policy(verify_commands=[["uv", "run", "pytest"]]),
-        extra_files={"pytest.ini": "[pytest]\npythonpath = .\n"},
-    )
-    rc, out = h.lcb(repo, "verify", "--", "uv", "run", "pytest", "-q", "-p", "no:cacheprovider", "tests",
-                    path_prefix=uv)
+    rc, out = _ci(tmp_path / "real", uv, "pytest", "-q", "-p", "no:cacheprovider", "tests")
     assert rc == 0, out
-    assert h.read_receipt(repo).get("tests_executed") == 1
-    rc, out = h.lcb(repo, "verify", "--", "uv", "run", "pytest", "-p", "no:cacheprovider", "--collect-only",
-                    "-q", "tests", path_prefix=uv)
+    assert out.get("tests_executed") == 1, out
+    rc, out = _ci(tmp_path / "empty", uv, "pytest", "-p", "no:cacheprovider", "--collect-only", "-q", "tests")
     assert rc == 3, out
-    assert out.get("code") == "empty_oracle", out
+    [failed] = [v for v in out["violations"] if v["code"] == "verify_failed"]
+    assert "empty oracle" in failed["message"], out
 
 
 def test_ci_with_uv_runs_locked_tests(tmp_path: Path, uv: list[Path]) -> None:

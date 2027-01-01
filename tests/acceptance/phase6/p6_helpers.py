@@ -63,7 +63,6 @@ __all__ = [
     "project_cli",
     "rev",
     "rewrite_journal",
-    "review_policy",
     "start_run",
     "write",
 ]
@@ -196,12 +195,6 @@ def lcb_in_sandbox(repo: Path, out: dict[str, Any], *args: str, env: dict[str, s
     proc = in_sandbox(denied_paths(repo, out), PY, str(lcb_py), "--repo", str(repo), *args, cwd=repo,
                       env=env or clean_env(repo.parent / "home"))
     return proc.returncode, parse(proc)
-
-
-def review_policy() -> dict[str, Any]:
-    """The fixture policy, also allowing the `python -c` verifiers of these tests' plans."""
-    base = policy()
-    return policy(verify_commands=[*base["verify_commands"], [PY, "-c"]])
 
 
 def make_reftable_repo(tmp_path: Path, *, name: str = "repo", commit: bool = True) -> Path:

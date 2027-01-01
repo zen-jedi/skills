@@ -143,7 +143,7 @@ def test_a_surrogate_pair_is_text_and_is_judged_as_sent(tmp_path: Path) -> None:
     assert attempt["reason"] == "invalid_source_reply", "read as a reply, which holds no source file"
 
 
-# A file name that is not UTF-8 (`verify` and `guard --mode ci`).
+# A file name that is not UTF-8 (`guard --mode ci`).
 
 
 def _bad_pyc(repo: Path) -> None:
@@ -152,16 +152,6 @@ def _bad_pyc(repo: Path) -> None:
             handle.write(b"\0")
     except OSError as exc:  # a file system that only stores UTF-8 names
         pytest.skip(f"cannot create a file whose name is not UTF-8 here: {exc}")
-
-
-def test_verify_reports_sourceless_bytecode_with_a_non_utf8_name_as_one_json_object(tmp_path: Path) -> None:
-    repo = h.make_repo(tmp_path, with_policy=h.policy())
-    _bad_pyc(repo)
-    rc, out, _err = lcb_raw(repo, "verify", "--", h.PY, "-m", "pytest")
-    assert rc == 3 and out["code"] == "sourceless_bytecode", out
-    assert out["details"] == {"paths": ["bad\\xff.pyc"]}, out
-    assert "bad\\xff.pyc" in out["error"], out
-    assert not (repo / ".lcb" / "verify_receipt.json").exists()
 
 
 def test_ci_reports_sourceless_bytecode_with_a_non_utf8_name_as_one_json_object(tmp_path: Path) -> None:
@@ -180,8 +170,9 @@ def test_ci_reports_sourceless_bytecode_with_a_non_utf8_name_as_one_json_object(
 def test_a_utf8_bytecode_name_is_reported_as_it_is(tmp_path: Path) -> None:
     repo = h.make_repo(tmp_path, with_policy=h.policy())
     (repo / "café.pyc").write_bytes(b"\0")
-    rc, out, _err = lcb_raw(repo, "verify", "--", h.PY, "-m", "pytest")
-    assert rc == 3 and out["details"] == {"paths": ["café.pyc"]}, out
+    rc, out, _err = lcb_raw(repo, "guard", "--mode", "ci", "--base-ref", "HEAD", "--run-verify")
+    assert rc == 3, out
+    assert [v["path"] for v in out["violations"] if v["code"] == "sourceless_bytecode"] == ["café.pyc"], out
 
 
 # The docs.

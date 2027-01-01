@@ -27,7 +27,6 @@ from p2_helpers import (  # noqa: E402
     make_repo,
     policy,
     profile,
-    read_receipt,
     violation_codes,
     write,
 )
@@ -55,7 +54,6 @@ __all__ = [
     "policy",
     "profile",
     "queue_repo",
-    "read_receipt",
     "schema",
     "violation_codes",
     "write",

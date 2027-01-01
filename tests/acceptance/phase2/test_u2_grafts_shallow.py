@@ -67,8 +67,6 @@ def test_a_planted_shallow_file_is_refused(tmp_path: Path) -> None:
     assert not (repo / ".lcb" / "scope.json").exists()
     rc, out = h.lcb(repo, "scope", "show")
     assert rc == 3 and "unexpected_shallow" in h.violation_codes(out), out
-    rc, out = h.lcb(repo, "verify", "--", *h.PYTEST_CMD.split())
-    assert rc == 3 and "unexpected_shallow" in h.violation_codes(out), out
 
     decision, reason = h.hook(repo, "Write", {"file_path": "src/app.py", "content": "x"})
     assert decision == "deny" and "unexpected_shallow" in reason and "Next:" in reason, reason

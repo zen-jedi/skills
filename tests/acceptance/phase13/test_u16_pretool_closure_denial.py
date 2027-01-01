@@ -252,7 +252,7 @@ def test_the_stop_hook_still_reports_the_closure_edit(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     _triage(repo, LINK)
     write(repo, TARGET, "def test_trivial():\n    assert True\n")
-    rc, out = lcb(repo, "guard", "--mode", "cli", "--no-require-verify")
+    rc, out = lcb(repo, "guard", "--mode", "cli")
     hits = [v for v in out.get("violations", [])
             if v.get("code") == "locked_test_modified" and v.get("path") == TARGET]
     assert hits and hits[0].get("via") == LINK, out
@@ -366,7 +366,7 @@ def test_the_stop_hook_still_reports_the_partial_and_resolved_chains(tmp_path: P
     _triage(repo, LINK, "tests/test_zdangling.py", "tests/test_zdangling2.py")
     write(repo, TARGET, "def test_trivial():\n    assert True\n")
     write(repo, "suite/plain.py", "VALUE = 3\n")
-    rc, out = lcb(repo, "guard", "--mode", "cli", "--no-require-verify")
+    rc, out = lcb(repo, "guard", "--mode", "cli")
     hits = [v for v in out.get("violations", [])
             if v.get("code") == "locked_test_modified" and v.get("path") == TARGET]
     assert hits and hits[0].get("via") == "tests/test_zdangling.py", out  # the entry the map kept
