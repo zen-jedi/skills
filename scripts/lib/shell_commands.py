@@ -252,9 +252,7 @@ def command_write_targets(segment: shell.Command) -> tuple[list[tuple[str, bool]
                 (arg, False) for arg in sub_rest if not arg.startswith("-") and arg != "--"
             )
         elif sub in _GIT_PATHRESTORE_SUBS:
-            # Path restoration: only the explicit path operands after `--` name files; before it,
-            # operands name refs or trees, whose files are unknown at argv level, and the dedicated
-            # locked-file check below compares the explicit path operands against the lock.
+            # Keep the explicit paths for both the scope and the locked-file checks.
             mutating = True
             targets.extend((arg, False) for arg in _git_path_restore_operands(sub, sub_rest))
         elif sub in ("commit", "push", "reset", "clean", "apply", "am"):
@@ -465,7 +463,7 @@ def _git_path_restore_operands(sub: str, sub_args: list[str]) -> list[str]:
     """The explicit path operands of `git restore`/`checkout`/`switch`, by the documented grammar.
 
     A `--` always ends option recognition, and the operands after it are paths for every verb.
-    Without one: `restore` takes pathspecs only, so every non-option operand is a path;
+    Without one, `restore` may name a source tree with -s or --source before its paths;
     `checkout` takes one optional tree-ish/commit first, so the operands after the first are
     paths (a lone operand is a branch or commit, not a path); `switch` takes only a branch, so
     it has no path operands. These operands are what the active locked-file lock compares."""
@@ -473,7 +471,18 @@ def _git_path_restore_operands(sub: str, sub_args: list[str]) -> list[str]:
         return [a for a in sub_args[sub_args.index("--") + 1 :] if a]
     non_opts = [a for a in sub_args if not a.startswith("-") and a]
     if sub == "restore":
-        return non_opts
+        # Skip only a literal revision. A shell expansion could supply more than one word.
+        paths = []
+        args = iter(sub_args)
+        for arg in args:
+            if arg in ("-s", "--source"):
+                source = next(args, "")
+                if not re.fullmatch(r"[\w.@][\w.@/+^~-]*", source):
+                    return non_opts
+            elif arg and not arg.startswith("-"):
+                paths.append(arg)
+        # With no named target (e.g. restore -p), keep the previous conservative check.
+        return paths or non_opts
     if sub == "switch":
         return []
     return non_opts[1:] if len(non_opts) >= 2 else []
