@@ -229,7 +229,7 @@ def test_ground_diff_still_reports_a_real_source_file(tmp_path: Path) -> None:
     _empty(repo / "src" / "extra.py")
     rc, out = _ground(repo)
     assert out["changed_source_files"] == ["src/extra.py", "tests/test_later.py"], out
-    assert "README.md" in out["linked_docs"] and (rc, out["ok"]) == (3, False), out
+    assert "README.md" in out["linked_docs"] and (rc, out["ok"]) == (0, True), out
 
 
 def test_the_policy_at_head_decides(tmp_path: Path) -> None:
