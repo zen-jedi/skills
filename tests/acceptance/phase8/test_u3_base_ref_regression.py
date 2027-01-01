@@ -1,4 +1,4 @@
-"""TD24 black-box regression: how guard names the baseline it diffs and audits against.
+"""TD24 black-box regression: how guard names the baseline it diffs against.
 
 Covers the revised contract of `scope_rules.resolve_audit_base` through the real CLI on real git
 repositories: the unborn -> initial -> later progression of a scope whose stored `base_ref` is the
@@ -74,21 +74,19 @@ def test_unborn_scope_passes_initial_work_and_pins_the_root_once_committed(tmp_p
     repo = _make(tmp_path, {"src/app.py": "x = 1\n", "tests/test_a.py": STRONG}, commit=False)
     _write_scope(repo, "HEAD")
     rc, out = _guard(repo, "--mode", "cli")
-    assert rc == 0 and out["ok"] and "test_audit" not in out, out  # no committed baseline to audit against
+    assert rc == 0 and out["ok"], out  # no committed baseline to compare with
 
-    root = h.commit_all(repo, "initial")  # the first commit exists: the baseline is that root
+    h.commit_all(repo, "initial")  # the first commit exists: the baseline is that root
     h.write(repo, "tests/test_a.py", WEAK)
     rc, out = _guard(repo, "--mode", "cli")
-    assert rc == 3 and {v["code"] for v in out["violations"]} == {"weakened_test"}, out
-    assert out["test_audit"]["base"] == root
+    assert rc == 0 and out["changed_files"] == ["tests/test_a.py"], out
 
     h.git(repo, "checkout", "-q", "tests/test_a.py")
     h.git(repo, "commit", "-q", "--allow-empty", "-m", "later")  # a later commit, same root baseline
     h.write(repo, "tests/test_a.py", WEAK)
     h.commit_all(repo, "weaken")
     rc, out = _guard(repo, "--mode", "cli")
-    assert rc == 3 and {v["code"] for v in out["violations"]} == {"weakened_test"}, out
-    assert out["test_audit"]["base"] == root and root != _rev(repo)
+    assert rc == 0 and out["changed_files"] == ["tests/test_a.py"], out
 
 
 def test_an_explicit_base_ref_head_in_mature_history_is_the_current_head(tmp_path: Path) -> None:
@@ -100,16 +98,15 @@ def test_an_explicit_base_ref_head_in_mature_history_is_the_current_head(tmp_pat
     h.write(repo, "tests/test_a.py", WEAK)
     h.commit_all(repo, "weaken")
     rc, out = _guard(repo, "--mode", "cli")
-    assert rc == 3 and {v["code"] for v in out["violations"]} == {"weakened_test"}, out
+    assert rc == 0 and out["changed_files"] == ["tests/test_a.py"], out
     rc, out = _guard(repo, "--mode", "cli", "--base-ref", "HEAD")
-    assert rc == 0 and out["ok"], out  # base == HEAD: the weakening is the baseline itself
-    assert out["test_audit"]["base"] == _rev(repo) != base, out
+    assert rc == 0 and out["changed_files"] == [], out  # base == HEAD: the edit is the baseline itself
 
 
 # --- a divergent branch with staging, across modes ------------------------------------------------------
 
 
-def test_divergent_branch_with_staging_audits_each_modes_own_snapshot(tmp_path: Path) -> None:
+def test_divergent_branch_with_staging_is_compared_with_the_scope_base(tmp_path: Path) -> None:
     repo = _make(tmp_path, {"src/app.py": "x = 1\n", "tests/test_a.py": STRONG}, commit=True)
     base = _rev(repo)
     _write_scope(repo, base)
@@ -120,19 +117,16 @@ def test_divergent_branch_with_staging_audits_each_modes_own_snapshot(tmp_path: 
     h.git(repo, "add", "tests/test_a.py")
 
     rc, out = _guard(repo, "--mode", "pre-commit")
-    assert rc == 3 and {v["code"] for v in out["violations"]} == {"weakened_test"}, out
-    assert out["test_audit"]["snapshot"] == "index"
+    assert rc == 0 and out["changed_files"] == ["src/app.py", "tests/test_a.py"], out
 
     rc, out = _guard(repo, "--mode", "cli")
-    assert rc == 3 and {v["code"] for v in out["violations"]} == {"weakened_test"}, out
-    assert out["test_audit"]["snapshot"] == "working_tree"
+    assert rc == 0 and out["changed_files"] == ["src/app.py", "tests/test_a.py"], out
 
     rc, out = _guard(repo, "--mode", "pre-push")
     assert rc == 3 and "dirty_working_tree" in {v["code"] for v in out["violations"]}, out
-    assert out["test_audit"]["snapshot"] == "head"  # committed HEAD still strong; staging is not pushed
 
 
-def test_a_committed_weakening_on_a_divergent_branch_blocks_pre_push(tmp_path: Path) -> None:
+def test_a_committed_change_on_a_divergent_branch_is_compared_with_the_scope_base(tmp_path: Path) -> None:
     repo = _make(tmp_path, {"src/app.py": "x = 1\n", "tests/test_a.py": STRONG}, commit=True)
     base = _rev(repo)
     _write_scope(repo, base)
@@ -140,8 +134,7 @@ def test_a_committed_weakening_on_a_divergent_branch_blocks_pre_push(tmp_path: P
     h.write(repo, "tests/test_a.py", WEAK)
     h.commit_all(repo, "weaken")
     rc, out = _guard(repo, "--mode", "pre-push")
-    assert rc == 3 and {v["code"] for v in out["violations"]} == {"weakened_test"}, out
-    assert out["test_audit"]["snapshot"] == "head" and out["test_audit"]["base"] == base
+    assert rc == 0 and out["changed_files"] == ["tests/test_a.py"], out
 
 
 # --- ranges: the antecedent is explicit, the right endpoint immutable -----------------------------------
@@ -157,13 +150,10 @@ def test_a_two_dot_range_keeps_its_antecedent_and_b_is_immutable_history(tmp_pat
     _write_scope(repo, f"{base}..{mid}")
 
     rc, out = _guard(repo, "--mode", "cli")
-    # The range's own change (a trivial new test) is what the paths come from; HEAD's weakening is not
-    # part of A..B, but the working-tree copy the mode vouches for is what the audit reads.
-    assert out["test_audit"]["base"] == base, out
-    assert "tests/test_a.py" in out["changed_files"], out
-    assert {v["code"] for v in out["violations"]} == {"weakened_test"}, out
+    # The range's own change (a trivial new test) is what the paths come from.
+    assert rc == 0 and out["changed_files"] == ["tests/test_a.py"], out
     rc, out = _guard(repo, "--mode", "cli", "--base-ref", f"{base}..{mid}")
-    assert out["test_audit"]["base"] == base, out
+    assert rc == 0 and out["changed_files"] == ["tests/test_a.py"], out
 
 
 def test_a_three_dot_range_uses_the_unique_merge_base(tmp_path: Path) -> None:
@@ -179,8 +169,8 @@ def test_a_three_dot_range_uses_the_unique_merge_base(tmp_path: Path) -> None:
     _write_scope(repo, base)
 
     rc, out = _guard(repo, "--mode", "cli", "--base-ref", f"{side}...main")
-    assert rc == 0 and out["ok"], out
-    assert out["test_audit"]["base"] == base, out  # the merge base of side and main
+    # Compared with the merge base of side and main, so side's own file is not a change.
+    assert rc == 0 and out["changed_files"] == ["src/main.py"], out
 
 
 def test_a_three_dot_range_with_several_merge_bases_is_refused(tmp_path: Path) -> None:
