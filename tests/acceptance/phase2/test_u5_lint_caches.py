@@ -1,4 +1,4 @@
-"""P2.U5: verify runs every command with fresh ruff and mypy cache directories outside the tree."""
+"""P2.U5: CI runs every command with fresh ruff and mypy cache directories outside the tree."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from pathlib import Path
 import p2_helpers as h
 import pytest
 
+CI = ("guard", "--mode", "ci", "--base-ref", "HEAD", "--run-verify")
 KEYS = ("RUFF_CACHE_DIR", "MYPY_CACHE_DIR")
 FAKE = """#!{py}
 import json, os
@@ -22,7 +23,7 @@ with open({out!r}, "w") as fh:
 
 
 def _setup(tmp_path: Path, tool: str) -> tuple[Path, Path, Path]:
-    repo = h.make_repo(tmp_path, with_policy=h.policy(verify_commands=[h.PYTEST, [tool]]))
+    repo = h.make_repo(tmp_path, with_policy=h.policy(ci_commands=[[tool, "."]], locked_tests=[]))
     record = tmp_path / f"{tool}-env.json"
     fake = h.fake_bin(tmp_path, tool, FAKE.format(py=h.PY, keys=KEYS, out=str(record)))
     return repo, record, fake
@@ -34,7 +35,7 @@ def _check(repo: Path, record: Path) -> None:
     dirs = []
     for key in KEYS:
         value = seen[key]["value"]
-        assert value, f"{key} is not set for the verify command"
+        assert value, f"{key} is not set for the CI command"
         path = Path(value)
         assert path.is_absolute(), (key, value)
         assert not path.resolve().is_relative_to(repo.resolve()), f"{key} points into the repository: {value}"
@@ -47,7 +48,7 @@ def _check(repo: Path, record: Path) -> None:
 @pytest.mark.parametrize("tool", ["ruff", "mypy"])
 def test_linters_get_fresh_caches(tmp_path: Path, tool: str) -> None:
     repo, record, fake = _setup(tmp_path, tool)
-    rc, out = h.lcb(repo, "verify", "--", tool, ".", path_prefix=[fake])
+    rc, out = h.lcb(repo, *CI, path_prefix=[fake])
     assert rc == 0, out
     _check(repo, record)
 
@@ -61,7 +62,7 @@ def test_caller_cache_dirs_are_overridden(tmp_path: Path) -> None:
     env = h.clean_env(tmp_path / "home")
     env["PATH"] = f"{fake}:{env.get('PATH', '')}"
     env.update({key: str(path) for key, path in planted.items()})
-    proc = subprocess.run([h.PY, str(h.LCB), "--repo", str(repo), "verify", "--", "ruff", "."],
+    proc = subprocess.run([h.PY, str(h.LCB), "--repo", str(repo), *CI],
                           cwd=repo, env=env, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     _check(repo, record)

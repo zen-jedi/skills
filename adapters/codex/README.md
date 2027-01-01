@@ -41,12 +41,13 @@ python3 scripts/lcb.py hook codex-install <trusted-install-root> --output <new-f
   hand**: read the rendered document, copy the LCB matcher groups/handlers into your
   existing file yourself, and keep your own events, matchers and handlers intact. The
   tool deliberately offers no automatic merge for existing configurations.
+- A `hooks.json` that an older version rendered passes `--no-require-verify`. `guard` no longer has that
+  option, so the hook ends with a command-line error (exit 2). Render the file again after an upgrade.
 - The rendered commands are POSIX shell-quoted single strings, so install roots containing
   spaces or quotes work; the bundle itself stays deterministic and never bakes in an
   install path.
 - The rendered handlers run the same supported guard core as every other host:
-  `guard --mode hook-codex-pretool --no-require-verify` and `guard --mode hook-codex-stop
-  --no-require-verify`, preserving the full operator/project guard scope, environment
+  `guard --mode hook-codex-pretool` and `guard --mode hook-codex-stop`, preserving the full operator/project guard scope, environment
   hardening and retry policy. No external dependency is introduced (Python 3 stdlib only).
 - The document shape and the guard arguments come from one trusted distributable
   definition (`scripts/lib/host_hooks.py`), the same module `pack --target codex` uses for

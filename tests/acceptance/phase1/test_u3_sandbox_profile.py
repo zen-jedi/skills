@@ -85,6 +85,7 @@ def test_hints_name_the_running_lcb_exactly(tmp_path: Path) -> None:
     rc, out = h.lcb(repo, "triage", "--targets", "src/app.py", "--verification-cmd", h.PYTEST_CMD,
                     "--allowed-paths", "src/**", "tests/**")
     assert rc == 0, out
+    h.write(repo, "README.md", "# out of scope\n")
     stop = h.stop_hook(repo)
     assert stop.get("decision") == "block", stop
     assert exact in str(stop.get("reason", "")), f"stop hint must name {exact!r}: {stop}"
@@ -270,7 +271,7 @@ def _bind_null(path: Path, *cmd: str, cwd: Path, env: dict[str, str]) -> subproc
                           cwd=cwd, env=env, capture_output=True, text=True, check=False)
 
 
-def test_sandbox_placeholders_do_not_break_verify(tmp_path: Path) -> None:
+def test_sandbox_placeholders_do_not_break_guard(tmp_path: Path) -> None:
     probe = tmp_path / "probe"
     probe.touch()
     if shutil.which("unshare") is None or _bind_null(probe, "true", cwd=tmp_path, env=dict(h.clean_env(tmp_path))).returncode:
@@ -280,6 +281,6 @@ def test_sandbox_placeholders_do_not_break_verify(tmp_path: Path) -> None:
     assert rc == 0, out
     placeholder = repo / ".bash_profile"
     placeholder.touch()
-    proc = _bind_null(placeholder, h.PY, str(h.LCB), "--repo", str(repo), "verify", "--", *h.PYTEST_CMD.split(),
+    proc = _bind_null(placeholder, h.PY, str(h.LCB), "--repo", str(repo), "guard", "--mode", "cli",
                       cwd=repo, env=h.clean_env(tmp_path / "home"))
     assert proc.returncode == 0, proc.stdout + proc.stderr

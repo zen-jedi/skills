@@ -9,8 +9,8 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P0.U3 Policy file read from git
 - [x] P0.U4 Triage cannot widen or lift an active scope
 - [x] P0.U9 Re-triage and lock-tests cannot loosen other scope fields (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
-- [x] P0.U5 Oracle comes from policy and must execute tests
-- [x] P0.U10 Count executed tests from a JUnit report
+- [x] P0.U5 Oracle comes from policy and must execute tests (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
+- [x] P0.U10 Count executed tests from a JUnit report (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P0.U6 Human approval replaces `--allow-public-api`
 - [x] P0.U7 CI mode enforces the policy (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P0.U8 No false blocks; every deny says what to do next (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
@@ -21,7 +21,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P1.U1 Move shell-command analysis out of guard.py
 - [x] P1.U2 A working Claude Code plugin adapter
 - [x] P1.U3 Sandbox profile for Claude Code (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
-- [x] P1.U4 verify runs only freshly compiled bytecode
+- [x] P1.U4 verify runs only freshly compiled bytecode (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P1.U5 uv run wrappers and base test patterns
 - [x] P1.U6 Signed approval in CI; approval ids bind stop criteria
 - [x] P1.U7 Fail closed on a bad hook environment; docs
@@ -30,9 +30,9 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 - [x] P2.U1 Sandbox profile expands policy globs to tracked files
 - [x] P2.U2 Grafts never change what lcb reads; shallow repositories are refused outside CI
-- [x] P2.U3 Only sandbox placeholders leave the tree hash
+- [x] P2.U3 Only sandbox placeholders leave the tree hash (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P2.U4 sandbox-profile creates .lcb/
-- [x] P2.U5 verify gives linters fresh caches
+- [x] P2.U5 verify gives linters fresh caches (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 
 ## Phase 3 (docs/specs/phase-3.md)
 
@@ -133,9 +133,9 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P13.U5 `sandbox-profile` refuses an interpreter the agent can edit (FOLLOWUPS 68)
 - [x] P13.U6 lcb's git processes start from an allowlisted `GIT_*` environment (FOLLOWUPS 120)
 - [x] P13.U7 A locked test that is a symlink also locks the file it points to (FOLLOWUPS 28)
-- [x] P13.U8 Local `guard` checks locked-test coverage per test, not per file (FOLLOWUPS 245)
+- [x] P13.U8 Local `guard` checks locked-test coverage per test, not per file (FOLLOWUPS 245) (removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P13.U9 A file path triage writes into `allowed_paths` admits that file only (FOLLOWUPS 252)
-- [x] P13.U10 A planted `pyvenv.cfg` no longer hides a path from `verify`'s tree walks (FOLLOWUPS 123)
+- [x] P13.U10 A planted `pyvenv.cfg` no longer hides a path from `verify`'s tree walks (FOLLOWUPS 123) (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 
 ## Phase 13 shell tokenizer (docs/specs/phase-13-shell-tokenizer.md)
 

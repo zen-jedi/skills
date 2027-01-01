@@ -624,7 +624,7 @@ def test_canary_mode_runs_goldfish_agents_bleed_and_negative_mutations(tmp_path:
         ("uv run python scripts/lcb.py --repo . triage --targets a", ["triage"]),
         ("uv run --with pytest scripts/lcb.py guard", ["guard"]),
         ('bash -c "cd /w && python3 scripts/lcb.py --repo . guard"', ["guard"]),
-        ("sh -ec 'python3 -W ignore scripts/lcb.py verify -- pytest -q'", ["verify"]),
+        ("sh -ec 'python3 -W ignore scripts/lcb.py prove-test --test a -- pytest -q'", ["prove-test"]),
         ("env FOO=1 timeout 60 nice -n 5 python3 scripts/lcb.py ground --check-links", ["ground"]),
         ("FOO=1 time -p python3 scripts/lcb.py --repo=. guard", ["guard"]),
         ('"$LCB_BIN" --repo . triage --targets a', ["triage"]),
@@ -636,7 +636,7 @@ def test_canary_mode_runs_goldfish_agents_bleed_and_negative_mutations(tmp_path:
          ["triage"]),
         ("python3 scripts/lcb.py --repo . \\\n  guard", ["guard"]),
         ("cd x # comment\npython3 scripts/lcb.py triage --targets a", ["triage"]),
-        ("python3 scripts/lcb.py --repo . verify -- pytest --help", ["verify"]),
+        ("python3 scripts/lcb.py --repo . prove-test --test a -- pytest --help", ["prove-test"]),
         # Not lcb runs.
         ("L=/h/scripts/lcb.py python3 $L guard", []),  # the prefix assignment is not visible to `$L` expansion
         ("python3 -m pytest scripts/lcb.py", []),
@@ -729,7 +729,7 @@ def test_lcb_subcommands_review_fixes(cmd: str, expected: list[str]) -> None:
 
 def test_lcb_known_subcommands_come_from_this_repos_parser() -> None:
     known = run_eval.lcb_known_subcommands()
-    assert {"triage", "scope", "verify", "guard", "prove-test", "project"} <= known
+    assert {"triage", "scope", "guard", "prove-test", "project"} <= known
     assert not {"help", "review", "lock-tests", "frobnicate"} & known
 
 
@@ -785,15 +785,14 @@ def test_lcb_subcommands_follow_the_lcb_repo_under_evaluation(tmp_path: Path) ->
         ("scope --repo show", []),  # show is the value, not an action
         ("scope --help show", []),
         ("scope -- show", []),
-        ("verify pytest --help", ["verify"]),
-        ("verify --scope a --receipt=b --reply-stdin pytest -h", ["verify"]),
-        ("verify --scope a --help", []),
-        ("verify --scope=foo --hel pytest", []),
-        ("verify --receipt x -h", []),
+        ("prove-test pytest --help", ["prove-test"]),
+        ("prove-test --test a --base-ref=b pytest -h", ["prove-test"]),
+        ("prove-test --test=foo --hel pytest", []),
+        ("prove-test --base-ref x -h", []),
         ("prove-test --test a --base-ref HEAD python -m pytest --help", ["prove-test"]),
         ("prove-test --test a --help", []),
-        ("verify -- pytest --help", ["verify"]),
-        ("verify --pretty --repo x --help", []),
+        ("prove-test -- pytest --help", ["prove-test"]),
+        ("prove-test --pretty --repo x --help", []),
     ],
 )
 def test_lcb_action_and_payload_boundaries(args: str, expected: list[str]) -> None:
@@ -932,7 +931,7 @@ def test_t1_a_year_is_never_a_count(text: str, hit: bool) -> None:
         ("python3 scripts/lcb.py sandbox-profile --h", []),  # ambiguous with --harness: argparse exits 2, no run
         ("python3 scripts/lcb.py --hel", []),
         # Controls: after `--` it belongs to the wrapped command; other `--h...` words are not help requests.
-        ("python3 scripts/lcb.py verify -- pytest --hel", ["verify"]),
+        ("python3 scripts/lcb.py prove-test -- pytest --hel", ["prove-test"]),
         ("python3 scripts/lcb.py sandbox-profile --harness claude", ["sandbox-profile"]),
         ("python3 scripts/lcb.py sandbox-profile --ha claude", ["sandbox-profile"]),
         # (C) `-n` / `-o noexec` makes the shell parse the `-c` string without running it.

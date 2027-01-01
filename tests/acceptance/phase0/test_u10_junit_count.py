@@ -1,8 +1,7 @@
-"""P0.U10: verify counts executed tests from a JUnit report it owns, not from stdout."""
+"""P0.U10: CI counts executed tests from a JUnit report it owns, not from stdout."""
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import p0_helpers as h
@@ -12,48 +11,39 @@ XFAIL = "import pytest\n\n\n@pytest.mark.xfail(run=False)\ndef test_never():\n  
 NO_CACHE = ["-p", "no:cacheprovider"]
 
 
-def _repo(tmp_path: Path) -> Path:
-    return h.make_repo(
+def _ci(tmp_path: Path, *args: str) -> tuple[int, dict]:
+    """`guard --mode ci --run-verify` with `pytest <args>` as the one ci_commands entry and no locked test."""
+    repo = h.make_repo(
         tmp_path,
-        with_policy=h.policy(),
+        with_policy=h.policy(ci_commands=[[*h.PYTEST, *args]], locked_tests=[]),
         extra_files={"tests/test_fake.py": FAKE, "tests/test_xf.py": XFAIL},
     )
+    return h.lcb(repo, "guard", "--mode", "ci", "--base-ref", "HEAD", "--run-verify")
 
 
-def _receipt(repo: Path) -> dict:
-    path = repo / ".lcb" / "verify_receipt.json"
-    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+def _empty_oracle(out: dict) -> bool:
+    return any(v["code"] == "verify_failed" and "empty oracle" in v["message"] for v in out.get("violations", []))
 
 
 def test_faked_summary_line_is_not_counted(tmp_path: Path) -> None:
-    repo = _repo(tmp_path)
-    rc, out = h.lcb(repo, "verify", "--", *h.PYTEST, "-s", "-p", "no:terminal", *NO_CACHE, "tests/test_fake.py")
+    rc, out = _ci(tmp_path, "-s", "-p", "no:terminal", *NO_CACHE, "tests/test_fake.py")
     assert rc == 3, out
-    assert out.get("code") == "empty_oracle", out
-    assert _receipt(repo).get("passed") is not True
+    assert _empty_oracle(out), out
 
 
 def test_unrun_xfail_is_not_counted(tmp_path: Path) -> None:
-    repo = _repo(tmp_path)
-    rc, out = h.lcb(repo, "verify", "--", *h.PYTEST, "-q", *NO_CACHE, "tests/test_xf.py")
+    rc, out = _ci(tmp_path, "-q", *NO_CACHE, "tests/test_xf.py")
     assert rc == 3, out
-    assert out.get("code") == "empty_oracle", out
+    assert _empty_oracle(out), out
 
 
 def test_disabled_report_fails_closed(tmp_path: Path) -> None:
-    repo = _repo(tmp_path)
-    rc, out = h.lcb(repo, "verify", "--", *h.PYTEST, "-q", "-p", "no:junitxml", *NO_CACHE, "tests/test_app.py")
+    rc, out = _ci(tmp_path, "-q", "-p", "no:junitxml", *NO_CACHE, "tests/test_app.py")
     assert rc == 3, out
-    assert _receipt(repo).get("passed") is not True
+    assert "verify_failed" in h.violation_codes(out), out
 
 
 def test_count_comes_from_the_report(tmp_path: Path) -> None:
-    repo = _repo(tmp_path)
-    rc, out = h.lcb(
-        repo, "verify", "--", *h.PYTEST, "-q", *NO_CACHE,
-        "tests/test_app.py", "tests/test_fake.py", "tests/test_xf.py",
-    )
+    rc, out = _ci(tmp_path, "-q", *NO_CACHE, "tests/test_app.py", "tests/test_fake.py", "tests/test_xf.py")
     assert rc == 0, out
-    receipt = _receipt(repo)
-    assert receipt.get("passed") is True, receipt
-    assert receipt.get("tests_executed") == 1, receipt
+    assert out.get("tests_executed") == 1, out

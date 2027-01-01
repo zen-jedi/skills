@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 from p0_helpers import (
     PYTEST,
     PYTEST_CMD,
     bash_hook,
+    clean_env,
     git,
     lcb,
     make_repo,
@@ -32,14 +34,20 @@ def test_quirks_log_is_writable_in_scope(tmp_path: Path) -> None:
     assert write_hook(repo, "QUIRKS.md")[0] == "allow"
 
 
-def test_tool_caches_do_not_count_as_tree_mutation(tmp_path: Path) -> None:
+def test_tool_caches_do_not_change_the_tree_hash(tmp_path: Path) -> None:
     repo = make_repo(tmp_path, with_policy=policy())
     write(repo, ".gitignore", "")
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", "no ignores")
-    rc, out = lcb(repo, "verify", "--", *PYTEST, "-q", "tests", bytecode=True)
+    rc, out = lcb(repo, "triage", "--targets", "src/app.py", "--verification-cmd", PYTEST_CMD)
     assert rc == 0, out
-    assert out.get("passed") is True, out
+    before = lcb(repo, "guard")[1]
+    env = clean_env(repo.parent / "home", bytecode=True) | {"PYTHONDONTWRITEBYTECODE": ""}
+    subprocess.run([*PYTEST, "-q", "tests"], cwd=repo, env=env, check=True, capture_output=True)
+    assert list(repo.rglob("__pycache__/*.pyc")) and (repo / ".pytest_cache").is_dir(), "the run wrote no caches"
+    rc, after = lcb(repo, "guard")
+    assert rc == 0, after
+    assert after["tree_hash"] and after["tree_hash"] == before["tree_hash"], (before, after)
 
 
 def test_every_deny_says_what_to_do_next(tmp_path: Path) -> None:

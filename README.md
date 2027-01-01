@@ -6,7 +6,7 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
 
 ### Tier Architecture
 
-- **Tier 0 (Bare Host)**: Python 3 stdlib-only CLI ([`scripts/lcb.py`](scripts/lcb.py)), 13 JSON schemas ([`schemas/`](schemas/)), POSIX Git hooks ([`adapters/git-hooks/`](adapters/git-hooks/)), CI workflow ([`adapters/github-actions/lcb-guard.yml`](adapters/github-actions/lcb-guard.yml)), and canonical [`skills/lcb-*/SKILL.md`](skills/). Requires only `python3` (`3.11+`), `git`, and POSIX `sh`.
+- **Tier 0 (Bare Host)**: Python 3 stdlib-only CLI ([`scripts/lcb.py`](scripts/lcb.py)), 12 JSON schemas ([`schemas/`](schemas/)), POSIX Git hooks ([`adapters/git-hooks/`](adapters/git-hooks/)), CI workflow ([`adapters/github-actions/lcb-guard.yml`](adapters/github-actions/lcb-guard.yml)), and canonical [`skills/lcb-*/SKILL.md`](skills/). Requires only `python3` (`3.11+`), `git`, and POSIX `sh`.
 - **Tier 2 (Host Hook Enforcement)**: Thin host-specific wrappers under [`adapters/`](adapters/) backed by Tier 0 `lcb.py guard` (`PreToolUse` / `BeforeTool` / `Stop`). See [`SUPPORT.md`](SUPPORT.md) for live-probed vs `UNVERIFIED` hosts.
 
 ## Subdirectories & System Boundaries
@@ -24,8 +24,8 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
 ## Global Invariants
 
 - **Stdlib-only & zero-fork discipline:** `[scripts/lib/pack.py:_validate_scripts_stdlib_only]` restricts `scripts/**/*.py` to Python stdlib plus internal `lib`/`scripts` imports; `[scripts/lib/pack.py:_validate_adapters_single_source]` forbids `SKILL.md` forks or copied 12-word skill prose anywhere under `adapters/`. `adapters/opencode` adds zero npm dependencies and exposes only `[adapters/opencode/index.mjs:lcbOpenCodePlugin]`.
-- **Containment & scope locks:** Target paths must resolve inside the repository root via `[scripts/lib/git_ops.py:realpath_in_repo]`; `[scripts/lib/triage.py:_handle_triage]` routes hard stop-criteria (`missing_oracle`, `mixed_tidy_and_fix`, `public_api_or_migration_seam`, `pre_pmf`) to `stop_for_human` (exit `4`); `[scripts/lib/guard.py:_evaluate_guard]` and `[scripts/lib/guard.py:_check_proposed_write]` refuse files outside the scope, protect locked baseline tests and `.lcb/` state, and verify hash-bound receipts (`[scripts/lib/guard.py:_check_verify_receipt]`).
-- **Fail-closed hooks with narrow external memory exception:** Git hooks (`pre-commit`, `pre-push`) and host tool and stop hooks (`hook-pretool`, `hook-stop`, `hook-claude-*`, `hook-codex-*`, `hook-gemini-*`, `hook-opencode-*`, `hook-zcode-*`) allow when `.lcb/scope.json` is absent, fail closed when active on writes they recognize or missing verification (reading a shell command is a hint, not a boundary: `docs/adr/0001-shell-writes.md`), and allow external harness memory writes only for structured file edit/patch tools via `[scripts/lib/guard.py:_is_allowed_external_write]` (never in `[scripts/lib/shell_guard.py:_check_run_command]`).
+- **Containment & scope locks:** Target paths must resolve inside the repository root via `[scripts/lib/git_ops.py:realpath_in_repo]`; `[scripts/lib/triage.py:_handle_triage]` routes hard stop-criteria (`missing_oracle`, `mixed_tidy_and_fix`, `public_api_or_migration_seam`, `pre_pmf`) to `stop_for_human` (exit `4`); `[scripts/lib/guard.py:_evaluate_guard]` and `[scripts/lib/guard.py:_check_proposed_write]` refuse files outside the scope, protect locked baseline tests and `.lcb/` state.
+- **Fail-closed hooks with narrow external memory exception:** Git hooks (`pre-commit`, `pre-push`) and host tool and stop hooks (`hook-pretool`, `hook-stop`, `hook-claude-*`, `hook-codex-*`, `hook-gemini-*`, `hook-opencode-*`, `hook-zcode-*`) allow when `.lcb/scope.json` is absent, fail closed when active on writes they recognize (reading a shell command is a hint, not a boundary: `docs/adr/0001-shell-writes.md`), and allow external harness memory writes only for structured file edit/patch tools via `[scripts/lib/guard.py:_is_allowed_external_write]` (never in `[scripts/lib/shell_guard.py:_check_run_command]`).
 - **Deterministic verification & packaging:** `[scripts/lib/pack.py:handle_pack]` enforces strict validation, refuses target overwrites, gates unverified targets behind `--allow-unverified`, and checks output skill SHA-256 parity.
 
 ### What each result establishes
@@ -36,7 +36,7 @@ can narrow a problem while leaving the final decision open.
 | Evidence | What was checked | What remains unverified |
 |---|---|---|
 | `ground` | A path, line, symbol or link resolves in the inspected scope. Optional `--review-sha <full-commit-id>` checks Git cleanliness and HEAD before and after the scan. `--assumptions` identifies selected mocks, skips and patches. | The interpretation of a citation and behavior hidden by uninspected assumptions. |
-| `verify` and `guard` | The recorded command met its configured checks. The guard checks the current scope and applicable receipt bindings. | Whether the chosen tests cover the requirement. Wrapped commands can lack an empty-oracle check. |
+| `guard` | The changed files stay inside the current scope and its locked tests are unchanged. In CI with `--run-verify`, the policy's commands also passed and executed tests. | Locally, whether any test was run. Anywhere, whether the chosen tests cover the requirement. |
 | `prove-test` | A fresh `PROVEN` receipt records that a named test file fails or errors on the base code. `base_passed` records that the named tests already pass there. | The cause of the failure, the result on the changed code, other snapshots and general correctness. |
 | `project accept` | `accepted` records completion of the required checks on the bound inputs. `partial` leaves acceptance open. | Whether the approved spec captures user intent. Read `epistemic_level` separately. A critic assertion leaves author identity unverified. |
 
@@ -47,14 +47,13 @@ a routing score or a cached analysis never replaces fresh acceptance.
 
 ## Global Side Effects
 
-- **Repository state & git object store:** `triage` (unless `--dry-run`), `scope lock-tests`, and `verify` create/update `.lcb/scope.json` and `.lcb/verify_receipt.json`; `[scripts/lib/git_ops.py:compute_tree_hash]` creates temporary index directories (`lcb-idx-`) and writes blob/tree objects to the git object store without modifying the real index.
-- **Subprocesses & host hooks:** CLI subcommands spawn `git`, user verification commands (`shell=False`), and optional `tsc --noEmit`; POSIX Git hooks `exec` `lcb.py guard`; [OpenCode](adapters/opencode/README.md) uses `index.mjs` on 1.x and the `./server` export (`server.mjs`) on 2.x. Only the 1.x route supplies `LCB_ROOT` and `LCB_BIN` through `shell.env`.
+- **Repository state & git object store:** `triage` (unless `--dry-run`) and `scope lock-tests` create/update `.lcb/scope.json`; `[scripts/lib/git_ops.py:compute_tree_hash]` creates temporary index directories (`lcb-idx-`) and writes blob/tree objects to the git object store without modifying the real index.
+- **Subprocesses & host hooks:** CLI subcommands spawn `git`, the test commands of `prove-test` and `guard --mode ci --run-verify` (`shell=False`), and optional `tsc --noEmit`; POSIX Git hooks `exec` `lcb.py guard`; [OpenCode](adapters/opencode/README.md) uses `index.mjs` on 1.x and the `./server` export (`server.mjs`) on 2.x. Only the 1.x route supplies `LCB_ROOT` and `LCB_BIN` through `shell.env`.
 - **Bundle artifacts & stdio:** `[scripts/lib/pack.py:handle_pack]` writes bundle directories or reproducible `zip`/`tar.gz` archives with `pack_manifest.json`; all CLI commands emit JSON to stdout (`[scripts/lib/git_ops.py:json_emit]`) and diagnostics to stderr (`[scripts/lib/git_ops.py:diag]`).
 
-Generated JSON follows the [scope][output:.lcb/scope.json] and [receipt][output:.lcb/verify_receipt.json] schemas.
+Generated JSON follows the [scope][output:.lcb/scope.json] schema.
 
 [output:.lcb/scope.json]: schemas/scope.schema.json
-[output:.lcb/verify_receipt.json]: schemas/verify_receipt.schema.json
 
 ## Skills (`skills/`)
 
@@ -92,7 +91,7 @@ Full 3-Arm x 2-Model benchmark, ablation verdicts, discovery matrix, and canary 
 python3 scripts/lcb.py --help
 python3 scripts/lcb.py --repo /path/to/repo triage --targets src/foo.py
 python3 scripts/lcb.py scope lock-tests --paths "tests/*.spec.ts"
-python3 scripts/lcb.py verify -- pytest -v
+pytest -v
 python3 scripts/lcb.py guard --mode cli
 python3 scripts/lcb.py ground --citations src/foo.py:bar --check-links
 python3 scripts/lcb.py validate --strict --require-skills --builtin-collisions
@@ -228,7 +227,7 @@ existing package and test-file rules.
 | `2` | CLI usage, missing config, or schema/JSON error |
 | `3` | Policy / verification / grounding gate failure |
 | `4` | Stop-criteria triggered (`stop_for_human`) |
-| `5` | Required external binary missing (`verify` command or `tsc` with `--require-tsc`) or project-check infrastructure error (`observer_pin_mismatch`) |
+| `5` | Required external binary missing (`prove-test` runner or `tsc` with `--require-tsc`) or project-check infrastructure error (`observer_pin_mismatch`) |
 
 ### Upgrading an installation
 

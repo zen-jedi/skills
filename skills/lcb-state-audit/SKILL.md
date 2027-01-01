@@ -21,7 +21,7 @@ Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.p
 2. **Audit Guarded Handlers First:** Inspect sibling handlers (readiness, result, turn-end, and session/abort cleanup) before claiming missing guards. List every guarded handler under `Leave As-Is`.
 3. **Standalone Focused Repro (`<3s`):** Write a **new** isolated unit repro with minimal stubs (never mutate heavy e2e/composition suites). Confirm RED with ONLY that repro. **NEVER** rerun slow suites inside loops.
 4. **Surgical Fix & Green Check:** Patch only the confirmed race/desync, confirm the focused repro turns GREEN (`<3s`), prove it with `lcb.py --repo . prove-test --test <repro_path> -- <pytest_cmd>` on the uncommitted fix (`PROVEN` only; pytest/unittest only, else `Prove_Test: NOT_RUN`), and lock the repro path in `<worktree>/.lcb/scope.json` when using scope guards. [Diagnose refusals](references/repro.md).
-5. **Single Final Verification:** Run typecheck, repo linter (source + tests), and full package composition/integration suites **ONCE** via `lcb.py --repo . verify -- <cmd> && lcb.py --repo . guard`, fixing lint/test errors. A wrapped command must be in `verify_commands` and skips the empty-oracle check.
+5. **Single Final Verification:** Run typecheck, repo linter (source + tests), and full package composition/integration suites **ONCE**, then `lcb.py --repo . guard`, fixing lint/test errors.
 
 ## Required 4-Section Report
 

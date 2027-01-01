@@ -186,7 +186,7 @@ raise SystemExit(rc)
     ["--help", "triage"],
     ["--repo", "triage", "guard", "--help"],
     ["--repo=triage", "ground", "--help"],
-    ["verify", "--help", "--", "triage"],
+    ["prove-test", "--help", "--", "triage"],
 ])
 def test_triage_dispatch_preserves_help_even_when_triage_is_an_argument(argv, capsys):
     with pytest.raises(SystemExit) as full:

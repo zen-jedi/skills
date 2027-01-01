@@ -14,7 +14,6 @@ from lib.junit import (
     JUnitReportError,
     executed_tests,
     fresh_report_path,
-    report_args,
     split_node_id,
     with_pytest_flags,
 )
@@ -88,7 +87,7 @@ def test_fresh_report_path_is_new_outside_root_and_removed(tmp_path: Path) -> No
         report.write_text("x", encoding="utf-8")
         parent = report.parent
     assert not parent.exists()
-    flagged = with_pytest_flags(["pytest", "--junitxml=a.xml"], report_args(report))
+    flagged = with_pytest_flags(["pytest", "--junitxml=a.xml"], [f"--junitxml={report}"])
     assert flagged == ["pytest", "--junitxml=a.xml", f"--junitxml={report}"]
 
 

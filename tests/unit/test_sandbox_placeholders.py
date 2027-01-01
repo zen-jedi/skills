@@ -1,19 +1,18 @@
 """P1.U3 / P2.U3: inside the Linux sandbox a denied path that does not exist is a character device (`/dev/null`
 bound over an empty file). git lists it as untracked but cannot add it, so every untracked list lcb builds, and the
-tree hash, leave it out. Any other special file stays a change, and the tree hash (and `verify`) refuse it with
+tree hash, leave it out. Any other special file stays a change, and the tree hash refuses it with
 `unstorable_path`. The acceptance tests bind for real and skip without user namespaces; these fake `lstat` so they
 run everywhere."""
 
 from __future__ import annotations
 
-import json
 import os
 import stat
 from pathlib import Path
 
 import pytest
 
-from conftest import git_run, init_git_repo
+from conftest import init_git_repo
 from lib import git_ops, guard, triage
 from lib.git_ops import LcbError
 
@@ -131,40 +130,6 @@ def test_a_fffd_name_is_never_a_placeholder(tmp_path: Path, monkeypatch: pytest.
     assert not git_ops.is_unstorable(repo, "src/\ufffd.py")  # handed to git, as in phase 1
 
 
-def test_the_tree_walk_finds_what_git_never_lists(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # No caller's global or system git config: an excludes file listing `env/` would change the result.
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    repo = _repo(tmp_path)
-    (repo / ".gitignore").write_text("build/\n*.log\n!keep.log\n.venv/\n", encoding="utf-8")
-    git_run(repo, "add", ".gitignore")  # tracked, so `.venv/` is skipped as a virtualenv, not just dropped
-    git_run(repo, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "-m", "ignore rules")
-    os.mkfifo(repo / "src" / "pipe")  # git never lists a FIFO created in place
-    (repo / "build").mkdir()
-    os.mkfifo(repo / "build" / "pipe")  # ignored
-    os.mkfifo(repo / "x.log")  # ignored
-    os.mkfifo(repo / "keep.log")  # re-included by `!keep.log`
-    for skipped in (".lcb", ".venv"):
-        (repo / skipped).mkdir()
-        os.mkfifo(repo / skipped / "pipe")
-    (repo / ".venv" / "pyvenv.cfg").write_text("home = /usr\n", encoding="utf-8")
-    (repo / "-dash").mkdir()
-    os.mkfifo(repo / "-dash" / "p")  # a leading dash is a path, not an option
-    assert git_ops.unstorable_in_tree(repo) == ["-dash/p", "keep.log", "src/pipe"]
-    # A virtualenv no tracked ignore rule covers is walked, `pyvenv.cfg` or not (P13.U10).
-    (repo / "env").mkdir()
-    os.mkfifo(repo / "env" / "pipe")
-    (repo / "env" / "pyvenv.cfg").write_text("home = /usr\n", encoding="utf-8")
-    assert git_ops.unstorable_in_tree(repo) == ["-dash/p", "env/pipe", "keep.log", "src/pipe"]
-
-
-def test_the_tree_walk_leaves_a_placeholder_out(placeholder: tuple[Path, Path]) -> None:
-    repo, _path = placeholder
-    assert git_ops.unstorable_in_tree(repo) == []
-
-
 def test_pathspec_magic_in_a_walked_name_cannot_make_it_ignored(tmp_path: Path) -> None:
     # Sent bare, git reads `:x` and `:/x` as pathspec magic for `x`, which `/x` (and info/exclude) ignores.
     repo = _repo(tmp_path)
@@ -177,7 +142,7 @@ def test_pathspec_magic_in_a_walked_name_cannot_make_it_ignored(tmp_path: Path) 
     os.mkfifo(repo / ":y")
     os.mkfifo(repo / "x")  # an ordinary ignored FIFO is still dropped
     os.mkfifo(repo / "pipe.log")
-    assert git_ops.unstorable_in_tree(repo) == [":/x", ":x", ":y"]
+    assert git_ops._ignored(repo, [":x", ":/x", ":y", "x", "pipe.log"]) == {"x", "pipe.log"}
 
 
 def test_a_non_utf8_name_is_never_ignored(tmp_path: Path) -> None:
@@ -186,15 +151,4 @@ def test_a_non_utf8_name_is_never_ignored(tmp_path: Path) -> None:
     (repo / ".gitignore").write_text("[?]x\n", encoding="utf-8")
     os.mkfifo(os.path.join(os.fsencode(repo), b"\xffx"))
     os.mkfifo(repo / "?x")  # a real `?x` is still ignored
-    assert git_ops.unstorable_in_tree(repo) == ["\udcffx"]
-
-
-def test_verify_refuses_a_non_utf8_fifo_with_json(tmp_path: Path, run_lcb) -> None:  # type: ignore[no-untyped-def]
-    repo = _repo(tmp_path)
-    os.mkfifo(os.path.join(os.fsencode(repo), b"\xfey"))
-    res = run_lcb("--repo", str(repo), "verify", "--", "true")
-    assert res.returncode == 3, res.stderr
-    payload = json.loads(res.stdout)
-    assert payload["code"] == "unstorable_path"
-    assert payload["details"]["paths"] == ["\\xfey"]
-    assert not (repo / ".lcb" / "verify_receipt.json").exists()
+    assert git_ops._ignored(repo, ["\udcffx", "?x"]) == {"?x"}

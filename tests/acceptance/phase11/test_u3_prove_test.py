@@ -13,7 +13,6 @@ a policy-forbidden command, a `.lcb` symlink, and five usage errors. Counts chec
 from __future__ import annotations
 
 import json
-import os
 import re
 import subprocess
 from pathlib import Path
@@ -351,15 +350,11 @@ def test_prove_test_is_a_documented_subcommand_without_touching_the_lcb_module_l
     assert "`prove_receipt`" in support
 
 
-def test_regression_control_strict_validation_and_empty_verify_oracle(tmp_path: Path) -> None:
-    """Passes before and after U3: the repo validates, and `verify` still refuses a run with zero tests."""
+def test_regression_control_strict_validation(tmp_path: Path) -> None:
+    """Passes before and after U3: the repo validates."""
     code, out = lcb(ROOT, "validate", "--strict", "--require-skills", "--builtin-collisions",
                     home=tmp_path / "home", cwd=ROOT)
     assert code == 0 and out["ok"] is True and out["errors"] == [] and out["warnings"] == [], out
-    repo = new_repo(tmp_path / "empty", {"tests/test_none.py": "def helper():\n    return 1\n"})
-    code, out = lcb(repo, "verify", "--", *PYTEST, "tests/test_none.py", home=tmp_path / "home", rc=3)
-    assert out["passed"] is False and out["tests_executed"] == 0, out
-    assert not os.path.lexists(repo / ".lcb" / "prove_receipt.json")
 
 
 def test_this_file_collects_expected_count(tmp_path: Path) -> None:

@@ -2,10 +2,8 @@
 
 `_evaluate_ci_policy` checks a change against the policy committed at the base commit: changed paths
 (policy file, `locked_tests`, `protected_paths`, approvals), then optionally runs every `ci_commands`
-entry and checks that each locked test file's tests reached pytest and executed. It also holds the
-oracle-run helpers `verify` shares (`_fresh_pycache`, `_pycache_argv`, `_sourceless_bytecode`,
-`_PYTEST_ENV_OVERRIDES`) and `_resolve_commit_sha`. guard.py imports from here; this module never
-imports guard.py.
+entry and checks that each locked test file's tests reached pytest and executed. prove_test.py also uses
+`_pycache_argv`, guard.py `_resolve_commit_sha`; this module never imports guard.py.
 """
 
 from __future__ import annotations
@@ -79,7 +77,7 @@ _PYTEST_ENV_OVERRIDES = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")
 # Environment variable -> mkdtemp prefix for every cache directory `_fresh_pycache` sets. The tools'
 # own caches would otherwise be read from (and written into) the tree: a planted `.ruff_cache` or
 # `.mypy_cache` entry can suppress a finding. Each variable beats the tool's config-file setting;
-# only a `--cache-dir` in the argv (a reviewed `verify_commands`/`ci_commands` entry) wins over it.
+# only a `--cache-dir` in the argv (a reviewed `ci_commands` entry) wins over it.
 _FRESH_CACHE_DIRS = (
     ("PYTHONPYCACHEPREFIX", "lcb-pycache-"),
     ("RUFF_CACHE_DIR", "lcb-ruff-cache-"),

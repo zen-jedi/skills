@@ -1,20 +1,16 @@
-"""LCB scope, verify, and guard subsystems (Python 3 stdlib only)."""
+"""LCB scope and guard subsystems (Python 3 stdlib only)."""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import io
 import json
 import os
-import secrets
 import stat
-import subprocess
 import sys
 import time
 from collections.abc import Callable
-from contextlib import nullcontext, suppress
-from datetime import UTC, datetime
+from contextlib import suppress
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -22,26 +18,19 @@ from typing import Any
 from . import host_hooks
 from .approval import approved_targets, request_for_id, scope_request_id, verify_approval
 from .ci_guard import (
-    _PYTEST_ENV_OVERRIDES,
-    _ci_base,
     _evaluate_ci_policy,
-    _fresh_pycache,
-    _pycache_argv,
     _resolve_commit_sha,
-    _sourceless_bytecode,
 )
 from .ci_guard import _static_tests as _static_tests  # re-exported for tests/unit/test_ci_policy.py
 from .gemini_pretool import gemini_tool
 from .git_ops import (
     EXIT_CLI_ERROR,
-    EXIT_MISSING_BINARY,
     EXIT_OK,
     EXIT_POLICY_FAIL,
     EXIT_STOP_FOR_HUMAN,
     LcbError,
     allow_git_index_file,
     compute_tree_hash,
-    crash_point,
     git_state_dir,
     head_sha,
     is_test_path,
@@ -51,12 +40,7 @@ from .git_ops import (
     realpath_in_repo,
     repo_root,
     run_git,
-    sourceless_error,
-    unstorable_error,
-    unstorable_in_tree,
     untracked_placeholder_test,
-    without_crash_hook,
-    without_graft_env,
     write_state_file,
 )
 from .hard_link_guard import _check_patch_targets, _hard_link_denial
@@ -96,22 +80,11 @@ from .host_protocol import (  # noqa: F401 - re-exported: hook modes, tests and 
     _zcode_pretool_allow,
     _zcode_pretool_deny,
 )
-from .junit import (
-    JUnitReportError,
-    executed_cases,
-    executed_tests,
-    fresh_report_path,
-    is_pytest_command,
-    is_unittest_command,
-    unittest_tests_ran,
-    with_pytest_flags,
-)
 from .policy import (
     is_policy_path,
     policy_ref,
     protected_write_reason,
     read_policy_at,
-    require_verify_command,
 )
 from .sandbox import (
     inside_an_lcb_worktree,
@@ -125,15 +98,11 @@ from .sandbox import (
 from .scope_rules import (
     _dropped_pytest_patterns,
     allowed_by_scope,
-    executed_node_ids,
-    executed_test_files,
     link_closure_violations,
     locked_files_changed_between,
     nontest_base_ref,
-    oracle_problem,
     pretool_link_lookup,
     resolve_audit_base,
-    verify_report_args,
 )
 from .scope_rules import validate_scope as _validate_scope
 from .shell_guard import (
@@ -406,45 +375,6 @@ def _scope_committed_changes(
     return changed
 
 
-def _check_verify_receipt(
-    root: Path,
-    receipt_path: Path,
-    current_tree_hash: str,
-    scope: dict[str, Any],
-) -> tuple[bool, str | None]:
-    """Return (verify_fresh, failure_reason_or_none)."""
-    if not receipt_path.is_file():
-        return False, f"Verification receipt missing: {receipt_path.relative_to(root).as_posix()}"
-    try:
-        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        return False, f"Malformed verify_receipt.json: {exc}"
-    if not isinstance(receipt, dict):
-        return False, "Invalid verify_receipt.json: expected JSON object"
-
-    if receipt.get("passed") is not True or receipt.get("exit_code") != 0:
-        return False, "Latest verification receipt did not pass (passed != true or exit_code != 0)"
-
-    rec_cwd = receipt.get("cwd")
-    if not isinstance(rec_cwd, str) or not rec_cwd:
-        return False, "Verification receipt missing cwd"
-    try:
-        if Path(rec_cwd).resolve(strict=False) != root.resolve():
-            return False, f"Verification receipt cwd mismatch ({rec_cwd} != {root})"
-    except OSError:
-        return False, f"Verification receipt invalid cwd: {rec_cwd}"
-
-    rec_hash = receipt.get("tree_hash")
-    if rec_hash != current_tree_hash:
-        return False, f"Stale verification receipt: tree_hash {rec_hash} != current {current_tree_hash}"
-
-    problem = oracle_problem(root, receipt, scope)
-    if problem is not None:
-        return False, problem
-
-    return True, None
-
-
 def _rel_display(root: Path, path: Path) -> str:
     try:
         return _normalize_rel(path.relative_to(root).as_posix())
@@ -585,7 +515,7 @@ def _hidden_tracked_changes(root: Path) -> list[str]:
 
 
 def _handle_scope_release(args: argparse.Namespace) -> int:
-    """Delete the active scope and its receipt: from a releasable lane, or with a verified human approval
+    """Delete the active scope: from a releasable lane, or with a verified human approval
     for the scope's request, and only on a clean tracked tree."""
     root = repo_root(args.repo)
     scope = read_active_scope(root)
@@ -623,7 +553,7 @@ def _handle_scope_release(args: argparse.Namespace) -> int:
         (root / ".lcb").unlink()  # an approved release of a tampered scope removes the link itself
         removed.append(".lcb")
     else:
-        for rel in (SCOPE_REL, ".lcb/verify_receipt.json"):
+        for rel in (SCOPE_REL, ".lcb/verify_receipt.json"):  # older versions left a receipt
             path = root / rel  # unresolved on purpose: unlink a symlink itself, never its target
             if rel == SCOPE_REL and scope is None and not path.is_symlink():
                 continue  # A host placeholder belongs to the running sandbox.
@@ -639,223 +569,15 @@ def _handle_scope_release(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def run_verification(
-    root: Path, cmd_list: list[str], *, reply: str | None = None, allow_tree_mutation: bool = False,
-) -> tuple[dict[str, Any], bool]:
-    """Run `cmd_list` as `verify` does and return its receipt and whether it is an empty oracle; write nothing."""
-    # The policy comes from git: the active scope's base_ref, else HEAD (unreadable scope -> HEAD).
-    active_scope = read_active_scope(root)
-    ref = policy_ref(active_scope or None)
-    policy = read_policy_at(root, ref)
-    require_verify_command(cmd_list, policy, ref)
-    run_env = without_crash_hook(without_graft_env(os.environ.copy()))
-    run_env.pop("GIT_NO_REPLACE_OBJECTS", None)  # lcb sets it for its own git calls; the command's env stays the caller's
-    if reply is not None:
-        run_env.pop("OPENCODE_SERVER_PASSWORD", None)
-    env_removed: list[str] = []
-    if policy is not None:
-        env_removed = [k for k in _PYTEST_ENV_OVERRIDES if k in run_env]
-        run_env.update(dict.fromkeys(_PYTEST_ENV_OVERRIDES, ""))
-
-    sourceless = _sourceless_bytecode(root)
-    if sourceless:
-        raise sourceless_error(root, sourceless)
-    unstorable = unstorable_in_tree(root)  # FIFOs and sockets git never lists, too; the hash refuses the rest
-    if unstorable:
-        raise unstorable_error(unstorable, root)
-    pre_tree_hash = compute_tree_hash(root, exclude_lcb=True)
-    current_head = head_sha(root)
-    started_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    t0 = time.monotonic()
-
-    # pytest: count executed tests from a JUnit report lcb owns, never from stdout (test code controls it).
-    is_pytest = is_pytest_command(cmd_list)
-    tests_executed, report_error, executed_files, executed_ids = None, None, None, None
-    # Every runner gets a fresh bytecode directory outside the tree; only pytest also gets a report directory.
-    reports = fresh_report_path(root) if is_pytest else nullcontext()
-    with _fresh_pycache(root, run_env) as pycache, reports as report:
-        run_argv = _pycache_argv(
-            with_pytest_flags(cmd_list, verify_report_args(report, root)) if report is not None else cmd_list,
-            pycache,
-        )
-        try:
-            proc = subprocess.run(
-                run_argv,
-                cwd=str(root), shell=False,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-                env=run_env,
-                input=reply,
-            )
-        except FileNotFoundError as exc:
-            raise LcbError(
-                f"Verification executable not found: {cmd_list[0]}",
-                EXIT_MISSING_BINARY,
-                code="missing_binary",
-                details={"executable": cmd_list[0], "cmd": cmd_list},
-            ) from exc
-        if report is not None:
-            try:
-                tests_executed, cases = executed_tests(report), executed_cases(report)
-                executed_files, executed_ids = executed_test_files(root, cases), executed_node_ids(root, cases)
-            except JUnitReportError as exc:
-                report_error = str(exc)
-    # unittest: its own summary lines, a best-effort check that only fails runs closed; the run controls its
-    # output and can still forge a nonzero count (see `unittest_tests_ran`).
-    is_unittest = is_unittest_command(cmd_list)
-    if is_unittest:
-        tests_executed = unittest_tests_ran(cmd_list, proc.stdout, proc.stderr)
-
-    duration_ms = round((time.monotonic() - t0) * 1000.0, 3)
-    finished_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    post_tree_hash = compute_tree_hash(root, exclude_lcb=True)
-    tree_mutated = post_tree_hash != pre_tree_hash
-    passed = (proc.returncode == 0) and (not tree_mutated or allow_tree_mutation)
-
-    # Empty oracle: a recognized runner that exits 0 without executing a test proves nothing.
-    # A missing or unreadable report fails closed (and is an empty oracle when the command exited 0).
-    if report_error is not None:
-        passed = False
-    empty_oracle = proc.returncode == 0 and (
-        (is_pytest and (report_error is not None or tests_executed == 0))
-        or (is_unittest and not tests_executed)  # 0, or no "Ran N tests" summary at all
-    )
-    if empty_oracle:
-        passed = False
-
-    combined_output = ""
-    if proc.stdout:
-        combined_output += proc.stdout
-    if proc.stderr:
-        if combined_output and not combined_output.endswith("\n"):
-            combined_output += "\n"
-        combined_output += proc.stderr
-    output_tail = combined_output[-4000:]
-
-    receipt: dict[str, Any] = {
-        "schema_version": "1.0",
-        "receipt_id": secrets.token_hex(16),
-        "cmd": cmd_list,
-        "exit_code": int(proc.returncode),
-        "passed": bool(passed),
-        "tree_hash": post_tree_hash,
-        "pre_tree_hash": pre_tree_hash,
-        "post_tree_hash": post_tree_hash,
-        "tree_mutated": bool(tree_mutated),
-        "allow_tree_mutation": allow_tree_mutation,
-        "head_sha": current_head,
-        "cwd": str(root),
-        "started_at": started_at,
-        "finished_at": finished_at,
-        "duration_ms": duration_ms,
-        "tests_executed": tests_executed,
-        "executed_test_files": executed_files,
-        "executed_tests": executed_ids,
-        "test_report_error": report_error,
-        "env_removed": env_removed,
-        "output_tail": output_tail,
-    }
-    if reply is not None:
-        receipt["stdin_sha256"] = hashlib.sha256(reply.encode()).hexdigest()
-    return receipt, empty_oracle
-
-
-def _handle_verify(args: argparse.Namespace) -> int:
-    root = repo_root(args.repo)
-    receipt_file = realpath_in_repo(root, args.receipt)
-    receipt_rel = _state_rel(root, args.receipt)
-    if (root / receipt_rel).is_symlink():  # refuse before running anything; the writer re-checks
-        raise LcbError(
-            f"{receipt_rel} is a symlink; lcb never writes its state through one. Next: remove the link with "
-            "`lcb.py scope release` or ask a human, then run `verify` again.",
-            EXIT_POLICY_FAIL,
-            code="invalid_path",
-            details={"path": receipt_rel},
-        )
-    # Validate --scope path safety if passed; scope does not have to exist for standalone verify.
-    realpath_in_repo(root, args.scope)
-
-    reply = None
-    if getattr(args, "reply_stdin", False):
-        try:
-            reply = sys.stdin.buffer.read().decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise LcbError("Expected a UTF-8 reply on stdin.", EXIT_CLI_ERROR, code="invalid_reply") from exc
-    cmd_list = list(args.cmd or [])
-    if cmd_list and cmd_list[0] == "--":
-        cmd_list = cmd_list[1:]
-    if not cmd_list:
-        raise LcbError(
-            "Missing verification command after `--`",
-            EXIT_CLI_ERROR,
-            code="missing_cmd",
-        )
-
-    receipt, empty_oracle = run_verification(
-        root, cmd_list, reply=reply, allow_tree_mutation=bool(args.allow_tree_mutation)
-    )
-    tests_executed, report_error = receipt["tests_executed"], receipt["test_report_error"]
-    output_tail, is_unittest = receipt["output_tail"], is_unittest_command(cmd_list)
-    crash_point("verify-before-receipt")
-    write_state_file(root, receipt_rel, json.dumps(receipt, indent=2) + "\n")
-
-    if empty_oracle:
-        if is_unittest:
-            why = (
-                "unittest reports that it ran 0 tests (skipped tests and expected failures not counted)"
-                if tests_executed == 0
-                else "unittest printed no 'Ran N tests' summary"
-            )
-            hint = (
-                "Next: run a command that executes at least one test (check the start directory, -p pattern "
-                "and -k filter), and leave unittest's summary on stderr."
-            )
-        else:
-            if report_error is None:
-                why = "pytest's JUnit report shows no executed test (all skipped, xfail, or none collected)"
-            else:
-                why = f"pytest left no usable JUnit report ({report_error})"
-            hint = (
-                "Next: run a command that executes at least one test, without --collect-only, -p no:junitxml, "
-                "or a -k/-m filter that deselects everything."
-            )
-        raise LcbError(
-            f"Empty oracle: the verification command exited 0 but {why}. {hint}",
-            EXIT_POLICY_FAIL,
-            code="empty_oracle",
-            details={
-                "receipt_path": _rel_display(root, receipt_file),
-                "cmd": cmd_list,
-                "tests_executed": tests_executed,
-                "test_report_error": report_error,
-                "output_tail": output_tail[-1000:],
-            },
-        )
-
-    payload = {
-        "ok": receipt["passed"],
-        "receipt_path": _rel_display(root, receipt_file),
-        **receipt,
-    }
-    json_emit(payload, pretty=bool(getattr(args, "pretty", False)))
-    return EXIT_OK if receipt["passed"] else EXIT_POLICY_FAIL
-
-
 def _evaluate_guard(
     root: Path,
     *,
     scope_rel_or_abs: str,
-    receipt_rel_or_abs: str,
     base_ref_override: str | None,
     mode: str,
-    no_require_verify: bool,
 ) -> tuple[dict[str, Any], int]:
     """Run all deterministic guard checks and return (result_payload, exit_code)."""
     scope_file = _guard_path(root, scope_rel_or_abs)
-    receipt_file = _guard_path(root, receipt_rel_or_abs)
     require_scope_env = os.environ.get("LCB_REQUIRE_SCOPE") == "1"
     active = _active_guard_scope(root, scope_file)
 
@@ -873,15 +595,13 @@ def _evaluate_guard(
                     "nontest_files": [],
                     "test_files": [],
                     "changed_files": [],
-                    "verify_fresh": False,
                     "tree_hash": None,
                     "scope_path": None,
-                    "receipt_path": None,
                 },
                 EXIT_OK,
             )
         if mode == "ci" and not require_scope_env:
-            return _evaluate_ci_without_scope(root, base_ref_override, receipt_file)
+            return _evaluate_ci_without_scope(root, base_ref_override)
         raise LcbError(
             f"Missing required scope file: {_rel_display(root, scope_file)}",
             EXIT_CLI_ERROR,
@@ -982,22 +702,6 @@ def _evaluate_guard(
             }
         )
 
-    current_tree_hash = compute_tree_hash(root, exclude_lcb=True)
-    verify_fresh, verify_err = _check_verify_receipt(
-        root,
-        receipt_file,
-        current_tree_hash,
-        scope,
-    )
-    if not no_require_verify and not verify_fresh:
-        violations.append(
-            {
-                "code": "stale_or_missing_verify_receipt",
-                "message": verify_err or "Verification receipt is missing or stale",
-                "path": _rel_display(root, receipt_file),
-            }
-        )
-
     ok = len(violations) == 0
     payload: dict[str, Any] = {
         "schema_version": "1.0",
@@ -1009,19 +713,13 @@ def _evaluate_guard(
         "nontest_files": nontest_files,
         "test_files": test_files,
         "changed_files": changed_files,
-        "verify_fresh": verify_fresh,
-        "tree_hash": current_tree_hash,
+        "tree_hash": compute_tree_hash(root, exclude_lcb=True),
         "scope_path": _rel_display(root, scope_file),
-        "receipt_path": _rel_display(root, receipt_file) if receipt_file.is_file() else None,
     }
     return payload, (EXIT_OK if ok else EXIT_POLICY_FAIL)
 
 
-def _evaluate_ci_without_scope(
-    root: Path,
-    base_ref_override: str | None,
-    receipt_file: Path,
-) -> tuple[dict[str, Any], int]:
+def _evaluate_ci_without_scope(root: Path, base_ref_override: str | None) -> tuple[dict[str, Any], int]:
     """Fallback CI mode when no .lcb/scope.json exists: report the change; the base policy judges it."""
     ref_to_diff = base_ref_override
     if ref_to_diff is None and _resolve_commit_sha(root, "HEAD~1") is not None:
@@ -1041,10 +739,8 @@ def _evaluate_ci_without_scope(
             "nontest_files": nontest_files,
             "test_files": test_files,
             "changed_files": changed_files,
-            "verify_fresh": False,
             "tree_hash": tree_hash,
             "scope_path": None,
-            "receipt_path": _rel_display(root, receipt_file) if receipt_file.is_file() else None,
         },
         EXIT_OK,
     )
@@ -1502,10 +1198,8 @@ def _handle_hook_stop(args: argparse.Namespace) -> int:
         report, code = _evaluate_guard(
             root,
             scope_rel_or_abs=args.scope,
-            receipt_rel_or_abs=args.receipt,
             base_ref_override=args.base_ref,
             mode="hook-stop",
-            no_require_verify=bool(args.no_require_verify),
         )
     except LcbError as exc:
         json_emit(
@@ -1616,7 +1310,7 @@ _HUMAN_ONLY_CODES = frozenset({"stop_for_human", "scope_state_tampered"})
 def _only_a_human_can_help(violations: list[dict[str, Any]]) -> bool:
     """A human-only stop: the first block already said to ask a human, and the agent can clear nothing else."""
     codes = {v.get("code") for v in violations}
-    return bool(codes & _HUMAN_ONLY_CODES) and codes <= _HUMAN_ONLY_CODES | {"stale_or_missing_verify_receipt"}
+    return bool(codes & _HUMAN_ONLY_CODES) and codes <= _HUMAN_ONLY_CODES
 
 
 _STOP_BLOCK = "stop_block.json"  # in <git-dir>/lcb/, never created by lcb (without scope.json it reads as tampered)
@@ -1714,10 +1408,8 @@ def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
         report, code = _evaluate_guard(
             root,
             scope_rel_or_abs=args.scope,
-            receipt_rel_or_abs=args.receipt,
             base_ref_override=args.base_ref,
             mode="hook-zcode-stop",
-            no_require_verify=bool(args.no_require_verify),
         )
     except LcbError as exc:
         json_emit(
@@ -1885,10 +1577,8 @@ def _handle_hook_opencode_stop(args: argparse.Namespace) -> int:
         report, code = _evaluate_guard(
             root,
             scope_rel_or_abs=args.scope,
-            receipt_rel_or_abs=args.receipt,
             base_ref_override=args.base_ref,
             mode="hook-opencode-stop",
-            no_require_verify=bool(args.no_require_verify),
         )
     except LcbError as exc:
         json_emit(
@@ -1938,10 +1628,8 @@ def _handle_hook_gemini_stop(args: argparse.Namespace) -> int:
         report, code = _evaluate_guard(
             root,
             scope_rel_or_abs=args.scope,
-            receipt_rel_or_abs=args.receipt,
             base_ref_override=args.base_ref,
             mode="hook-opencode-stop",
-            no_require_verify=bool(args.no_require_verify),
         )
     except LcbError as exc:
         json_emit({"decision": "deny", "reason": _stop_error_reason(exc.message)}, pretty=pretty)
@@ -2041,15 +1729,11 @@ def _handle_guard(args: argparse.Namespace) -> int:
             details={"mode": args.mode},
         )
     root = repo_root(args.repo)
-    # Under a policy, --run-verify runs the oracle for real; a local receipt proves nothing in CI.
-    oracle_runs = run_verify and _ci_base(root, args.base_ref)[1] is not None
     report, code = _evaluate_guard(
         root,
         scope_rel_or_abs=args.scope,
-        receipt_rel_or_abs=args.receipt,
         base_ref_override=args.base_ref,
         mode=args.mode,
-        no_require_verify=bool(args.no_require_verify) or oracle_runs,
     )
     if args.mode == "ci":
         # After the scope checks, so files the oracle leaves behind do not count as changes.
@@ -2142,7 +1826,7 @@ def _handle_hook_codex_install(args: argparse.Namespace) -> int:
 
 
 def register_subparsers(subparsers: Any) -> None:
-    """Register `scope`, `verify`, and `guard` subcommand parsers."""
+    """Register `scope` and `guard` subcommand parsers."""
     hook_parser = subparsers.add_parser(
         "hook",
         help="Host hook registration helpers",
@@ -2189,7 +1873,7 @@ def register_subparsers(subparsers: Any) -> None:
 
     scope_release = scope_sub.add_parser(
         "release",
-        help="Delete .lcb/scope.json and .lcb/verify_receipt.json (clean tracked tree; not in stop_for_human)",
+        help="Delete .lcb/scope.json (clean tracked tree; not in stop_for_human)",
     )
     scope_release.add_argument(
         "--approval",
@@ -2199,31 +1883,11 @@ def register_subparsers(subparsers: Any) -> None:
     )
     scope_release.set_defaults(func=_handle_scope_release)
 
-    verify_parser = subparsers.add_parser(
-        "verify",
-        help="Run verification oracle and write hash-bound .lcb/verify_receipt.json",
-    )
-    verify_parser.add_argument("--reply-stdin", action="store_true", help="Pass model reply on stdin and bind its digest to the receipt")
-    verify_parser.add_argument("--scope", default=".lcb/scope.json", help="Path to scope.json")
-    verify_parser.add_argument("--receipt", default=".lcb/verify_receipt.json", help="Path to verify_receipt.json")
-    verify_parser.add_argument(
-        "--allow-tree-mutation",
-        action="store_true",
-        help="Allow verification command to modify tracked or untracked files",
-    )
-    verify_parser.add_argument(
-        "cmd",
-        nargs=argparse.REMAINDER,
-        help="Verification command to execute (pass after --)",
-    )
-    verify_parser.set_defaults(func=_handle_verify)
-
     guard_parser = subparsers.add_parser(
         "guard",
-        help="Enforce scope, locked tests, and fresh verification receipt",
+        help="Enforce scope and locked tests",
     )
     guard_parser.add_argument("--scope", default=".lcb/scope.json", help="Path to scope.json")
-    guard_parser.add_argument("--receipt", default=".lcb/verify_receipt.json", help="Path to verify_receipt.json")
     guard_parser.add_argument("--base-ref", default=None, help="Override base_ref for diff inspection")
     guard_parser.add_argument(
         "--mode",
@@ -2265,11 +1929,6 @@ def register_subparsers(subparsers: Any) -> None:
             "policy; without a valid `.lcb-policy.json` at HEAD every pretool call denies and stop blocks "
             "(no fallback to an uncommitted policy)"
         ),
-    )
-    guard_parser.add_argument(
-        "--no-require-verify",
-        action="store_true",
-        help="Skip fresh verification receipt check",
     )
     guard_parser.add_argument(
         "--run-verify",

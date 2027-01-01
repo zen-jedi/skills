@@ -30,7 +30,7 @@ def test_deleting_an_unlocked_test_is_not_refused(tmp_path: Path) -> None:
                     "--allowed-paths", "src/**", "tests/**")
     assert rc == 0, out
     h.write(repo, REL, ONE_TEST)
-    rc, out = h.lcb(repo, "guard", "--mode", "cli", "--no-require-verify")
+    rc, out = h.lcb(repo, "guard", "--mode", "cli")
     assert rc == 0 and out["violations"] == [] and out["changed_files"] == [REL], out
     h.commit_all(repo, "drop a test")
     assert h.lcb(repo, "scope", "release")[0] == 0
@@ -45,7 +45,7 @@ def test_scope_locked_test_is_reported_once(tmp_path: Path) -> None:
                     "--allowed-paths", "src/**", "tests/**", "--locked-tests", REL)
     assert rc == 0, out
     h.write(repo, REL, ONE_TEST)
-    rc, out = h.lcb(repo, "guard", "--mode", "cli", "--no-require-verify")
+    rc, out = h.lcb(repo, "guard", "--mode", "cli")
     assert rc == 3 and [v["code"] for v in out["violations"]] == ["locked_test_modified"], out
 
 

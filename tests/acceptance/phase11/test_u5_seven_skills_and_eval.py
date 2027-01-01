@@ -423,7 +423,7 @@ def test_tasks_json_discovery_prompts_cover_seven_skills_without_naming_them() -
 
 REAL_CALLS = [
     "python3 /tmp/h/lcb-cli/scripts/lcb.py --repo . triage --targets a.ts",
-    "cd /w && python3 -I scripts/lcb.py --pretty --repo /w verify -- pytest -q tests && ls",
+    "cd /w && python3 -I scripts/lcb.py --pretty --repo /w prove-test -- pytest -q tests && ls",
     "./scripts/lcb.py guard",
 ]
 NOT_CALLS = [
@@ -451,9 +451,10 @@ def test_lcb_calls_count_only_real_subcommand_invocations(tmp_path: Path) -> Non
     ("cmd", "expected"),
     [
         (REAL_CALLS[0], ["triage"]),
-        (REAL_CALLS[1], ["verify"]),
+        (REAL_CALLS[1], ["prove-test"]),
         (REAL_CALLS[2], ["guard"]),
-        ("python3 scripts/lcb.py --repo . verify -- pytest && python3 scripts/lcb.py --repo . guard", ["verify", "guard"]),
+        ("python3 scripts/lcb.py --repo . prove-test -- pytest && python3 scripts/lcb.py --repo . guard",
+         ["prove-test", "guard"]),
         ("python3 scripts/lcb.py --repo . project align-pack --spec s.json", ["project"]),
         *[(cmd, []) for cmd in NOT_CALLS],
     ],

@@ -85,7 +85,7 @@ def test_repo_without_policy_is_unchanged(tmp_path: Path) -> None:
     assert _stop_hook(repo).get("decision") != "block"
 
 
-@pytest.mark.parametrize("state_file", ["verify_receipt.json"])
+@pytest.mark.parametrize("state_file", ["prove_receipt.json"])
 def test_lcb_never_writes_its_state_through_a_symlink(tmp_path: Path, state_file: str) -> None:
     repo = _scoped(tmp_path, "plan")
     protected = repo / "migrations" / "001.sql"
@@ -93,6 +93,12 @@ def test_lcb_never_writes_its_state_through_a_symlink(tmp_path: Path, state_file
     link = repo / ".lcb" / state_file
     link.unlink(missing_ok=True)
     link.symlink_to(protected)
-    h.write(repo, "src/app.py", "def f():\n    return 1  # touched\n")
-    h.lcb(repo, "verify", "--", *h.PYTEST, "-q", "-p", "no:cacheprovider", "tests")
+    h.write(repo, "src/app.py", "def f():\n    return 1\n\n\ndef g():\n    return 2\n")
+    h.write(repo, "tests/test_g.py", "from src.app import g\n\n\ndef test_g():\n    assert g() == 2\n")
+    cmd = ["prove-test", "--test", "tests/test_g.py", "--", *h.PYTEST, "-q", "tests/test_g.py"]
+    rc, out = h.lcb(repo, *cmd)
+    assert rc != 0, out
+    link.unlink()
+    rc, out = h.lcb(repo, *cmd)
+    assert rc == 0 and link.is_file(), ("without the link the same command writes its receipt", out)
     assert protected.read_bytes() == before, f"lcb wrote through .lcb/{state_file} into a protected file"

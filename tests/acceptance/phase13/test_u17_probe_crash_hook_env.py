@@ -100,7 +100,7 @@ def _recorded(record: Path) -> dict[str, str]:
 
 
 def _both_crash_vars(**extra: str) -> dict[str, str]:
-    return {"LCB_CRASH_AT": "verify-before-receipt", "LCB_TEST_HOOKS": "1", **extra}
+    return {"LCB_CRASH_AT": "run-before-publish", "LCB_TEST_HOOKS": "1", **extra}
 
 
 # --- RED: the probe child sees neither crash-hook variable -----------------------------------------------

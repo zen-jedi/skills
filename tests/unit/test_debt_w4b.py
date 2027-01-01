@@ -1,4 +1,4 @@
-"""debt-w4 wave: the three FOLLOWUPS items fixed in this branch (lines 36, 249 and 250)."""
+"""debt-w4 wave: the FOLLOWUPS items fixed in this branch (lines 36 and 250)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from conftest import git_run, init_git_repo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lib.guard import _check_proposed_write  # noqa: E402
-from lib.scope_rules import locked_files, oracle_problem  # noqa: E402
 
 PYTEST = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
 
@@ -40,17 +39,6 @@ def _scope(**fields: Any) -> dict[str, Any]:
     }
     scope.update(fields)
     return scope
-
-
-def _receipt(**fields: Any) -> dict[str, Any]:
-    receipt = {
-        "cmd": PYTEST,
-        "tests_executed": 1,
-        "executed_test_files": ["tests/test_app.py"],
-        "executed_tests": ["tests/test_app.py::test_f"],
-    }
-    receipt.update(fields)
-    return receipt
 
 
 def _triage(run_lcb, repo: Path, *extra: str) -> None:
@@ -108,59 +96,6 @@ def test_a_hardlinked_authorized_protected_target_still_refuses_the_other_link(t
     policy = {"protected_paths": ["migrations/**"]}
     denial = _write_decision(repo, "migrations/001.sql", None, policy)
     assert denial is not None and "protected" in denial.lower(), denial
-
-
-# --- FOLLOWUPS line 249: a locked module whose base copy sets `__test__ = False` is not required --------------
-
-
-DISABLED = "__test__ = False\n\n\ndef test_disabled():\n    assert True\n"
-HELPER_ONLY = "def helper():\n    return 1\n"
-
-
-def test_locked_files_skips_a_module_whose_base_copy_disables_collection(tmp_path: Path) -> None:
-    repo = init_git_repo(
-        tmp_path / "repo",
-        files={**FILES, "tests/test_disabled.py": DISABLED, "tests/test_helpers.py": HELPER_ONLY},
-    )
-    scope = _scope(base_ref=git_head(repo), locked_test_paths=["tests/**"])
-    got = locked_files(repo, scope)
-    assert "tests/test_disabled.py" not in got, got
-    assert "tests/test_helpers.py" in got, got
-    problem = oracle_problem(
-        repo, _receipt(executed_test_files=["tests/test_app.py", "tests/test_helpers.py"]), scope
-    )
-    assert problem is None, problem
-
-
-def test_the_working_tree_copy_cannot_lift_the_requirement(tmp_path: Path) -> None:
-    """Only the base blob is read: an uncommitted `__test__ = False` (or the reverse) changes nothing."""
-    repo = init_git_repo(tmp_path / "repo", files={**FILES, "tests/test_disabled.py": HELPER_ONLY})
-    (repo / "tests" / "test_disabled.py").write_text(DISABLED, encoding="utf-8")
-    scope = _scope(base_ref=git_head(repo), locked_test_paths=["tests/**"])
-    assert "tests/test_disabled.py" in locked_files(repo, scope)
-
-
-def test_a_locked_module_disabled_only_at_the_pinned_base_is_not_required(tmp_path: Path) -> None:
-    """The pinned base decides: a module disabled there stays unrequired even after base_ref moves on."""
-    repo = init_git_repo(tmp_path / "repo", files={**FILES, "tests/test_disabled.py": DISABLED})
-    pinned = git_head(repo)
-    (repo / "tests" / "test_disabled.py").write_text(HELPER_ONLY, encoding="utf-8")
-    git_run(repo, "add", "tests/test_disabled.py")
-    git_run(repo, "commit", "-q", "-m", "re-enable collection")
-    scope = _scope(base_ref=git_head(repo), locked_tests_base_ref=pinned, locked_test_paths=["tests/**"])
-    got = locked_files(repo, scope)
-    assert "tests/test_disabled.py" not in got, got
-
-
-def test_a_base_blob_that_cannot_be_read_stays_required(tmp_path: Path) -> None:
-    """The file was committed after base_ref, so its base blob does not exist: fail closed, stay required."""
-    repo = init_git_repo(tmp_path / "repo", files=FILES)
-    base = git_run(repo, "rev-parse", "HEAD").stdout.strip()
-    (repo / "tests" / "test_disabled.py").write_text(DISABLED, encoding="utf-8")
-    git_run(repo, "add", "tests/test_disabled.py")
-    git_run(repo, "commit", "-q", "-m", "add a disabled module")
-    scope = _scope(base_ref=base, locked_test_paths=["tests/**"])
-    assert "tests/test_disabled.py" in locked_files(repo, scope)
 
 
 # --- FOLLOWUPS line 250: lock-tests cannot move past a root pytest config change -----------------------------

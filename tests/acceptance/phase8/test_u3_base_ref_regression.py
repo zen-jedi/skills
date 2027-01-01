@@ -21,7 +21,6 @@ import p1_helpers as h  # noqa: E402
 
 STRONG = "def test_a():\n    assert 1 == 1\n"
 WEAK = "def test_a():\n    pass\n"
-GUARD = ("guard", "--mode", "--no-require-verify")
 
 
 def _rev(repo: Path, ref: str = "HEAD") -> str:
@@ -50,7 +49,7 @@ def _write_scope(repo: Path, base_ref: str) -> None:
 
 
 def _guard(repo: Path, *args: str) -> tuple[int, dict[str, Any]]:
-    return h.lcb(repo, "guard", "--no-require-verify", *args)
+    return h.lcb(repo, "guard", *args)
 
 
 def _make(tmp_path: Path, files: dict[str, str], commit: bool) -> Path:
@@ -198,7 +197,7 @@ def test_a_three_dot_range_with_several_merge_bases_is_refused(tmp_path: Path) -
     assert len(h.git(repo, "merge-base", "--all", m1, m2).stdout.split()) == 2
     _write_scope(repo, base)
 
-    rc, out = h.lcb(repo, "guard", "--mode", "cli", "--no-require-verify", "--base-ref", f"{m1}...{m2}")
+    rc, out = h.lcb(repo, "guard", "--mode", "cli", "--base-ref", f"{m1}...{m2}")
     assert rc == 2 and out.get("code") == "invalid_base_ref", out
     assert len(out.get("details", {}).get("merge_bases", [])) == 2, out
 
@@ -207,5 +206,5 @@ def test_an_unresolvable_or_malformed_base_ref_is_refused_not_silently_skipped(t
     repo = _make(tmp_path, {"src/app.py": "x = 1\n", "tests/test_a.py": STRONG}, commit=True)
     _write_scope(repo, _rev(repo))
     for bad in ("no-such-ref", "..HEAD", "HEAD..", "HEAD...", f"{_rev(repo)}...no-such-ref"):
-        rc, out = h.lcb(repo, "guard", "--mode", "cli", "--no-require-verify", "--base-ref", bad)
+        rc, out = h.lcb(repo, "guard", "--mode", "cli", "--base-ref", bad)
         assert rc == 2 and out.get("code") == "invalid_base_ref", (bad, out)

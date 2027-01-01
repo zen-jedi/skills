@@ -1,6 +1,6 @@
 """A `python -m unittest` run that exits 0 after "Ran 0 tests" is an empty oracle (Python 3.11 does that;
-3.12+ exits 5), and so is one that exits 0 without any "Ran N tests" summary. `verify` and
-`guard --mode ci --run-verify` read unittest's summary lines only to fail closed (smallest count wins,
+3.12+ exits 5), and so is one that exits 0 without any "Ran N tests" summary.
+`guard --mode ci --run-verify` reads unittest's summary lines only to fail closed (smallest count wins,
 minus the largest `skipped=` and `expected failures=`, so an all-skipped run is an empty oracle too).
 
 `SHIM` gives any interpreter 3.11's exit code for an empty run, so the exit-0 path is exercised on every
@@ -102,47 +102,12 @@ def _repo(tmp_path: Path, files: dict[str, str], policy: dict[str, Any] | None =
     return init_git_repo(tmp_path / "repo", files=files)
 
 
-def _verify(run_lcb: Runner, repo: Path, *cmd: str) -> tuple[int, dict[str, Any], dict[str, Any]]:
-    res = run_lcb("--repo", str(repo), "verify", "--", *cmd, env={"PYTHONDONTWRITEBYTECODE": "1"})
-    receipt = json.loads((repo / ".lcb" / "verify_receipt.json").read_text(encoding="utf-8"))
-    return res.returncode, json.loads(res.stdout), receipt
-
-
-def test_verify_zero_test_unittest_run_that_exits_0_is_empty_oracle(tmp_path: Path, run_lcb: Runner) -> None:
-    repo = _repo(tmp_path, {"test_py311_exit.py": SHIM})
-    rc, out, receipt = _verify(run_lcb, repo, *UNITTEST)
-    assert receipt["exit_code"] == 0, receipt["output_tail"]
-    assert rc == 3, out
-    assert out["code"] == "empty_oracle" and "ran 0 tests" in out["error"] and "Next:" in out["error"]
-    assert out["details"]["tests_executed"] == 0
-    assert receipt["passed"] is False and receipt["tests_executed"] == 0 and receipt["test_report_error"] is None
-
-
-def test_verify_unittest_run_with_tests_passes_and_records_the_count(tmp_path: Path, run_lcb: Runner) -> None:
-    repo = _repo(tmp_path, {"test_py311_exit.py": SHIM, "test_app.py": REAL_TEST})
-    rc, out, receipt = _verify(run_lcb, repo, *UNITTEST)
-    assert rc == 0, out
-    assert out["passed"] is True and receipt["passed"] is True and receipt["tests_executed"] == 1
-
-
 def _interpreters() -> list[str]:
     found = [PY]
     py311 = shutil.which("python3.11")
     if py311 and Path(py311).resolve() != Path(PY).resolve():
         found.append(py311)
     return found
-
-
-@pytest.mark.parametrize("python", _interpreters())
-def test_verify_unittest_discover_in_an_empty_repo_fails_on_every_python(
-    tmp_path: Path, run_lcb: Runner, python: str
-) -> None:
-    repo = _repo(tmp_path, {})
-    rc, out, receipt = _verify(run_lcb, repo, python, "-m", "unittest", "discover")
-    assert rc == 3, out
-    assert receipt["passed"] is False and receipt["tests_executed"] == 0, receipt
-    # 3.11 exits 0 (empty oracle); 3.12+ exits 5 (a plain failure).
-    assert (receipt["exit_code"] == 0) == (out.get("code") == "empty_oracle"), out
 
 
 def _ci(run_lcb: Runner, repo: Path) -> tuple[int, dict[str, Any]]:
@@ -153,6 +118,19 @@ def _ci(run_lcb: Runner, repo: Path) -> tuple[int, dict[str, Any]]:
 
 
 CI_POLICY = {"verify_commands": [UNITTEST], "ci_commands": [UNITTEST]}
+
+
+@pytest.mark.parametrize("python", _interpreters())
+def test_ci_unittest_discover_in_an_empty_repo_fails_on_every_python(
+    tmp_path: Path, run_lcb: Runner, python: str
+) -> None:
+    repo = _repo(tmp_path, {}, {"verify_commands": [], "ci_commands": [[python, "-m", "unittest", "discover"]]})
+    rc, out = _ci(run_lcb, repo)
+    assert rc == 3, out
+    [viol] = [v for v in out["violations"] if v["code"] == "verify_failed"]
+    assert viol["tests_executed"] == 0, viol
+    # 3.11 exits 0 (empty oracle); 3.12+ exits 5 (a plain failure).
+    assert (viol["exit_code"] == 0) == ("empty oracle" in viol["message"]), viol
 
 
 def test_ci_run_verify_zero_test_unittest_run_is_verify_failed(tmp_path: Path, run_lcb: Runner) -> None:
@@ -191,31 +169,17 @@ TAMPER = {
 
 @pytest.mark.parametrize("trick", sorted(TAMPER))
 @pytest.mark.parametrize("python", _interpreters())
-def test_verify_unittest_summary_tampering_is_empty_oracle(
+def test_ci_run_verify_unittest_summary_tampering_is_verify_failed(
     tmp_path: Path, run_lcb: Runner, python: str, trick: str
 ) -> None:
-    repo = _repo(tmp_path, {"test_trick.py": TAMPER[trick]})
-    rc, out, receipt = _verify(run_lcb, repo, python, "-m", "unittest", "discover")
-    assert receipt["exit_code"] == 0, receipt["output_tail"]
-    assert rc == 3, out
-    assert out["code"] == "empty_oracle" and "Next:" in out["error"], out
-    assert receipt["passed"] is False and receipt["tests_executed"] in (0, None), receipt
-    if trick == "real_summary_hidden":
-        assert receipt["tests_executed"] is None and "printed no 'Ran N tests' summary" in out["error"], out
-    else:
-        assert receipt["tests_executed"] == 0, receipt
-
-
-@pytest.mark.parametrize("trick", sorted(TAMPER))
-def test_ci_run_verify_unittest_summary_tampering_is_verify_failed(
-    tmp_path: Path, run_lcb: Runner, trick: str
-) -> None:
-    repo = _repo(tmp_path, {"test_trick.py": TAMPER[trick]}, CI_POLICY)
+    cmd = [python, "-m", "unittest", "discover"]
+    repo = _repo(tmp_path, {"test_trick.py": TAMPER[trick]}, {"verify_commands": [cmd], "ci_commands": [cmd]})
     rc, out = _ci(run_lcb, repo)
     assert rc == 3, out
     [viol] = [v for v in out["violations"] if v["code"] == "verify_failed"]
     assert viol["exit_code"] == 0 and viol["tests_executed"] in (0, None), viol
     assert "executed no test (empty oracle)" in viol["message"], viol
+    assert (trick == "real_summary_hidden") == ("printed no 'Ran N tests' summary" in viol["message"]), viol
     assert out["tests_executed"] == 0, out
 
 
@@ -230,29 +194,6 @@ ALL_SKIPPED = (
 PARTLY_SKIPPED = ALL_SKIPPED + (
     "\n    def test_d(self):\n        pass\n\n    def test_e(self):\n        pass\n"
 )
-
-
-@pytest.mark.parametrize("python", _interpreters())
-def test_verify_all_skipped_unittest_run_is_empty_oracle(tmp_path: Path, run_lcb: Runner, python: str) -> None:
-    repo = _repo(tmp_path, {"test_skipped.py": ALL_SKIPPED})
-    rc, out, receipt = _verify(run_lcb, repo, python, "-m", "unittest", "discover")
-    assert receipt["exit_code"] == 0, receipt["output_tail"]
-    assert "Ran 3 tests" in receipt["output_tail"] and "skipped=2" in receipt["output_tail"], receipt
-    assert rc == 3, out
-    assert out["code"] == "empty_oracle" and "ran 0 tests" in out["error"], out
-    assert out["details"]["tests_executed"] == 0
-    assert receipt["passed"] is False and receipt["tests_executed"] == 0, receipt
-
-
-@pytest.mark.parametrize("python", _interpreters())
-def test_verify_partly_skipped_unittest_run_counts_only_executed_tests(
-    tmp_path: Path, run_lcb: Runner, python: str
-) -> None:
-    repo = _repo(tmp_path, {"test_skipped.py": PARTLY_SKIPPED})
-    rc, out, receipt = _verify(run_lcb, repo, python, "-m", "unittest", "discover")
-    assert "Ran 5 tests" in receipt["output_tail"], receipt
-    assert rc == 0, out
-    assert receipt["passed"] is True and receipt["tests_executed"] == 2, receipt  # 5 ran - 2 skipped - 1 xfail
 
 
 @pytest.mark.parametrize("python", _interpreters())
@@ -275,10 +216,3 @@ def test_ci_run_verify_partly_skipped_unittest_run_passes_with_the_executed_coun
     assert rc == 0, out
     assert not [v for v in out["violations"] if v["code"] == "verify_failed"]
     assert out["tests_executed"] == 2, out
-
-
-def test_verify_unittest_empty_oracle_hint_names_unittest_not_pytest_flags(tmp_path: Path, run_lcb: Runner) -> None:
-    repo = _repo(tmp_path, {"test_py311_exit.py": SHIM})
-    rc, out, _ = _verify(run_lcb, repo, *UNITTEST)
-    assert rc == 3 and out["code"] == "empty_oracle", out
-    assert "--collect-only" not in out["error"] and "-p no:junitxml" not in out["error"], out

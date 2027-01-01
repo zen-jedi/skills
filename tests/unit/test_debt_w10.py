@@ -69,7 +69,7 @@ def _stop_hook(
     """Run `mode`'s stop hook over `payload`; the pre-handler refusal answers, so the handler never runs."""
     env = {"CLAUDE_PROJECT_DIR": str(sub)} if claude else None  # claude modes ignore `--project-root`
     res = run_lcb(
-        "--repo", str(repo), "guard", "--mode", mode, "--project-root", str(sub), "--no-require-verify",
+        "--repo", str(repo), "guard", "--mode", mode, "--project-root", str(sub),
         stdin=payload, env=env,
     )
     assert res.returncode == 0, res.stdout + res.stderr

@@ -55,7 +55,7 @@ def test_reference_and_existing_commands():
     entries = doc["hooks"]["BeforeTool"][0]["hooks"]
     assert len(entries) == 2 and entries.pop() == json.loads(REFERENCE.read_text())
     digest = hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()
-    assert digest == "1be74b7e07fb87ce3dcf2dd9a9fa2f9436eb3ff33361513c884fb675ae7439ec"
+    assert digest == "2926b3ad1d219ca2b263a20501ba1a6d60de889552a8074efdc23ec8c5d87e47"
     assert MODE in (ROOT / "schemas/guard_result.schema.json").read_text()
 
 

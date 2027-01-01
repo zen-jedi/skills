@@ -53,7 +53,7 @@ def _commit(repo: Path, *paths: str) -> None:
 
 
 def _guard(run_lcb, repo, *args, rc=0):
-    return _call(run_lcb, repo, "guard", "--no-require-verify", *args, rc=rc)
+    return _call(run_lcb, repo, "guard", *args, rc=rc)
 
 
 @pytest.mark.parametrize("mode", ["cli", "pre-commit", "pre-push"])
@@ -170,7 +170,7 @@ def test_bad_accounting_pin_cannot_silently_reset_or_rewrite_the_scope(tmp_path,
     path = repo / SCOPE
     path.write_text(json.dumps(scope))
     before = path.read_bytes()
-    for cmd in [("guard", "--mode", "cli", "--no-require-verify"), ("triage", "--targets", "src/a.py")]:
+    for cmd in [("guard", "--mode", "cli"), ("triage", "--targets", "src/a.py")]:
         result = _call(run_lcb, repo, *cmd, rc=2)
         assert result["code"] in {"invalid_base_ref", "invalid_scope"}
         assert path.read_bytes() == before

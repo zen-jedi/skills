@@ -181,8 +181,6 @@ def test_pre_commit_still_judges_the_index_git_is_committing(tmp_path: Path) -> 
     hook.parent.mkdir(parents=True, exist_ok=True)
     hook.write_text(f'#!/bin/sh\nexec "{PY}" "{LCB}" --repo "$(pwd)" guard --mode pre-commit\n', encoding="utf-8")
     hook.chmod(0o755)
-    rc, out = _lcb(repo, "verify", "--", PY, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests")
-    assert rc == 0, out
     env = _env(repo, {"GIT_INDEX_FILE": str(tmp_path / "private-index")})
     write(repo, "migrations/001.sql", "drop table t;\n")
     for args in (["read-tree", "HEAD"], ["add", "--", "migrations/001.sql"]):

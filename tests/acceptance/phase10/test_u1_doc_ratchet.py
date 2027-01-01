@@ -185,7 +185,7 @@ def test_support_md_reconciles_schema_and_subcommand_counts() -> None:
     assert sorted(listed_stems) == actual_schemas
 
     actual_cmds = _help_subcommands()
-    assert len(actual_cmds) >= 11, actual_cmds
+    assert len(actual_cmds) >= 10, actual_cmds
     sub_match = re.search(r"`(\d+)`\s+subcommands\s*\(([^)]+)\)", support)
     assert sub_match is not None, "SUPPORT.md missing subcommand count/list"
     assert int(sub_match.group(1)) == len(actual_cmds)
@@ -459,7 +459,7 @@ def test_negative_dead_relative_link_fails_ground_check_links(tmp_path: Path) ->
 def test_lib_readme_preserves_frozen_reference_and_sentence_pins(tmp_path: Path) -> None:
     text = (ROOT / "scripts" / "lib" / "README.md").read_text(encoding="utf-8")
     refs = sorted(set(_REF_RE.findall(text)))
-    assert len(refs) > 250, f"expected >250 refs, got {len(refs)}"
+    assert len(refs) > 240, f"expected >240 refs, got {len(refs)}"
     rc, out = _run_lcb(ROOT, "ground", "--no-tsc", "--citations", *refs, home=tmp_path / "home")
     assert rc == 0 and out["ok"] is True and out["errors"] == [], out
     flat = " ".join(text.split())

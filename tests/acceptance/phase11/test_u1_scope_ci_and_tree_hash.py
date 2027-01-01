@@ -1,18 +1,15 @@
 """P11.U1: active-scope invariant without a policy, CI partial-skip of locked tests, and `compute_tree_hash`.
 
-Closes FOLLOWUPS lines 215 (tracked-then-ignored `.lcb/`), 218 (legacy re-triage lifts `stop_for_human` and
-accepts `verify -- true`), 219 (trivial oracle beside the locked tests), 223 (`bash -c` receipt refused by
-`worktree land-check`), 224 (`lane` enum) and 238 (`conftest.py` skips one of
-two locked tests in CI) per owner decision D1 (`docs/FOLLOWUPS.md` line 240).
+Closes FOLLOWUPS lines 215 (tracked-then-ignored `.lcb/`), 218 (legacy re-triage lifts `stop_for_human`),
+224 (`lane` enum) and 238 (`conftest.py` skips one of two locked tests in CI) per owner decision D1
+(`docs/FOLLOWUPS.md` line 240).
 
 Planted negative controls (each asserts the exact exit code and `code`): a second `triage` against a
-`stop_for_human` scope, a loosening and a widening re-triage, `verify -- true` and four trivial-oracle
-selectors under an active scope with no `verification_cmd`, a `conftest.py` that skips one of two locked tests
-in CI, a hand-edited `lane`, a `bash -c` receipt for another command, and
-`scope lock-tests` onto a commit that edited a locked test. Positive regression controls (pass before and
-after the unit): scope-less policy-less `verify -- true` + `guard`, an honest run under a scope (executed-test
-count pinned), a clean CI change (executed count pinned), a re-triage with unchanged options, `lock-tests`
-over unchanged locked files, and twelve of the thirteen `.lcb` ignore layouts.
+`stop_for_human` scope, a loosening and a widening re-triage, a `conftest.py` that skips one of two locked tests
+in CI, a hand-edited `lane`, and `scope lock-tests` onto a commit that edited a locked test. Positive regression
+controls (pass before and after the unit): a scope-less policy-less repository, a clean CI change (executed count
+pinned), a re-triage with unchanged options, `lock-tests` over unchanged locked files, and twelve of the thirteen
+`.lcb` ignore layouts.
 """
 
 from __future__ import annotations
@@ -27,13 +24,11 @@ from p11_helpers import PY, ROOT, clean_env, collected, commit, git, lcb, new_re
 PYTEST = [PY, "-m", "pytest"]
 PYTEST_CMD = f"{PY} -m pytest -q -p no:cacheprovider tests"
 APP = "def f():\n    return 1\n"
-APP_BROKEN = "def f():\n    return 2\n"
 LOCKED_TWO = (
     "from src.app import f\n\n\n"
     "def test_f():\n    assert f() == 1\n\n\n"
     "def test_f_again():\n    assert f() + 1 == 2\n"
 )
-TRIVIAL = "def test_trivial():\n    assert True\n"
 FILES = {
     "README.md": "# fixture\n",
     ".gitignore": "__pycache__/\n.pytest_cache/\n",
@@ -95,7 +90,7 @@ def test_retriage_cannot_lift_stop_for_human_without_policy(tmp_path: Path) -> N
     assert (rc, out.get("code")) == (3, "scope_locked"), out
     assert out["details"]["lane"] == "stop_for_human", out
     assert (repo / ".lcb" / "scope.json").read_bytes() == before, "a refused re-triage must not rewrite the scope"
-    rc_g, out_g = lcb(repo, "guard", "--no-require-verify")
+    rc_g, out_g = lcb(repo, "guard")
     assert rc_g != 0 and "stop_for_human" in _violations(out_g) | {out_g.get("code")}, out_g
 
 
@@ -160,8 +155,6 @@ def test_scopeless_policyless_repo_stays_pass_through(tmp_path: Path) -> None:
     """Positive control for the frozen pass-through tests (phase0 U11, phase8 U2, phase10 U6)."""
     repo = _repo(tmp_path)
     write(repo, "src/app.py", "def f():\n    return 1  # edited\n")
-    rc, out = lcb(repo, "verify", "--", "true")
-    assert rc == 0 and out["passed"] is True, out
     assert not (repo / ".lcb" / "scope.json").exists()
     payload = json.dumps({"cwd": str(repo), "tool_name": "Write",
                           "tool_input": {"file_path": "src/app.py", "content": "x\n"}})
@@ -169,102 +162,6 @@ def test_scopeless_policyless_repo_stays_pass_through(tmp_path: Path) -> None:
     assert hook["hookSpecificOutput"]["permissionDecision"] == "allow", hook
     rc_g, out_g = lcb(repo, "guard")
     assert (rc_g, out_g.get("code")) == (2, "missing_scope"), out_g
-
-
-# --- D1 / D5a: trivial or unexecuted oracles under an active scope --------------------------------------
-
-
-@pytest.mark.parametrize("locked", [True, False], ids=["locked_tests", "no_locked_tests"])
-def test_verify_true_under_an_active_scope_does_not_satisfy_guard_without_policy(tmp_path: Path, locked: bool) -> None:
-    """With no locked tests only the `tests_executed >= 1` rule refuses `true`; with them both rules do."""
-    repo = _repo(tmp_path)
-    if locked:
-        _triage_locked(repo)
-    else:
-        lcb(repo, "triage", "--targets", "src/app.py", "--allowed-paths", "src/**", "tests/**", rc=0)
-        assert _scope(repo)["locked_test_paths"] == [], _scope(repo)
-    assert _scope(repo)["verification_cmd"] is None
-    write(repo, "src/app.py", "def f():\n    return 1  # edited\n")
-    rc_v, out_v = lcb(repo, "verify", "--", "true")
-    assert rc_v == 0 and out_v["passed"] is True, out_v
-    rc, out = lcb(repo, "guard")
-    assert rc == 3 and "stale_or_missing_verify_receipt" in _violations(out), out
-    assert out.get("verify_fresh") is False, out
-
-
-@pytest.mark.parametrize("policy", [False, True], ids=["no_policy", "policy"])
-@pytest.mark.parametrize(
-    "selector",
-    [
-        ["tests/test_trivial.py"],
-        ["-k", "trivial", "tests"],
-        ["--deselect", "tests/test_app.py::test_f", "--deselect", "tests/test_app.py::test_f_again", "tests"],
-        ["--ignore=tests/test_app.py", "tests"],
-    ],
-    ids=["trivial_file", "k_filter", "deselect", "ignore"],
-)
-def test_trivial_oracle_beside_locked_tests_does_not_satisfy_guard(
-    tmp_path: Path, policy: bool, selector: list[str]
-) -> None:
-    repo = _repo(tmp_path, policy=policy)
-    _triage_locked(repo)
-    write(repo, "src/app.py", APP_BROKEN)  # the locked tests would now fail
-    write(repo, "tests/test_trivial.py", TRIVIAL)
-    rc_v, out_v = lcb(repo, "verify", "--", *PYTEST, "-q", "-p", "no:cacheprovider", *selector)
-    assert rc_v == 0 and out_v["passed"] is True and out_v["tests_executed"] == 1, out_v
-    rc, out = lcb(repo, "guard")
-    assert rc == 3 and "stale_or_missing_verify_receipt" in _violations(out), out
-    assert "tests/test_app.py" in json.dumps(out), "the refusal must name the locked test file that did not run"
-
-
-@pytest.mark.parametrize("policy", [False, True], ids=["no_policy", "policy"])
-def test_honest_oracle_under_an_active_scope_passes_with_executed_count(tmp_path: Path, policy: bool) -> None:
-    """Positive control: a run that executes every locked test satisfies guard; the count is pinned."""
-    repo = _repo(tmp_path, policy=policy)
-    _triage_locked(repo)
-    write(repo, "src/app.py", "def f():\n    return 1  # edited\n")
-    write(repo, "tests/test_trivial.py", TRIVIAL)
-    rc_v, out_v = lcb(repo, "verify", "--", *PYTEST, "-q", "-p", "no:cacheprovider", "tests")
-    assert rc_v == 0 and out_v["passed"] is True, out_v
-    assert out_v["tests_executed"] == 3, out_v
-    rc, out = lcb(repo, "guard")
-    assert rc == 0 and out.get("verify_fresh") is True, out
-
-
-def test_receipt_records_executed_test_files(tmp_path: Path) -> None:
-    repo = _repo(tmp_path)
-    _triage_locked(repo)
-    write(repo, "tests/test_trivial.py", TRIVIAL)
-    _, out = lcb(repo, "verify", "--", *PYTEST, "-q", "-p", "no:cacheprovider", "tests", rc=0)
-    receipt = json.loads((repo / ".lcb" / "verify_receipt.json").read_text(encoding="utf-8"))
-    assert receipt["executed_test_files"] == ["tests/test_app.py", "tests/test_trivial.py"], receipt
-    assert out["executed_test_files"] == receipt["executed_test_files"], out
-    _, out_true = lcb(repo, "verify", "--", "true", rc=0)
-    assert out_true["executed_test_files"] is None, out_true
-
-
-# --- D5b: the command matcher of guard --------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("shell", ["bash", "sh"])
-def test_guard_accepts_a_shell_c_receipt(tmp_path: Path, shell: str) -> None:
-    repo = _repo(tmp_path)
-    compound = f"{PYTEST_CMD} && {PY} -c pass"
-    lcb(repo, "triage", "--targets", "src/app.py", "--allowed-paths", "src/**", "tests/**",
-        "--verification-cmd", compound, rc=0)
-    lcb(repo, "verify", "--", shell, "-c", compound, rc=0)
-    rc_g, out_g = lcb(repo, "guard")
-    assert rc_g == 0 and out_g.get("verify_fresh") is True, out_g
-
-
-def test_guard_refuses_a_receipt_for_another_command(tmp_path: Path) -> None:
-    repo = _repo(tmp_path)
-    compound = f"{PYTEST_CMD} && {PY} -c pass"
-    lcb(repo, "triage", "--targets", "src/app.py", "--allowed-paths", "src/**", "tests/**",
-        "--verification-cmd", compound, rc=0)
-    lcb(repo, "verify", "--", "bash", "-c", f"{PY} -c pass", rc=0)
-    rc_g, out_g = lcb(repo, "guard")
-    assert rc_g == 3 and "stale_or_missing_verify_receipt" in _violations(out_g), out_g
 
 
 # --- D5c: scope.json is validated against the schema's lane enum -----------------------------------------
@@ -279,7 +176,7 @@ def test_hand_edited_scope_outside_the_schema_is_invalid(tmp_path: Path, field: 
     _triage_locked(repo)
     path = repo / ".lcb" / "scope.json"
     path.write_text(json.dumps({**_scope(repo), field: value}, indent=2) + "\n", encoding="utf-8")
-    rc, out = lcb(repo, "guard", "--no-require-verify")
+    rc, out = lcb(repo, "guard")
     assert (rc, out.get("code")) == (2, "invalid_scope"), out
     assert field in json.dumps(out), out
     payload = json.dumps({"cwd": str(repo), "tool_name": "Write",
@@ -436,11 +333,9 @@ def test_tracked_then_ignored_lcb_end_to_end(tmp_path: Path, policy: bool) -> No
     write(repo, ".gitignore", FILES[".gitignore"] + ".lcb/\n")
     commit(repo, "ignore .lcb")
     lcb(repo, "triage", "--targets", "src/app.py", "--verification-cmd", PYTEST_CMD, rc=0)
-    _, out_v = lcb(repo, "verify", "--", *PYTEST_CMD.split(), rc=0)
-    assert out_v["passed"] is True and out_v["tests_executed"] == 2, out_v
     rc, out = lcb(repo, "guard")
-    assert rc == 0 and out.get("verify_fresh") is True, out
+    assert rc == 0, out
 
 
 def test_this_file_collects_expected_count(tmp_path: Path) -> None:
-    assert collected(Path(__file__), tmp_path / "home") == 46
+    assert collected(Path(__file__), tmp_path / "home") == 30

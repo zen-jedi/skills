@@ -198,11 +198,6 @@ def _triage(repo: Path) -> None:
         "--locked-tests", LINK, rc=0)
 
 
-def _verify_all(repo: Path) -> dict:
-    _, out = lcb(repo, "verify", "--", *PYTEST, "-q", "-p", "no:cacheprovider", "tests", rc=0)
-    return out
-
-
 @pytest.mark.parametrize("committed", [False, True], ids=["working_tree", "committed"])
 def test_local_guard_refuses_an_edit_to_the_target_of_a_locked_symlink(tmp_path: Path, committed: bool) -> None:
     repo = _repo(tmp_path, "cases.py", policy=False)
@@ -211,18 +206,16 @@ def test_local_guard_refuses_an_edit_to_the_target_of_a_locked_symlink(tmp_path:
     write(repo, "src/app.py", APP_BROKEN)
     if committed:
         _commit(repo, "cut the target")
-    assert _verify_all(repo)["tests_executed"] == 1
     rc, out = lcb(repo, "guard")
     assert rc == 3, out
     assert _locked_hit(out, "suite/cases.py")["via"] == LINK
 
 
 def test_local_guard_honest_change_beside_a_locked_symlink_passes(tmp_path: Path) -> None:
-    """Positive control: a source edit with both locked tests run satisfies guard."""
+    """Positive control: a source edit satisfies guard."""
     repo = _repo(tmp_path, "cases.py", policy=False)
     _triage(repo)
     write(repo, "src/app.py", "def f():\n    # same behavior\n    return 1\n")
-    assert _verify_all(repo)["tests_executed"] == 2
     rc, out = lcb(repo, "guard")
     assert rc == 0 and out["violations"] == [], out
 

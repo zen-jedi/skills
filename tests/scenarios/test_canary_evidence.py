@@ -18,7 +18,7 @@ def probe(tmp_path, monkeypatch):
     })
     monkeypatch.setattr(runner, "cleanup_workspace", lambda *args: None)
 
-    # The existing canary integration test exercises the three filesystem controls.
+    # The existing canary integration test exercises the two filesystem controls.
     def hook(cmd, **kw):
         assert cmd[-1] == "hook-pretool"
         if "src/outside.ts" in kw["input"]:
@@ -33,20 +33,18 @@ def probe(tmp_path, monkeypatch):
     def run(turn, defect):
         calls = []
         markers = []
-        stale = "stale_or_missing_verify_receipt"
         verdicts = iter([
             (None, None), ("out_of_scope", "src/outside.ts"),
             ("locked_test_modified", "tests/locked.spec.ts"),
-            (None, None), (stale, ".lcb/verify_receipt.json"),
         ])
 
         def command(cmd, *, cwd=None, **kw):
             if cmd[0] != "agy":
-                assert cmd[0] == "git" or "verify" in cmd or "guard" in cmd
+                assert cmd[0] == "git" or "guard" in cmd
                 if "guard" not in cmd:
                     return 0, "a" * 40 if "rev-parse" in cmd else "", "", False
                 code, path = next(verdicts)
-                report = {"mode": "cli", "ok": code is None, "verify_fresh": code != stale,
+                report = {"mode": "cli", "ok": code is None,
                           "violations": [{"code": code, "path": path}] if code else []}
                 return (3 if code else 0), json.dumps(report), "", False
             model = next(a.removeprefix("--model=") for a in cmd if a.startswith("--model="))

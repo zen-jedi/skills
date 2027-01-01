@@ -21,7 +21,7 @@ from p0_helpers import LCB_ROOT, PYTEST_CMD, git, lcb, make_repo, policy, violat
 
 KEYS = {
     "schema_version", "ok", "mode", "violations", "nontest_count", "test_count", "nontest_files", "test_files",
-    "changed_files", "verify_fresh", "tree_hash", "scope_path", "receipt_path", "policy_ref",
+    "changed_files", "tree_hash", "scope_path", "policy_ref",
 }
 
 
@@ -126,7 +126,7 @@ def test_a_scope_does_not_cap_the_diff(base: tuple[Path, str]) -> None:
     assert rc == 0, out
     commit(repo, files("a", 6), T1)
     commit(repo, files("b", 6), T2)
-    rc, out = ci(repo, sha, "--no-require-verify")
+    rc, out = ci(repo, sha)
     assert out["nontest_count"] >= 12 and "nontest_file_cap_exceeded" not in violation_codes(out), out
 
 

@@ -1,4 +1,4 @@
-"""P2.U4: sandbox-profile creates an empty .lcb/, so a sandboxed verify can write its receipt before triage."""
+"""P2.U4: sandbox-profile creates an empty .lcb/, so a sandboxed prove-test can write its receipt before triage."""
 
 from __future__ import annotations
 
@@ -85,20 +85,24 @@ def test_triage_still_works_after_the_profile(tmp_path: Path) -> None:
     assert h.read_scope(repo)["base_ref"] == h.git(repo, "rev-parse", "HEAD").stdout.strip()
 
 
-def test_sandboxed_verify_writes_its_receipt_before_triage(tmp_path: Path) -> None:
+def test_sandboxed_prove_test_writes_its_receipt_before_triage(tmp_path: Path) -> None:
     if not h.namespaces_work(tmp_path):
         pytest.skip("needs unprivileged user and mount namespaces to imitate the sandbox")
     repo = h.make_repo(tmp_path, with_policy=h.policy())
     rc, out = h.profile(repo)
     assert rc == 0, out
     assert (repo / ".lcb").is_dir(), "sandbox-profile must create .lcb/"
+    h.write(repo, "src/app.py", "def f():\n    return 1\n\n\ndef g():\n    return 2\n")
+    h.write(repo, "tests/test_g.py", "from src.app import g\n\n\ndef test_g():\n    assert g() == 2\n")
     scope = repo / ".lcb" / "scope.json"
     scope.touch()  # the sandbox binds /dev/null over the denied, missing scope file
     try:
-        proc = h.in_namespace({scope: os.devnull}, h.PY, str(h.LCB), "--repo", str(repo), "verify", "--",
-                              *h.PYTEST_CMD.split(), cwd=repo, env=h.clean_env(tmp_path / "home"))
+        proc = h.in_namespace({scope: os.devnull}, h.PY, str(h.LCB), "--repo", str(repo), "prove-test", "--test",
+                              "tests/test_g.py", "--", *h.PYTEST, "-q", "tests/test_g.py",
+                              cwd=repo, env=h.clean_env(tmp_path / "home"))
     finally:
         scope.unlink()
     out = json.loads(proc.stdout) if proc.stdout.strip() else {"_stderr": proc.stderr}
     assert proc.returncode == 0, out
-    assert h.read_receipt(repo).get("passed") is True, h.read_receipt(repo)
+    receipt = json.loads((repo / ".lcb" / "prove_receipt.json").read_text(encoding="utf-8"))
+    assert receipt["tests"] == ["tests/test_g.py"] and receipt["verdict"] == out["verdict"], receipt

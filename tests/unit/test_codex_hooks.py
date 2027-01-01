@@ -63,10 +63,8 @@ def _env() -> dict[str, str]:
 
 
 def _lcb(repo: Path, mode: str, payload: dict[str, Any]) -> dict[str, Any]:
-    # --no-require-verify as the adapter's hooks.json configures it (receipts checked at verify time).
     proc = subprocess.run(
-        [sys.executable, str(LCB_ENTRYPOINT), "--repo", str(repo), "guard", "--mode", mode,
-         "--no-require-verify"],
+        [sys.executable, str(LCB_ENTRYPOINT), "--repo", str(repo), "guard", "--mode", mode],
         cwd=repo, input=json.dumps(payload), capture_output=True, text=True, env=_env(), check=False,
     )
     assert proc.returncode == 0, (proc.stdout, proc.stderr)  # hook modes never fail the harness

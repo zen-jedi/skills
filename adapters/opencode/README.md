@@ -6,7 +6,7 @@ Status:
   - `opencode --print-logs serve` logs `loading plugin id=.../adapters/opencode entrypoint=.../adapters/opencode/server.mjs` for a packed `--target opencode` bundle configured as `"plugin": ["./adapters/opencode"]`.
   - **Benign route:** `opencode run --model abi-local/glm-5.3 "Read src/app.py ..."` completed normally with the plugin active and a real scope (`.lcb/scope.json`) in place.
   - **Policy-blocked PreToolUse:** `opencode run ... "Edit README.md ..."` — the model's `edit` call failed with the guard's exact reason (`Blocked write outside allowed_paths: 'README.md' ...`) surfaced in the tool error; `README.md` stayed unchanged.
-  - **Policy-blocked Stop:** with only a stale/missing verify receipt outstanding, an interactive `serve` session's `experimental.idle` hook ran the stop guard (`block` with `stale_or_missing_verify_receipt`) and injected the reason into the same session via `session.prompt`; the model re-ran `lcb.py verify`, wrote `.lcb/verify_receipt.json`, and the next idle allowed.
+  - **Policy-blocked Stop:** an interactive `serve` session's `experimental.idle` hook ran the stop guard (`block`, then for a missing verification receipt, a check removed since) and injected the reason into the same session via `session.prompt`; the model followed it, and the next idle allowed.
   - No live run of an independent host/model beyond this single local provider has been performed; **no release or pack status change is claimed from it** (the `opencode` pack target still requires `--allow-unverified` and records `verification_status: "unverified"`).
 - **Legacy 1.x load path (`index.mjs`):** written for OpenCode `1.19.3` (`config` + `shell.env` + `tool.execute.before` + `session.idle`). OpenCode 2.x does not load it: 2.x resolves plugin *directories* via package `exports` (or `./server.<ext>`) and requires `export default { id, setup(input) }`, so the file-path plugin entry fails (`configured plugin path must be a directory` / `Plugin must export a default definition...`). It is kept for 1.x compatibility only.
 
@@ -133,7 +133,6 @@ Live evidence captured on 2026-12-12 is recorded in `docs/F3-INTEGRATION.md`.
 
 ## Generated files
 
-The [scope][output:.lcb/scope.json] and [verification receipt][output:.lcb/verify_receipt.json] schemas describe these worktree outputs.
+The [scope][output:.lcb/scope.json] schema describes this worktree output.
 
 [output:.lcb/scope.json]: ../../schemas/scope.schema.json
-[output:.lcb/verify_receipt.json]: ../../schemas/verify_receipt.schema.json

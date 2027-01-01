@@ -44,7 +44,6 @@ __all__ = [
     "lcb_at",
     "make_repo",
     "policy",
-    "read_receipt",
     "read_scope",
     "sign_tag",
     "stop_hook",
@@ -113,11 +112,6 @@ def stop_hook(repo: Path, *, mode: str = "hook-claude-stop") -> dict[str, Any]:
     _rc, out = lcb(repo, "guard", "--mode", mode, stdin=json.dumps({"cwd": str(repo)}))
     out.pop("_stderr", None)
     return out
-
-
-def read_receipt(repo: Path) -> dict[str, Any]:
-    path = repo / ".lcb" / "verify_receipt.json"
-    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
 
 
 def fake_bin(tmp_path: Path, name: str, script: str) -> Path:

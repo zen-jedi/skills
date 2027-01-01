@@ -151,7 +151,7 @@ def test_direct_lane_single_file_contract(tmp_path: Path) -> None:
     steps = out.get("next_steps")
     assert isinstance(steps, list) and len(steps) >= 2
     cmds = _assert_prefixed_lcb_commands(steps, repo)
-    assert any(c.startswith("verify -- python3 -m unittest") for c in cmds), cmds
+    assert any("Run the verification command (python3 -m unittest)" in s for s in steps), steps
     assert any(c.startswith("guard") for c in cmds), cmds
     assert any(c == "scope release" for c in cmds), cmds
 
@@ -189,7 +189,7 @@ def test_plan_lane_two_and_three_files_single_package_contract(tmp_path: Path, t
     assert "plan" in joined and "reply" in joined
     assert "advisory" in joined or "not enforced" in joined
     assert any(c.startswith("scope lock-tests") for c in cmds), cmds
-    assert any(c.startswith("verify -- python3 -m unittest") for c in cmds), cmds
+    assert any("Run the verification command (python3 -m unittest)" in s for s in steps), steps
     assert any(c.startswith("guard") for c in cmds), cmds
     assert any(c == "scope release" for c in cmds), cmds
 
@@ -224,8 +224,8 @@ def test_plan_lane_via_temporal_coupling_promotes_single_target(tmp_path: Path) 
     assert out["lane"] == "plan"
     assert out["plan_required"] is True
     assert out["scope"]["wave_id"] is None
-    cmds = _assert_prefixed_lcb_commands(out["next_steps"], repo)
-    assert any(c.startswith("verify -- pytest -q") for c in cmds), cmds
+    _assert_prefixed_lcb_commands(out["next_steps"], repo)
+    assert any("Run the verification command (pytest -q)" in s for s in out["next_steps"]), out["next_steps"]
     assert "plan" in " ".join(out["next_steps"]).lower()
 
 
