@@ -41,7 +41,7 @@ By the table fixed in the plan, R1 does not qualify:
 
 1. **No claim that LCB's review finds bugs.** The README says so next to the commands.
 2. **Ballot version 6 is removed** with everything only it needs, its tests and its records. They stay in history at
-   `c19e8f7`. Version 5, the default, keeps its output.
+   `58415bc`. Version 5, the default, keeps its output.
 3. **The series stops.** No new example shapes, pairs or slots for blind review. A future proposal has to pass this
    plan on other bugs first.
 4. Whether version 5 and the `review` command stay is decided by use in real work, together with the other commands.
