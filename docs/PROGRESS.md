@@ -38,8 +38,8 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 - [x] P3.U1 Stage A: two benchmark tasks, an external judge and a recorded baseline
 - [x] P3.U2 run start/status/resume keep a crash-safe record of verified waves (removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
-- [x] P3.U3 review start --ref maps one committed snapshot
-- [x] P3.U4 Findings are checked independently on an isolated copy of the snapshot
+- [x] P3.U3 review start --ref maps one committed snapshot (removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
+- [x] P3.U4 Findings are checked independently on an isolated copy of the snapshot (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 
 ## Phase 4 (docs/specs/phase-4.md)
 
@@ -48,8 +48,8 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 ## Phase 5 (docs/specs/phase-5.md)
 
 - [x] P5.U1 Records project: `project init` and `project check`
-- [x] P5.U2 Review discovery, report and `project accept`
-- [x] P5.U3 Review packets: `review packet` and `review expand`
+- [x] P5.U2 Review discovery, report and `project accept` (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
+- [x] P5.U3 Review packets: `review packet` and `review expand` (removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P5.U4 OpenCode drive and `project build` (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P5.U5 The final qualification record
 
@@ -98,8 +98,8 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P10.U3 Phase 9 CLI, approval, seed, and release hardening
 - [x] P10.U4 `weakened_tests.py` precision and pure-AST assumption footprint (`#print axioms`) (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P10.U5 Operationalize `goldfish` and driver-agnostic Statement Alignment verification (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
-- [x] P10.U6 Independent host `review check` replay and atomic review publication (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
-- [x] P10.U7 Epistemic provenance on `review_packet` `extra` findings and release receipts
+- [x] P10.U6 Independent host `review check` replay and atomic review publication (removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
+- [x] P10.U7 Epistemic provenance on `review_packet` `extra` findings and release receipts (partly removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 
 ## Phase 11 (docs/specs/phase-11.md)
 
@@ -115,7 +115,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 - [x] P12.U1 F5 skill-frontmatter YAML-subset conformance table
 - [x] P12.U2 F11 conformance `record` and `show` (removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
-- [x] P12.U3 F2 shard graph and bounded total read budget
+- [x] P12.U3 F2 shard graph and bounded total read budget (removed on 2027-01-01, see [ADR 0004](adr/0004-what-stays.md))
 - [x] P12.U4 F1 explicit rootless-OCI isolation backend (`scripts/lib/isolation.py`; live control `tests/oci_isolation_live_check.py`)
 - [x] P12.U5 F7/F8/F4 trusted operator project root, mandatory committed policy, bounded ordinary guard decisions (external control: phase12-host-guard family unit tests)
 - [x] P12.U6 F3 host-specific evidence on actually supported callbacks (external control: `docs/F3-INTEGRATION.md` live evidence)

@@ -152,12 +152,11 @@ def observe(root, sha, targets, timeout):
                 "-S",
                 "-B",
                 "-c",
-                "import runpy; runpy.run_path('/probe_helper.py')['sample']()",
+                "import runpy; runpy.run_path('/reviewer.py')['sample']()",
             ],
             timeout,
-            helper=Path(__file__).resolve(),
+            reviewer=Path(__file__).resolve(),
             request={"commit": sha, "targets": targets},
-            review_json=True,
         )
         if "error" in result:
             raise ValueError(result["error"])

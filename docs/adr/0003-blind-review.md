@@ -2,6 +2,8 @@
 
 - **Date:** 2027-01-01
 - **Status:** decided. Ballot version 6 is removed in a change of its own.
+- **Later:** the `review` command was removed on 2027-01-01 ([ADR 0004](0004-what-stays.md)). `67503b1` is the last commit
+  on main that has it.
 - **Evidence:** [plan](../../tests/scenarios/real_bugs/PLAN.md), published as `4eb84f2` before R1 saw any bug,
   [counts](../../tests/scenarios/results/real_bugs_20270101/report.json) and
   [every run](../../tests/scenarios/results/real_bugs_20270101/runs.jsonl)

@@ -11,7 +11,7 @@ from p13_helpers import ROOT, clean_env, git
 
 DRIVER = ROOT / "tests/scenarios/r3_controls.py"
 EXPECTED = {
-    "missing_reviewer", "empty_test_set", "stale_sha", "missing_policy", "changed_contract",
+    "empty_test_set", "stale_sha", "missing_policy", "changed_contract",
     "run-before-publish", "run-after-publish", "verify-before-receipt", "build-after-fast-forward",
     "project_before_base", "project_after_base", "opencode-after-submit",
     "opencode-before-record-reply", "opencode-after-integration",

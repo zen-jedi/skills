@@ -863,7 +863,7 @@ def _collect_exports_targets(root: Path, pkg_root: str, node: Any, out: set[str]
             _collect_exports_targets(root, pkg_root, val, out)
 
 
-def _resolve_ts_relative(root: Path | None, importer_rel: str, spec: str, repo_file_set: set[str]) -> str | None:
+def _resolve_ts_relative(root: Path, importer_rel: str, spec: str, repo_file_set: set[str]) -> str | None:
     base_dir = PurePosixPath(importer_rel).parent
     joined = PurePosixPath(os.path.normpath((base_dir / spec).as_posix())).as_posix()
     if joined.startswith("../") or joined == "..":
@@ -878,7 +878,7 @@ def _resolve_ts_relative(root: Path | None, importer_rel: str, spec: str, repo_f
     for idx in ("index.ts", "index.tsx", "index.js", "index.jsx", "index.mjs"):
         candidates.append(f"{joined}/{idx}")
     for cand in candidates:
-        if cand in repo_file_set or (root is not None and (root / cand).is_file()):
+        if cand in repo_file_set or (root / cand).is_file():
             return cand
     return None
 

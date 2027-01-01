@@ -11,11 +11,8 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-# A self-review must also leave untracked Python caches untouched.
-if __name__ == "__main__" and (
-    "review" in sys.argv[1:]
-    or any(a.split("=", 1)[0] == "--compact" for a in sys.argv[1:])
-):
+# A compact report on lcb itself must leave untracked Python caches untouched.
+if __name__ == "__main__" and any(a.split("=", 1)[0] == "--compact" for a in sys.argv[1:]):
     sys.dont_write_bytecode = True
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -107,11 +104,11 @@ def _root_parser() -> tuple[LcbArgumentParser, argparse._SubParsersAction]:
 
 def build_parser() -> LcbArgumentParser:
     """Construct the root CLI parser and register all subsystem subparsers."""
-    from lib import ground, guard, pack, prove_test, review
+    from lib import ground, guard, pack, prove_test
     from lib import project_commands as project
 
     parser, subparsers = _root_parser()
-    for module in (triage, guard, ground, prove_test, pack, sandbox, review, project):
+    for module in (triage, guard, ground, prove_test, pack, sandbox, project):
         module.register_subparsers(subparsers)
 
     _attach_global_options(parser, is_root=True)

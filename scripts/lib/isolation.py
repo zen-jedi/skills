@@ -207,14 +207,10 @@ def _run_argv(image, tool, env, mounts, cidfile, operands):
     return [*_run_options(image, tool, env, cidfile)[:-1], *mounts, image, *operands]
 
 
-def _mounts(source, reviewer, helper, sampler):
+def _mounts(source, reviewer):
     binds = [(str(source), "/snapshot")]
     if reviewer:
         binds.append((str(reviewer), "/reviewer.py"))
-    if helper:
-        binds.append((str(helper), "/probe_helper.py"))
-    if sampler:
-        binds.append((str(sampler), "/boundaries.py"))
     return [arg for host, inside in binds for arg in ("--mount", f"type=bind,source={host},target={inside},readonly")]
 
 
@@ -284,7 +280,7 @@ def client_diagnostics():
 _ENV = {"PATH": "/usr/bin:/bin", "HOME": "/tmp", "LC_ALL": "C.UTF-8"}
 
 
-def _bwrap_command(source, reviewer=None, helper=None, sampler=None):
+def _bwrap_command(source, reviewer=None):
     bwrap = system_binary("bwrap")
     if not bwrap:
         return None
@@ -307,10 +303,6 @@ def _bwrap_command(source, reviewer=None, helper=None, sampler=None):
             "/snapshot",
         ]
     )
-    if sampler:
-        command.extend(["--ro-bind", str(sampler), "/boundaries.py"])
-    if helper:
-        command.extend(["--ro-bind", str(helper), "/probe_helper.py"])
     if reviewer:
         command.extend(["--ro-bind", str(reviewer), "/reviewer.py"])
     return command
@@ -367,7 +359,7 @@ def run_bwrap(command, *, pass_fds=(), **kwargs):
         os.close(read_end)
 
 
-def snapshot_launch(source, argv, timeout, *, reviewer=None, helper=None, sampler=None):
+def snapshot_launch(source, argv, timeout, *, reviewer=None):
     """Resolve the backend for one snapshot-observer launch.
 
     Returns `(command, reason)` where `command` is a complete launch argv to run with
@@ -381,9 +373,7 @@ def snapshot_launch(source, argv, timeout, *, reviewer=None, helper=None, sample
     caller must run `command` under its own bounded supervision; this seam guarantees
     bounded supervision of its own and exact-CID cleanup of this seam's probe runs."""
     if selected_backend() == BWRAP:
-        return _bwrap_command(
-            source, reviewer=reviewer, helper=helper, sampler=sampler,
-        ), None
+        return _bwrap_command(source, reviewer=reviewer), None
     if selected_backend() is None:
         return None, "isolation_unavailable"
     if not argv or not _PYTHON_NAME.match(os.path.basename(argv[0])):
@@ -402,7 +392,7 @@ def snapshot_launch(source, argv, timeout, *, reviewer=None, helper=None, sample
         cidfile = Path(probe_dir) / "probe.cid"
         try:
             ready = _interpreter_probe(
-                podman, image, tool, subject_env, _mounts(source, reviewer, helper, sampler), cidfile)
+                podman, image, tool, subject_env, _mounts(source, reviewer), cidfile)
         finally:
             _cleanup(podman, cidfile)
         if not ready:
@@ -410,7 +400,7 @@ def snapshot_launch(source, argv, timeout, *, reviewer=None, helper=None, sample
     # The subject run: same defensive options, the subject's arguments after the image
     # (its first token, the host interpreter name, dropped — the entrypoint is the tool),
     # with the CID captured for exact cleanup when the caller's supervision ends the run.
-    return _Launch(podman, image, tool, subject_env, _mounts(source, reviewer, helper, sampler), argv[1:]), None
+    return _Launch(podman, image, tool, subject_env, _mounts(source, reviewer), argv[1:]), None
 
 
 class _Launch:

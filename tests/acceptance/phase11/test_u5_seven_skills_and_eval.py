@@ -61,7 +61,7 @@ ANCHORS: dict[str, set[tuple[str, str | None]]] = {
     "lcb-greenfield-build": {("project", "init"), ("project", "accept")},
     "lcb-characterize-refactor": {("scope", "lock-tests"), ("prove-test", None)},
     "lcb-state-audit": {("prove-test", None)},
-    "lcb-deep-review": {("review", None), ("ground", None)},
+    "lcb-deep-review": {("ground", None)},
     "lcb-harness-ratchet": {("ground", None)},
 }
 # Commands a read-only reviewer must never name (they edit tracked files, lock scope or start work).

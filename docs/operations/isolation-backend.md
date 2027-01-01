@@ -3,7 +3,7 @@
 `scripts/lib/isolation.py` is the isolation-backend seam. Linux `bwrap` stays the default
 everywhere; the only additional backend is an operator-selected rootless Podman/OCI backend
 that covers **only the offline snapshot-observer role** (`findings._namespace_works`,
-`findings._isolated` — the `review check`/probe/observer family). The pinned
+`findings._isolated`, which `project` uses for the records profile). The pinned
 profile observers keep the frozen bwrap contracts and **refuse** an explicit OCI selection (`isolation_unavailable`) rather
 than run unisolated. No plan, agent or project manifest can choose a backend or an image.
 
@@ -22,7 +22,7 @@ must be preloaded into local rootless storage by the operator, out of band.
 ## Invocation shapes (per backend)
 
 - **bwrap (default, unchanged):** `<bwrap options> -- <argv>` — the existing separator and
-  full subject argv, fixed reviewer environment, host-side `RLIMIT_FSIZE` output cap.
+  full subject argv, fixed environment, host-side `RLIMIT_FSIZE` output cap.
 - **OCI (operator-selected):** `podman run <all run options> <IMAGE> <subject args...>` —
   every run option strictly **before** the image (workdir, mounts, entrypoint, caps, cidfile),
   the subject's operands **after** it. There is **no** `--` separator and **no** second
@@ -35,9 +35,8 @@ must be preloaded into local rootless storage by the operator, out of band.
 `--pull=never`, `--network=none`, `--read-only`, `--cap-drop=ALL`,
 `--security-opt no-new-privileges`, `--pids-limit 512`, CPU quota (one core), a bounded
 tmpfs `/tmp` (64 MiB, noexec), immutable `readonly` bind mounts for the snapshot
-(`/snapshot`), reviewer (`/reviewer.py`), helper (`/probe_helper.py`) and sampler
-(`/boundaries.py`), and the fixed allowlisted subject environment only (`findings._ENV`
-plus the Python determinism pins when a reviewer runs) via `--env`. Nothing of the host
+(`/snapshot`) and the observer program (`/reviewer.py`), and the fixed allowlisted subject environment only (`findings._ENV`
+plus the Python determinism pins when that program runs) via `--env`. Nothing of the host
 environment, no ambient secret and no daemon socket is passed into the container.
 
 The podman **client** (not the subject) runs with a minimal owner environment — `PATH`,
@@ -119,7 +118,7 @@ can remove; no wide removal is ever performed.
 ## System call filter of the bwrap launches
 
 `isolation.run_bwrap` starts bwrap with `--seccomp` and a filter built by `isolation.seccomp_program`.
-It covers the reviewer, probes and replays of `review`.
+It covers every launch through `findings._isolated`.
 
 - **Refused with `EPERM`:** `socket(AF_VSOCK, ...)`, which reaches the hypervisor from any network
   namespace; `io_uring_setup`, `io_uring_enter` and `io_uring_register`, which open sockets without
@@ -134,7 +133,7 @@ It covers the reviewer, probes and replays of `review`.
 ## Where the seam plugs in
 
 `findings._namespace_works` and `findings._isolated` resolve their launch through
-`isolation.snapshot_launch`; with the default backend both use the same bwrap argv (the frozen
-`test_probe_stream.py` bind-faking double still passes), started through `isolation.run_bwrap`.
+`isolation.snapshot_launch`; with the default backend both use the same bwrap argv (the
+bind-faking double in `test_isolation_backend.py` still passes), started through `isolation.run_bwrap`.
 `project_cli.check` calls `isolation.assert_supported_role` first. `_ENV` contents and the
 profile observer files are untouched (no pin event).

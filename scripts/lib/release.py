@@ -1,11 +1,9 @@
-"""Final owner-side judgments for a pinned review, with replayable evidence."""
+"""Final owner-side judgments for a pinned project commit, with replayable evidence."""
 
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
-import math
 import secrets
 import tempfile
 from pathlib import Path
@@ -93,18 +91,15 @@ def _comparison(current, previous):
     return {"changed_results": changed, "changed_inputs": different}
 
 
-def _base(root, sha, *, route="review", checker_files=None, checker_digests=None):
+def _base(root, sha, *, checker_files=(), checker_digests=None):
     tree = run_git(root, ["rev-parse", sha + "^{tree}"], check=True).stdout.strip()
     if checker_digests is not None:
         files = dict(checker_digests)
     else:
-        checker_files = checker_files or [
-            LIB / name for name in ("release.py", "review.py", "review_map.py", "findings.py", "triage.py", "git_ops.py")
-        ]
         files = {path.name: _file_digest(path) for path in checker_files}
     return {
         "schema_version": FORMAT,
-        "route": route,
+        "route": "project",
         "artifact": {"commit": sha, "tree": tree},
         "checker_sha256": _digest(files),
         "checker_files": files,
@@ -188,7 +183,7 @@ def _accept_spec(args):
             raise
         base = project.project_base(root)
         digests, _, missing = project_cli.checker_digests(seed=True)
-        report = _base(root, sha, route="project", checker_digests=digests)
+        report = _base(root, sha, checker_digests=digests)
         report.update(project_spec.access_report())
         report["inputs"] = {"base": base}
         report["replay"] = ["project", "accept", "--spec", str(args.spec.resolve()), "--ref", sha]
@@ -206,7 +201,7 @@ def _accept_spec(args):
     base = project.project_base(root)
     digests, _, pin_problems = project_cli.verify_pins(approval["authority_commit"], seed=True, profile=spec["profile"],
                                 version=spec["version"])
-    report = _base(root, sha, route="project", checker_digests=digests)
+    report = _base(root, sha, checker_digests=digests)
     report.update(project_spec.access_report())
     report["approval_evidence"] = {k: approval[k] for k in ("tag_object", "authority_commit")}
     report["inputs"] = {"profile": spec["profile"], "base": base, "approval": project_spec.identity(approval),
@@ -307,7 +302,7 @@ def project_verdict(root, sha, contract, seed):
     reader = project.RESOURCES / "storage_reader.py"
     if storage:
         checkers.append(reader)
-    report = _base(root, sha, route="project", checker_files=checkers)
+    report = _base(root, sha, checker_files=checkers)
     report["inputs"] = {
         "requirements_sha256": contract["requirements_version"],
         "policy_sha256": _digest(project.POLICY),
@@ -374,119 +369,6 @@ def project_verdict(root, sha, contract, seed):
             report["problems"].append("unproven:storage_format")
     report["status"] = "partial" if rc or report["problems"] else "accepted"
     return report, rc or (EXIT_POLICY_FAIL if report["problems"] else 0)
-
-
-def _review_report(args):
-    root = repo_root(args.repo)
-    sha = _resolve(root, args.ref)
-    previous = _previous(args.receipt)
-    if not math.isfinite(args.timeout) or args.timeout <= 0:
-        raise LcbError("Expected a positive finite timeout", EXIT_CLI_ERROR, code="invalid_review_options")
-    report = _base(root, sha)
-    response = args.response
-    review_input = response or args.reviewer
-    report["replay"] = [
-        "review",
-        "report",
-        "--ref",
-        sha,
-        "--contract",
-        str(args.contract.resolve()),
-        "--response" if response else "--reviewer",
-        str(review_input.resolve()),
-        "--timeout",
-        str(args.timeout),
-    ]
-    if any(path.resolve().is_relative_to(root) for path in (review_input, args.contract)):
-        report["inputs"] = {}
-        report["epistemic_level"] = EPISTEMIC_SOURCE_ONLY
-        report["problems"].append("owner_inputs_inside_candidate")
-        return _finish(args, root, report, previous)
-    try:
-        contract = findings._contract(args.contract)
-    except LcbError as exc:
-        report["inputs"] = {}
-        report["epistemic_level"] = EPISTEMIC_SOURCE_ONLY
-        report["problems"].append(exc.code)
-        return _finish(args, root, report, previous)
-    with tempfile.TemporaryDirectory(prefix="lcb-final-review-") as tmp:
-        dest = Path(tmp)
-        # Pin the map and the reviewer to one attempt. Its recorded hash is taken from the copy actually run.
-        pinned = argparse.Namespace(**(vars(args) | {"ref": sha}))
-        checked = findings._report(pinned, root, dest, contract, response=response, review_json=True)
-        reviewer = json.loads((dest / "reviewer.json").read_bytes())
-        snapshot = json.loads((dest / "snapshot.json").read_bytes())
-    report["inputs"] = {"contract_sha256": _digest(contract)}
-    if response:
-        report["inputs"]["response_sha256"] = reviewer.get("response_sha256")
-    else:
-        report["inputs"]["reviewer_sha256"] = reviewer["adapter_sha256"]
-    examined = {
-        citation["path"]
-        for finding in checked["findings"]
-        for case in finding["cases"]
-        if case["status"] in ("guarded", "defect")
-        for support in case["support"]
-        for citation in support["citations"]
-    }
-    report["coverage"] = {
-        "areas": snapshot["areas"],
-        "cited": sorted(examined),
-        "remaining": snapshot["remaining"],
-        "without_final_evidence": sorted(a["path"] for a in snapshot["areas"] if a["path"] not in examined),
-    }
-    if report["coverage"]["remaining"]:
-        report["problems"].append("incomplete_coverage")
-    report["observation"] = checked
-    report["problems"].extend(checked["problems"])
-    required = {case["id"]: case for case in contract["cases"]}
-    replayed = set()
-    for finding in checked["findings"]:
-        for case in finding["cases"]:
-            key = case["id"]
-            if key not in required or key in report["results"]:
-                report["problems"].append("unexpected_result:" + key)
-                continue
-            if case["status"] not in ("guarded", "defect") or not case["support"] or not case["evidence"]:
-                report["problems"].append("unproven:" + key)
-            # Only an `argv` probe runs in the namespace (`findings._probe`); its evidence then carries the
-            # `exit_code` and `output` that only `findings._isolated` records. A `forbid_edge` verdict is read
-            # statically from the snapshot's edge trace and has neither.
-            if "argv" in required[key] and {"exit_code", "output"} <= case["evidence"].keys():
-                replayed.add(key)
-            report["results"][key] = {
-                "requirement_sha256": _digest(required[key]),
-                "evidence_sha256": _digest(case),
-                "outcome": case["status"],
-            }
-    report["problems"].extend("missing_result:" + k for k in required.keys() - report["results"].keys())
-    # Coverage completeness is carried by status/problems; the level only says how the case results were obtained.
-    # Any reviewer-side error (stale contract, missing reviewer, isolation, timeout, invalid saved review) means the
-    # replay was blocked or never ran, and a case decided without an isolated run was not replayed.
-    all_proven = (
-        set(report["results"]) == set(required)
-        and all(r["outcome"] in ("guarded", "defect") for r in report["results"].values())
-        and replayed == set(required)
-    )
-    replay_blocked = "error" in reviewer
-    report["epistemic_level"] = (
-        EPISTEMIC_CLEAN_ROOM if required and all_proven and not replay_blocked else EPISTEMIC_SOURCE_ONLY
-    )
-    return _finish(args, root, report, previous)
-
-
-def register_report(actions):
-    command = actions.add_parser("report", help="Issue a final verdict on the owner's review contract")
-    command.add_argument("--ref", default="HEAD", help="Revision to verify from a clean snapshot")
-    command.add_argument("--receipt", type=Path, help="Compare a previous verdict with a fresh run")
-    command.add_argument("--contract", type=Path, required=True)
-    source = command.add_mutually_exclusive_group(required=True)
-    source.add_argument("--reviewer", type=Path)
-    source.add_argument(
-        "--response", type=Path, help="Owner-captured JSON envelope with snapshot sha and raw review text"
-    )
-    command.add_argument("--timeout", type=float, default=30)
-    command.set_defaults(func=_review_report)
 
 
 def register_accept(actions):

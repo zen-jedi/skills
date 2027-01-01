@@ -1,25 +1,16 @@
-"""P10.U7: Epistemic provenance on `review_packet` `extra` findings and release receipts."""
+"""P10.U7: Epistemic provenance on release receipts."""
 
 from __future__ import annotations
 
-import argparse
-import io
 import json
-import os
-import shutil
-import subprocess
 import sys
-from contextlib import redirect_stdout
 from pathlib import Path
 
 import jsonschema
 import pytest
 
 ROOT = next(p for p in Path(__file__).resolve().parents if (p / "scripts/lcb.py").is_file())
-LCB = ROOT / "scripts/lcb.py"
 SCHEMAS = ROOT / "schemas"
-FIXTURE = ROOT / "tests/scenarios"
-QUEUE_SHA = "3e88e0c9786ce76a602299dd99ee495b24236c20"
 
 for _extra_path in (str(ROOT / "scripts"), str(ROOT / "tests/acceptance/phase9")):
     if _extra_path not in sys.path:
@@ -35,51 +26,11 @@ from p9_helpers import (  # noqa: E402
     packed_installation,
 )
 
-from lib import release, review_packet  # noqa: E402
-
 __all__ = ["owner_context", "packed_installation"]
 
 
 def _receipt_schema(root: Path = ROOT) -> dict:
     return json.loads((root / "schemas/release_receipt.schema.json").read_text(encoding="utf-8"))
-
-
-def _cli(repo: Path, *args: object, rc: int = 0) -> dict:
-    proc = subprocess.run(
-        [sys.executable, "-B", str(LCB), "--repo", str(repo), *map(str, args)],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert proc.returncode == rc, (proc.args, proc.returncode, proc.stdout, proc.stderr)
-    return json.loads(proc.stdout)
-
-
-def _queue_stand(tmp_path: Path) -> Path:
-    repo = tmp_path / "queue"
-    repo.mkdir()
-    git(repo, "init", "-q", "-b", "main")
-    for path in (FIXTURE / "phase_a/queue").glob("*.py"):
-        shutil.copy(path, repo)
-    git(repo, "add", ".")
-    dates = {"GIT_AUTHOR_DATE": "2001-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2001-01-01T00:00:00Z"}
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "commit",
-            "-qm",
-            "Reading-list delivery service",
-        ],
-        cwd=repo,
-        env={**os.environ, **dates},
-        check=True,
-    )
-    assert git(repo, "rev-parse", "HEAD").stdout.strip() == QUEUE_SHA
-    return repo
 
 
 def _setup_green_project(p9_owner, tmp_path: Path, *, spec: dict | None = None) -> tuple[dict, str, Path, str]:
@@ -132,180 +83,6 @@ def _make_review(
     if critic_model is not None:
         review["critic_model"] = critic_model
     return review
-
-
-# ---------------------------------------------------------------------------
-# Part A: review_packet epistemic provenance (Owner Decision 7b)
-# ---------------------------------------------------------------------------
-
-
-def test_ballot_expand_separates_unverified_extra_and_tags_provenance():
-    option = {
-        "component": "math_ops.py::multiply",
-        "line": 12,
-        "status": "defect",
-        "behavior": "multiply(-3, 4) | expected -12 | observed 12",
-    }
-    relation = {
-        "component": "names.py::snake2caps",
-        "line": 7,
-        "status": "defect",
-        "behavior": "collision on line__item",
-    }
-    relation_snapshot = dict(relation)
-    topics = [
-        {"component": "a.py::read", "line": 8, "contract": "Read bytes.", "samples": [("read('x')", "'x'")]},
-        {"component": "a.py::send", "line": 14, "contract": "Send.", "samples": []},
-        {"component": "b.py::send", "line": 20, "contract": "Send.", "samples": []},
-    ]
-    packet = {
-        "mode": "blind",
-        "ballot_version": 5,
-        "sha": "a" * 40,
-        "options": [option],
-        "relations": [relation],
-        "topics": topics,
-        "clues": [],
-    }
-    rows = review_packet.ballots(packet)
-    witness_key = next(k for k in rows if k.startswith("W"))
-    reply = {
-        "packet": review_packet.packet_id(packet),
-        "accept": ["PUBLIC", "R1", witness_key],
-        "extra": [
-            {"component": "read", "status": "defect", "behavior": "unreplayed guess on empty input"},
-            {"component": "send", "status": "defect", "behavior": "ambiguous symbol"},
-        ],
-        "gaps": ["unprobed paths"],
-    }
-    result = review_packet.expand(packet, json.dumps(reply))
-
-    assert "unverified_extra" in result
-    assert [(r["component"], r["line"]) for r in result["findings"]] == [
-        ("math_ops.py::multiply", 12),
-        ("names.py::snake2caps", 7),
-        ("a.py::read", 8),
-    ]
-    assert all(r["provenance"] == "replayed" for r in result["findings"])
-    assert all("unreplayed guess" not in r["behavior"] for r in result["findings"])
-
-    assert result["unverified_extra"] == [
-        {
-            "component": "a.py::read",
-            "line": 8,
-            "status": "defect",
-            "behavior": "unreplayed guess on empty input",
-            "provenance": "source_inspected_only",
-        }
-    ]
-    assert len(result["gaps"]) == 2 and any("ambiguous symbol" in g for g in result["gaps"])
-    assert relation == relation_snapshot
-
-
-@pytest.mark.parametrize("version", [1, 2, 3, 4, 5])
-def test_ballot_expand_versions_1_to_5_never_mix_extra_into_findings(version):
-    option = {"component": "mod.py::calc", "line": 4, "status": "guarded", "behavior": "calc(1) | expected 1 | observed 1"}
-    packet = {
-        "mode": "blind",
-        "ballot_version": version,
-        "sha": "b" * 40,
-        "options": [option],
-        "relations": [],
-        "topics": [{"component": "mod.py::helper", "line": 19, "contract": "Helper.", "samples": []}],
-        "clues": [{"component": "mod.py::clue_fn", "line": 30}],
-    }
-    reply = {
-        "packet": review_packet.packet_id(packet),
-        "accept": ["PUBLIC"],
-        "extra": [["mod.py::clue_fn", "D", "static claim without replay"]],
-        "gaps": [],
-    }
-    result = review_packet.expand(packet, json.dumps(reply))
-    assert len(result["findings"]) == 1
-    assert result["findings"][0]["component"] == "mod.py::calc"
-    assert result["findings"][0]["provenance"] == "replayed"
-    assert result["unverified_extra"] == [
-        {
-            "component": "mod.py::clue_fn",
-            "line": 30,
-            "status": "defect",
-            "behavior": "static claim without replay",
-            "provenance": "source_inspected_only",
-        }
-    ]
-
-
-def test_legacy_blind_expand_separates_unverified_extra_and_tags_provenance():
-    option = {"component": "a.py::opt", "line": 2, "status": "defect", "behavior": "opt() mismatch"}
-    relation = {"component": "a.py::rel", "line": 5, "status": "defect", "behavior": "relation collision"}
-    topic = {"component": "a.py::scale", "line": 9, "samples": [["scale(1)", "3"]]}
-    packet = {
-        "sha": "c" * 40,
-        "mode": "blind",
-        "options": [option],
-        "relations": [relation],
-        "topics": [topic],
-        "clues": [{"component": "a.py::fee", "line": 15}],
-    }
-    votes = {
-        "keep": "all",
-        "relations": [0],
-        "working": {"scale": [0]},
-        "extra": [["a.py::fee", "D", "fee(1) yields 0"]],
-        "gaps": [],
-    }
-    result = review_packet.expand(packet, json.dumps(votes), from_journal=True)
-    assert [r["component"] for r in result["findings"]] == ["a.py::opt", "a.py::rel", "a.py::scale"]
-    assert all(r["provenance"] == "replayed" for r in result["findings"])
-    assert result["unverified_extra"] == [
-        {
-            "component": "a.py::fee",
-            "line": 15,
-            "status": "defect",
-            "behavior": "fee(1) yields 0",
-            "provenance": "source_inspected_only",
-        }
-    ]
-    empty = review_packet.expand(packet, json.dumps({"keep": [], "extra": [], "gaps": []}), from_journal=True)
-    assert empty == {"findings": [], "unverified_extra": [], "gaps": []}
-
-
-def test_extra_cannot_spoof_replayed_provenance_and_cli_expand_preserves_split(tmp_path):
-    option = {"component": "api.py::fn", "line": 3, "status": "guarded", "behavior": "fn(0) | expected 0 | observed 0"}
-    packet = {
-        "mode": "blind",
-        "ballot_version": 5,
-        "sha": "d" * 40,
-        "options": [option],
-        "relations": [],
-        "topics": [{"component": "api.py::other", "line": 10, "contract": "Other.", "samples": []}],
-        "clues": [],
-    }
-    spoofed_extra = {
-        "component": "api.py::other",
-        "line": 10,
-        "status": "defect",
-        "behavior": "spoofed claim",
-        "provenance": "replayed",
-    }
-    reply = {"packet": review_packet.packet_id(packet), "accept": ["PUBLIC"], "extra": [spoofed_extra], "gaps": []}
-    packet_file = tmp_path / "packet.json"
-    reply_file = tmp_path / "reply.json"
-    packet_file.write_text(json.dumps({"packet": packet}), encoding="utf-8")
-    reply_file.write_text(json.dumps(reply), encoding="utf-8")
-
-    out = _cli(ROOT, "review", "expand", "--packet", packet_file, "--reply", reply_file)
-    decoded = json.loads(out["text"])
-    assert len(decoded["findings"]) == 1 and decoded["findings"][0]["provenance"] == "replayed"
-    assert decoded["unverified_extra"] == [
-        {
-            "component": "api.py::other",
-            "line": 10,
-            "status": "defect",
-            "behavior": "spoofed claim",
-            "provenance": "source_inspected_only",
-        }
-    ]
 
 
 # ---------------------------------------------------------------------------
@@ -549,121 +326,3 @@ def test_project_accept_broken_code_never_upgrades_to_critic_asserted(p9_owner, 
     assert report["status"] == "partial"
     assert "behavior_mismatch" in report["problems"]
     assert report["epistemic_level"] == "clean_room_replayed"
-
-
-# ---------------------------------------------------------------------------
-# Part D: review report epistemic_level & latent incomplete_coverage guard (D7c, D8, D9)
-# ---------------------------------------------------------------------------
-
-
-def test_review_report_clean_complete_coverage_is_clean_room_replayed(tmp_path):
-    repo = _queue_stand(tmp_path)
-    contract = FIXTURE / "phase_d/queue_contract.json"
-    reviewer = FIXTURE / "phase_d/queue_reviewer.py"
-
-    out = _cli(repo, "review", "report", "--ref", QUEUE_SHA, "--contract", contract, "--reviewer", reviewer, rc=0)
-    jsonschema.validate(out, _receipt_schema())
-    assert out["status"] == "accepted"
-    assert out["coverage"]["remaining"] == []
-    assert out["epistemic_level"] == "clean_room_replayed"
-    assert out["problems"] == []
-
-    # Owner Decision 9: review report does not expose a --budget flag.
-    bad_flag = subprocess.run(
-        [
-            sys.executable,
-            "-B",
-            str(LCB),
-            "--repo",
-            str(repo),
-            "review",
-            "report",
-            "--ref",
-            QUEUE_SHA,
-            "--contract",
-            str(contract),
-            "--reviewer",
-            str(reviewer),
-            "--budget",
-            "1",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert bad_flag.returncode == 2
-
-
-def test_review_report_blocked_replay_reports_source_inspected_only(tmp_path):
-    repo = _queue_stand(tmp_path)
-    reviewer = FIXTURE / "phase_d/queue_reviewer.py"
-    stale_contract = json.loads((FIXTURE / "phase_d/queue_contract.json").read_text(encoding="utf-8"))
-    stale_contract["sha"] = "0" * 40
-    contract_path = tmp_path / "stale_contract.json"
-    contract_path.write_text(json.dumps(stale_contract), encoding="utf-8")
-
-    out = _cli(repo, "review", "report", "--ref", QUEUE_SHA, "--contract", contract_path, "--reviewer", reviewer, rc=3)
-    jsonschema.validate(out, _receipt_schema())
-    assert out["status"] == "partial"
-    assert "stale_contract" in out["problems"]
-    assert out["epistemic_level"] == "source_inspected_only"
-
-
-def test_review_report_latent_incomplete_coverage_guard_fails_closed_partial(tmp_path, monkeypatch):
-    """Latent-branch test (Owner Decision 9): today's review check calls snapshot_map with budget=None
-    (findings.py), so coverage.remaining is always empty via the CLI. Bind budget=3 at the snapshot_map
-    seam on a 4-file repo (the 3 queue modules plus 1 deferred helper) to exercise Decision 7c without
-    patching _report or rewriting snapshot.json: status must fail closed partial with incomplete_coverage
-    while epistemic_level remains clean_room_replayed because all contract cases were replayed cleanly.
-    """
-    repo = _queue_stand(tmp_path)
-    (repo / "z_unused.py").write_text("def unused_helper():\n    return 0\n", encoding="utf-8")
-    git(repo, "add", "z_unused.py")
-    dates = {"GIT_AUTHOR_DATE": "2001-01-02T00:00:00Z", "GIT_COMMITTER_DATE": "2001-01-02T00:00:00Z"}
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "commit",
-            "-qm",
-            "Add unlinked helper module",
-        ],
-        cwd=repo,
-        env={**os.environ, **dates},
-        check=True,
-    )
-    sha = git(repo, "rev-parse", "HEAD").stdout.strip()
-
-    contract = json.loads((FIXTURE / "phase_d/queue_contract.json").read_text(encoding="utf-8"))
-    contract["sha"] = sha
-    contract_path = tmp_path / "queue_contract_4files.json"
-    contract_path.write_text(json.dumps(contract), encoding="utf-8")
-    reviewer = FIXTURE / "phase_d/queue_reviewer.py"
-
-    orig_snapshot_map = release.findings.snapshot_map
-    monkeypatch.setattr(release.findings, "snapshot_map", lambda r, ref: orig_snapshot_map(r, ref, budget=3))
-    args = argparse.Namespace(
-        repo=str(repo),
-        ref=sha,
-        receipt=None,
-        contract=contract_path,
-        reviewer=reviewer,
-        response=None,
-        timeout=30.0,
-        pretty=False,
-    )
-    buf = io.StringIO()
-    with redirect_stdout(buf):
-        rc = release._review_report(args)
-    out = json.loads(buf.getvalue())
-    jsonschema.validate(out, _receipt_schema())
-    assert rc == 3
-    assert out["status"] == "partial"
-    assert out["coverage"]["remaining"] == ["z_unused.py"]
-    assert out["problems"] == ["incomplete_coverage"]
-    assert out["epistemic_level"] == "clean_room_replayed"
-    assert set(out["results"]) == {"reads", "stars"}
-    assert all(r["outcome"] in ("guarded", "defect") for r in out["results"].values())

@@ -20,9 +20,9 @@ Stop after focused checks. Respect requested formats. Treat snapshot mismatches 
 
 ## Full review
 
-1. Map with `lcb.py --repo <snapshot> review start --ref <sha>`. Include both ground checks.
-2. Run `lcb.py --repo <snapshot> review discover --ref <sha>` once. Report blocked probes as gaps. Given owner contract and adapter, run [review check](references/evidence.md).
-3. Report immediately. Never repeat unchanged probes. Two rounds maximum.
+1. Run both ground checks.
+2. For conflicting evidence or incoming findings, use [the evidence rules](references/evidence.md).
+3. Report immediately. Never repeat unchanged checks. Two rounds maximum.
 
 ## Report
 

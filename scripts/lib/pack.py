@@ -1416,10 +1416,6 @@ def _collect_pack_entries(
             if py.is_file():
                 _add(_rel_posix(root, py), 0o644)
 
-    pytest_probe = "profiles/python-public-api/pytest_probe.py"
-    if (root / pytest_probe).is_file():
-        _add(pytest_probe, 0o644)
-
     observer = "profiles/cli-json-v1/observer.py"
     if (root / observer).is_file():
         _add(observer, 0o644)

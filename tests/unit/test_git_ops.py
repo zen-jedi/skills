@@ -404,7 +404,6 @@ def test_scripts_stdlib_only_and_manifest_schemas() -> None:
         "pack_manifest.schema.json",
         "policy.schema.json",
         "run.schema.json",
-        "review_finding.schema.json",
         "release_receipt.schema.json",
         "project_spec.schema.json",
         "project_spec-v2.1.schema.json",

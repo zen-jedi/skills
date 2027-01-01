@@ -114,7 +114,7 @@ def test_mounts_use_the_upstream_readonly_option_once(podman_selected, monkeypat
     `readonly` (the documented form) per bind is the correct syntax; every other
     isolation control stays untouched."""
     (tmp_path / "reviewer.py").write_text("pass\n")
-    mounts = isolation._mounts(tmp_path, tmp_path / "reviewer.py", None, None)
+    mounts = isolation._mounts(tmp_path, tmp_path / "reviewer.py")
     assert mounts == ["--mount", f"type=bind,source={tmp_path},target=/snapshot,readonly",
                       "--mount", f"type=bind,source={tmp_path}/reviewer.py,target=/reviewer.py,readonly"]
     for flag, spec in zip(mounts[::2], mounts[1::2], strict=False):
@@ -512,8 +512,8 @@ def test_isolated_maps_to_typed_refusal_on_this_host(podman_selected, monkeypatc
     assert result == {"error": "isolation_unavailable"}
 
 
-def test_passthrough_backend_still_works(monkeypatch, tmp_path):
-    """The pre-existing bind-faking double keeps passing through the seam: old hook/test API preserved."""
+def _passthrough(monkeypatch, tmp_path):
+    """Replace the namespace wrapper with a bind-faking one, so these paths run without bwrap."""
     bindir = tmp_path / "binds"
     wrapper = tmp_path / "wrap.py"
     wrapper.write_text(
@@ -537,8 +537,7 @@ def test_passthrough_backend_still_works(monkeypatch, tmp_path):
                 else:
                     i += 1
             cmd = argv[i + 1:]
-            for n in ("reviewer.py", "probe_helper.py", "boundaries.py"):
-                cmd = [c.replace("/" + n, os.path.join(bindir, n)) for c in cmd]
+            cmd = [c.replace("/reviewer.py", os.path.join(bindir, "reviewer.py")) for c in cmd]
             os.execvp(cmd[0], cmd)
             """
         ).replace("BINDIR", repr(str(bindir)))
@@ -551,5 +550,21 @@ def test_passthrough_backend_still_works(monkeypatch, tmp_path):
 
     monkeypatch.setattr(isolation, "_bwrap_command", passthrough)
     monkeypatch.delenv(isolation.BACKEND_ENV, raising=False)
+
+
+def test_passthrough_backend_still_works(monkeypatch, tmp_path):
+    """The pre-existing bind-faking double keeps passing through the seam: old hook/test API preserved."""
+    _passthrough(monkeypatch, tmp_path)
     result = findings._isolated(tmp_path, ["python3", "-c", "print(1)"], 10)
     assert result.get("output") == 1
+
+
+def test_isolated_result_shape_and_timeout(monkeypatch, tmp_path):
+    _passthrough(monkeypatch, tmp_path)
+    child = "import json; print(json.dumps({'examples': [1]}))"
+    assert findings._isolated(tmp_path, ["python3", "-c", child], 10) == {
+        "exit_code": 0,
+        "stderr": "",
+        "output": {"examples": [1]},
+    }
+    assert findings._isolated(tmp_path, ["python3", "-c", "import time; time.sleep(30)"], 1) == {"error": "timeout"}

@@ -6,7 +6,7 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
 
 ### Tier Architecture
 
-- **Tier 0 (Bare Host)**: Python 3 stdlib-only CLI ([`scripts/lcb.py`](scripts/lcb.py)), 14 JSON schemas ([`schemas/`](schemas/)), POSIX Git hooks ([`adapters/git-hooks/`](adapters/git-hooks/)), CI workflow ([`adapters/github-actions/lcb-guard.yml`](adapters/github-actions/lcb-guard.yml)), and canonical [`skills/lcb-*/SKILL.md`](skills/). Requires only `python3` (`3.11+`), `git`, and POSIX `sh`.
+- **Tier 0 (Bare Host)**: Python 3 stdlib-only CLI ([`scripts/lcb.py`](scripts/lcb.py)), 13 JSON schemas ([`schemas/`](schemas/)), POSIX Git hooks ([`adapters/git-hooks/`](adapters/git-hooks/)), CI workflow ([`adapters/github-actions/lcb-guard.yml`](adapters/github-actions/lcb-guard.yml)), and canonical [`skills/lcb-*/SKILL.md`](skills/). Requires only `python3` (`3.11+`), `git`, and POSIX `sh`.
 - **Tier 2 (Host Hook Enforcement)**: Thin host-specific wrappers under [`adapters/`](adapters/) backed by Tier 0 `lcb.py guard` (`PreToolUse` / `BeforeTool` / `Stop`). See [`SUPPORT.md`](SUPPORT.md) for live-probed vs `UNVERIFIED` hosts.
 
 ## Subdirectories & System Boundaries
@@ -18,7 +18,7 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
 - `skills/lcb-greenfield-build`: [`./skills/lcb-greenfield-build/SKILL.md`](./skills/lcb-greenfield-build/SKILL.md) — Records CLI from an approved spec, checked with `project init/check/accept`.
 - `skills/lcb-characterize-refactor`: [`./skills/lcb-characterize-refactor/SKILL.md`](./skills/lcb-characterize-refactor/SKILL.md) — Pre-refactor characterization pins, test locking, `<=10`-file waves.
 - `skills/lcb-state-audit`: [`./skills/lcb-state-audit/SKILL.md`](./skills/lcb-state-audit/SKILL.md) — Replay-verified `[file:line]` multi-handler state audit & fast repro.
-- `skills/lcb-deep-review`: [`./skills/lcb-deep-review/SKILL.md`](./skills/lcb-deep-review/SKILL.md) — Read-only replay-backed review with a two-axis merge verdict.
+- `skills/lcb-deep-review`: [`./skills/lcb-deep-review/SKILL.md`](./skills/lcb-deep-review/SKILL.md) — Read-only review with grounded citations and a two-axis merge verdict.
 - `skills/lcb-harness-ratchet`: [`./skills/lcb-harness-ratchet/SKILL.md`](./skills/lcb-harness-ratchet/SKILL.md) — Negative-tested defect sensors, diff-scoped doc drift, `AGENTS.md` ratchet.
 
 ## Global Invariants
@@ -38,7 +38,6 @@ can narrow a problem while leaving the final decision open.
 | `ground` | A path, line, symbol or link resolves in the inspected scope. Optional `--review-sha <full-commit-id>` checks Git cleanliness and HEAD before and after the scan. `--assumptions` identifies selected mocks, skips and patches. | The interpretation of a citation and behavior hidden by uninspected assumptions. |
 | `verify` and `guard` | The recorded command met its configured checks. The guard checks the current scope and applicable receipt bindings. | Whether the chosen tests cover the requirement. Wrapped commands can lack an empty-oracle check. |
 | `prove-test` | A fresh `PROVEN` receipt records that a named test file fails or errors on the base code. `base_passed` records that the named tests already pass there. | The cause of the failure, the result on the changed code, other snapshots and general correctness. |
-| `review` | A replay establishes only its reproduced findings on the pinned snapshot. | Gaps, unreplayed suggestions and undiscovered defects. Keep `unverified_extra` out of the verdict. |
 | `project accept` | `accepted` records completion of the required checks on the bound inputs. `partial` leaves acceptance open. | Whether the approved spec captures user intent. Read `epistemic_level` separately. A critic assertion leaves author identity unverified. |
 
 These conclusions depend on the trusted controller and installation, the approval
@@ -70,7 +69,7 @@ All `7` canonical skills (`<= 450` words strict; byte budgets and SHA-256 digest
 | [`lcb-greenfield-build`](skills/lcb-greenfield-build/SKILL.md) | Records CLI from an approved spec with `project init/check/accept`; [no measured gain](docs/adr/0002-build-skill.md) for other new code |
 | [`lcb-characterize-refactor`](skills/lcb-characterize-refactor/SKILL.md) | Pre-refactor characterization pins, test locking, mutant-backed `prove-test`, `<=10`-file waves |
 | [`lcb-state-audit`](skills/lcb-state-audit/SKILL.md) | Replay-verified `[file:line]` multi-handler state audit & fast repro proven with `prove-test` |
-| [`lcb-deep-review`](skills/lcb-deep-review/SKILL.md) | Read-only PR/subsystem review: replayed findings vs `unverified_extra`, merge danger |
+| [`lcb-deep-review`](skills/lcb-deep-review/SKILL.md) | Read-only PR/subsystem review: verified findings vs `unverified_extra`, merge danger |
 | [`lcb-harness-ratchet`](skills/lcb-harness-ratchet/SKILL.md) | Negative-tested defect sensors, diff-scoped doc drift, `AGENTS.md` ratchet |
 
 ## Clean-Room Evaluation Summary
@@ -133,7 +132,7 @@ python3 scripts/lcb.py --repo /path/to/repo triage --targets src/foo.py --dry-ru
 
 Each summary includes the absolute path, byte count and SHA-256 in `full_json`. Preview lists pair `items` with an `omitted` count. The 50,000-byte stdout limit applies even with `--pretty`. Without `--compact`, the full report still goes to stdout.
 
-All four `--compact` commands stream the full report to disk and compute SHA-256 as they write. Each write is at most 64 KiB. The report data stays in memory, and the JSON encoder can hold a single long string at a time. It never builds a second string containing the entire document.
+Both `--compact` commands stream the full report to disk and compute SHA-256 as they write. Each write is at most 64 KiB. The report data stays in memory, and the JSON encoder can hold a single long string at a time. It never builds a second string containing the entire document.
 
 - `ground-summary-v1` reports occurrence counts, files scanned, reasons for skips and examples. Combine `--assumptions` with citations, diff, link or TypeScript checks. A failing check still returns 3 and saves the full report. A rejected `--review-sha` publishes nothing.
 - `triage-summary-v1` reports the lane, stop criteria, warnings, impact counts and next action. A human stop retains the approval request and exit 4. Only `--dry-run` accepts this option. No scope is installed. The proposed scope, its timestamp, all tests and all next steps remain in the file.
@@ -212,58 +211,13 @@ The [recorded GLM runs](tests/scenarios/results/opencode_build.json) include the
 python3 tests/scenarios/run_opencode_build.py --case recovery --server http://127.0.0.1:4096 --output "$output"
 ```
 
-### Map a snapshot for review
-
-`python3 scripts/lcb.py --repo /path/to/project review start --ref HEAD` prints a JSON map. Save the returned `sha` and pass it to `--ref` to reproduce the map with the same LCB version, Python runtime and available Git history. Output goes to stdout. For a limited survey, add `--budget 20`. The budget counts the supported source files (Python, JavaScript and TypeScript within the size limit) whose evidence the map reports, parse failures included. The inventory still names every tracked path, and `remaining` lists files deferred by the budget. Deferred files carry no evidence, and edges found in them are left out.
-
-For a short handoff, add `--compact FILE` to `review start`. Choose a new file in an existing directory outside the checkout. Relative paths start at the caller's working directory.
-
-```bash
-python3 scripts/lcb.py --repo /path/to/project review start --ref HEAD --compact /tmp/review-map.json
-```
-
-The file contains the exact full UTF-8 JSON for the same options, including `--pretty`. Publication requires hard-link support and never replaces an existing file. Standard output is a `review-summary-v1` object of at most 50,000 bytes. It gives the commit, coverage, counts by reason and edge kind, up to ten priority areas and the file's absolute path, byte count and SHA-256 in `full_json`. Use the file for consumers that expect a map. Compact mode changes only delivery. To reduce inspection, use the review budget or shard options.
-
-Read `counts.remaining` (budget), `counts.shard_excluded` (other shards) and `counts.polyglot_pending` separately. A selected shard can be `inventoried` while other shards are still excluded. The summary counts the selected shard's `blob_reads` list and otherwise copies the map's polyglot read counter.
-
-Each area carries its Git object ID, package, status, reason, and incoming consumers found in the snapshot. The Python analyzer records candidate calls, literal handler registrations, dynamic dispatch, and queue handoffs with source lines. A handoff links two called functions when their queue operations use positional parameters and the caller passes the same named argument. Runtime routing, mutable registrations and outside callers require further investigation. JavaScript and TypeScript files have import-level coverage, including committed relative dependencies. Submodules, symlinks and sources larger than 1 MiB have explicit coverage boundaries. Other languages stay at the `no_source_analyzer` boundary unless you pass `--polyglot`.
-
-Add `--polyglot` to also map C, Go, Rust, Java and SQL call edges. That mode is opt-in and additive: the default output is unchanged, and every area the default mode maps is mapped identically. The polyglot analyzers work on the same committed blobs and recognize only direct, unambiguous in-project routine calls — same-file calls and simple qualified cross-file calls (Go import aliases or package names, Rust `crate::`/`self::`/`super::`/`use` paths, Java unique `Class.method` and `new Class` constructor calls, SQL `CALL` and unique routine invocations, including calls inside `$$` and `$tag$` dollar-quoted routine bodies). Method calls with unknown receivers, dynamic dispatch, overloads and anything ambiguous or unsupported are recorded as bounded `unresolved_call` evidence (at most 12 itemized per file plus a count) — never as a confirmed edge; a Rust name is never resolved to a same-named function in an unrelated file without an import relationship. Go method declarations and calls, Rust trait/`impl` method calls, Java instance-receiver calls and SQL routines defined outside the snapshot are the main known limits. Comments, string bodies and raw strings are masked before matching, so text inside them cannot produce an edge. The polyglot pass reads source text only: it never executes or imports project code and never fetches dependencies. `--budget` also bounds polyglot blob reads: when the candidates exceed the budget, a deterministic path-sorted selected-file scope is read, the map reports `blob_reads` and `polyglot_pending`, and every polyglot file outside the scope is a `polyglot_unbudgeted` boundary with `unresolved_import` evidence and status `partial` — never a silent drop.
-
-For C, `review start --ref HEAD --polyglot` reads lowercase `.c` and `.h` files.
-It follows directly included, quoted headers relative to the including file.
-A direct call needs a visible definition or a declaration with a unique external
-definition in the indexed files. File-local functions stay local, and an included
-header can supply a static inline definition. The map marks a main function as an entrypoint.
-Pointers, member calls, macros, conditional branches and missing headers can
-leave unresolved evidence. The analyzer recognizes simple header guards. It
-does not expand macros, search compiler include paths, resolve transitive
-includes or infer build flags. This is source analysis, with no build or execution.
+### Check C names and header consumers
 
 Use `ground --targets src/main.c:main include/api.h:parse` to check function
 definitions, prototypes, typedefs, named tags and macros. `ground --diff HEAD`
 checks for stale mentions of removed header names and externally visible
 function definitions. Triage counts direct local header consumers using its
 existing package and test-file rules.
-
-Every area's `priority` comes from a static pass over the whole snapshot, whatever the budget: impact signals (entrypoint, queue, dynamic dispatch, registry, storage), distinct neighbouring files and uncertainty. Churn is not part of it. Areas are sorted by descending priority, then by descending touches within the last 64 first-parent commits, then by path, and the budget is spent in that order. A scarce budget therefore reads a cold handler on the critical chain before a frequently edited file with no signals. To reproduce the delivery-chain check, run `python -m pytest -q tests/scenarios/test_review_start.py`.
-
-### Independently check findings
-
-Give a trusted reviewer adapter and a contract pinned to the SHA of the `review start` map to `review check`. The output directory must be outside the reviewed checkout and must not exist yet, with one exception: when it already holds a complete result for the same resolved SHA, contract and reviewer file, `review check` prints the saved report and writes nothing, so a run that died after publishing can retry the same argv. A saved `partial` result is neither reused nor replaced; remove the directory or name a new one.
-
-```sh
-python3 scripts/lcb.py --repo "$project" review check --ref HEAD \
-  --contract "$contract" --reviewer "$reviewer" --timeout 30 --output "$evidence"
-python3 scripts/lcb.py --repo "$project" review replay --ref "$sha" \
-  --contract "$evidence/contract.json" --case reads
-```
-
-Each contract case names a component, claim, impact, contractual requirement and suspected cause. A runtime case supplies argv and two JSON observations: expected behavior and a specific counterexample. A dependency rule supplies `forbid_edge` with a source, target and edge kind. Optional `entry` requires a connected trace from that symbol to the component. See the [delivery contract](tests/scenarios/phase_d/queue_contract.json) and its [standalone reviewer](tests/scenarios/phase_d/queue_reviewer.py). That contract is pinned to the Stage A review stand (`3e88e0c9786ce76a602299dd99ee495b24236c20`, the `fixture_commit` in `tests/scenarios/results/phase_a_baseline.jsonl`); run against any other SHA it correctly gives `partial` with `stale_contract`. Like every other command, `review check` and `review replay` refuse a shallow clone (exit 3 `unexpected_shallow`) before anything is written; run `git fetch --unshallow` first.
-
-On Linux the adapter runs under the system Python in a fresh Bubblewrap namespace with a read-only copy of committed files, a private temporary directory and no network. It reads a JSON request containing the map and the case identifiers, components and contracts. Its stdout supplies the snapshot SHA and proposals with a case ID, file:line citations and optional map edges in traversal order. LCB validates their sources, checks the cross-component chain and independently executes the trusted contract commands in fresh namespaces. Before the reviewer runs, LCB starts a no-op in the same kind of namespace: if Bubblewrap is missing or cannot create it (for example inside an outer sandbox that forbids nesting), the review is partial with `isolation_unavailable` and nothing runs. Each process has its own timeout. The result directory preserves the contract, snapshot, reviewer output with adapter digest, and final findings.
-
-`guarded` means the replay matched the expected observation for that case. A reproduced counterexample or witnessed forbidden dependency yields `defect`. Missing support, an unexpected observation, a stale SHA or an unavailable reviewer leaves the review partial. Findings sharing a contract and cause retain each case and its evidence under one finding. `review check` exits 0 for a completed review, including one that found a defect, and 3 for a partial review. The saved `review replay` command exits 3 for the reproduced defect, 0 for the expected observation and 4 for an inconclusive run. Its `contract.json` argument is relative to the evidence directory.
 
 ### Exit Codes
 
@@ -290,53 +244,3 @@ python3 scripts/lcb.py --repo . validate --strict --require-skills --builtin-col
 agy plugin validate --strict --json .
 python3 scripts/lcb.py --repo . pack --target bare --format zip --output /tmp/lcb-bare.zip
 ```
-
-### External review verdict
-
-Use the bare bundle installed outside the candidate checkout. Supply an owner-controlled contract and reviewer, or a captured response file, outside that checkout. Each invocation checks the pinned snapshot in fresh isolation. Exit 0 and `accepted` mean the required cases were independently resolved, including confirmed defects. A partial verdict exits 3 and lists unresolved cases. Coverage lists paths without final evidence.
-
-```sh
-python3 -I -S "$bundle/scripts/lcb.py" --repo "$checkout" review report --ref "$sha" \
-  --contract "$owner/contract.json" --response "$owner/response.json" > "$owner/first.json"
-python3 -I -S "$bundle/scripts/lcb.py" --repo "$checkout" review report --ref "$sha" \
-  --contract "$owner/contract.json" --response "$owner/response.json" --receipt "$owner/first.json"
-```
-
-Use `--reviewer FILE` to run a trusted reviewer directly. For `--response FILE`, capture an envelope with `sha` and `text`. The text holds one JSON object, optionally in a single Markdown fence. The full reviewer object contains `sha` and `proposals` with citations and traces. A single-component runtime case can also use a case ID mapped to `{"status":"defect","line":10}`. LCB computes the outcome from the contract and independent evidence.
-
-### Discover cross-package behavior
-
-```sh
-python3 scripts/lcb.py --repo "$checkout" review discover --ref "$sha" --budget 16 --cache-dir "$external_cache"
-```
-
-Discovery uses the existing snapshot map to prioritize Python modules with executable docstrings. Each documented example supplies an input and an expected observation. The probe records direct calls between Python packages during that example and repeats candidate observations in a fresh, read-only Bubblewrap namespace. Each finding includes its expression, source line, expected and observed output, and edges in the form `[caller_file, call_line, callee_file, definition_line]`. A reproducible mismatch is a defect in the documented behavior; either the code or its documentation can need correction. A guarded result covers the specific example that ran.
-
-For blind public-API review, add `--scope public-api`. This also checks examples that invoke the documented function inside one package. The report puts replayed defects and related working examples in `review_input.examples`. It lists suspicious unused arguments and identity updates separately in `static_leads_to_verify` for source inspection.
-
-The budget limits modules selected for execution. Each gets at most two attempts, with a separate timeout per attempt. The full static inventory is built first. An optional trusted cache outside the checkout reuses per-file analysis for the same blob, path layout and analyzer version. The report lists parsed files, cache hits, modules selected and dependencies observed again. Runtime outcomes are recomputed on every invocation.
-
-A successful survey command exits 0 and returns its coverage status. Unavailable isolation, missing dependencies, unsupported sources, dynamic boundaries, skipped examples and budget exhaustion appear in `gaps`. This profile relies on executable Python documentation and the installed interpreter. Projects with other interfaces or undocumented invariants need additional oracles. Probes execute subject code in the same isolated process as the observer; the survey supplies evidence for review, and issues no release receipt.
-
-### Review from a bounded packet
-
-LCB makes no claim that this review finds bugs: on 60 real bugs from 60 projects it found none ([decision](docs/adr/0003-blind-review.md)). It explains examples that already fail.
-
-For a single OpenCode turn, prepare the evidence at the reviewed commit and keep the original reply alongside it.
-
-```sh
-python3 scripts/lcb.py --repo "$checkout" review packet --ref "$sha" --budget 8 --timeout 8 > packet.json
-python3 scripts/lcb.py review expand --packet packet.json --reply raw-reply.txt
-```
-
-Packets that older releases saved can still be expanded. The experimental ballot version 6 was removed.
-
-`review expand --packet packet.json --run-result workflow.json --task audit` reads the completed answer from a result that the `run drive` command of an earlier version saved. It matches the reviewed SHA, task prompt and submitted message, so a missing model echo of the packet ID is recoverable. A standalone reply must echo the ID. The blind packet combines examples with assertions from a matching in-tree Python test module. The documentation and test observers share each replay’s existing wall-clock limit. Complete observations survive a later timeout and must recur on the second replay. The optional pytest observer uses system Python in the read-only namespace. Missing pytest, collection failures and timeouts leave gaps. The packet prioritizes confirmed defects and working observations on related APIs. The blind ballot uses one string ID per finding. A reply can accept individual public replay IDs (`P1`, etc.) or the `PUBLIC` group with selected public IDs in `omit`. It can also accept a relation (`R`) or a working boundary example (`W`) by the full ID printed for that claim. An unknown ID leaves a gap. Existing saved packets retain their original reply format. Omitted evidence is counted in the coverage gaps.
-
-For named review, add `--cases public-brief.json` with an array of objects containing `id`, `component` (path and function joined with `::`) and `contract`. Expansion checks the packet digest and resolves submitted votes to the original case IDs and source lines. The returned `sha` and `text` envelope can be passed to `review report --response` for independent named-case verification.
-
-The `review expand` result for a blind envelope also carries the packet's `coverage` and the envelope-level `probe_diagnostics` as sibling top-level fields next to `sha` and `text`, copied verbatim when the input records them. These are recorded mechanical limits of the inspection, not verdicts: `probe_diagnostics` counts rejected observations and unsupported sources, and `coverage` lists selected modules without public claims. They exist so an empty `gaps` list in the expanded ballot cannot be read as complete inspection. Nothing is invented — legacy and named inputs without these fields keep the original `{sha, text}` result — and deciding a grounded defect or guarded verdict still requires the owner contract (`review report` or `project accept`).
-
-A blind packet includes small input variations for implicated public functions. The observer derives its seeds from calls in public examples and tests at the reviewed SHA. It replays small numbers, strings, collections and graph shapes within the existing module budget. The ballot prioritizes explicit public examples and documented graph or callback contracts. For graph-valued inputs it can replay a stated result on an edgeless or complete graph, compare a wrapper to the graph operation named in its documentation, and compare whole-graph and selected-edge predicates on a singleton. A documented per-item callback can be checked with a recording predicate. Where a function still lacks a passing public control, the packet includes small boundary witnesses. The prompt shows the expected and observed public mismatches and includes the documented context for boundary judgments. A supplemental finding can refer to a unique packet function by name. Unbound supplemental findings remain in the gaps while valid ballot votes retain their source locations. These samples report observed values. A reviewer must explicitly identify which values satisfy the public contract before they appear as working findings. For nested calls, a failing outer project function leaves the inner function unresolved. Transparent builtin materializers such as `list` can still expose the inner result.
-
-A blind packet can be published once using `review packet --ref SHA --seal FILE`. A later process can supply the same file and `--expect-id ID` to verify that it uses the original evidence, prompt, SHA and replay limits. Omit the seal and retain `--expect-id` to check an independent cold build. A mismatch returns an error. The packet lists selected modules without a public claim. Its envelope retains the runtime gap counters in `probe_diagnostics`.

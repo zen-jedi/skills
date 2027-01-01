@@ -11,8 +11,8 @@ This file was split from the former combined `test_u4_u8_isolation_and_deploymen
 so the CI `Test` step and the Stop hook resolve it for the ticked P12.U4 (both gates
 glob `tests/acceptance/phase12/test_u4_*.py`; a combined `test_u4_u8_...` name matches
 the ticked U4 but hides U8 from its own pattern); every test function moved intact
-with all its assertions, and the shared benign fixtures (synthetic repo/contract/
-reviewer, packed `_Owner` installation, disposable HOME) moved verbatim into
+with all its assertions, and the shared benign fixtures (packed `_Owner`
+installation, disposable HOME) moved verbatim into
 `u48_isolation_helpers.py`.
 """
 
@@ -27,68 +27,56 @@ from p12_helpers import ROOT, clean_env, new_repo  # noqa: E402
 from u48_isolation_helpers import (  # noqa: E402  (shared real fixtures, same package dir)
     PINNED,
     _bwrap_works,
-    _contract,
     _Owner,
 )
+
+
+def _init_records(project: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(ROOT / "scripts/lcb.py"), "--repo", str(project),
+         "project", "init", "--brief", str(ROOT / "profiles/records-cli-v1/brief.md")],
+        env=env, capture_output=True, text=True, timeout=300, check=False)
 
 
 def test_bwrap_stays_the_default_backend(tmp_path: Path) -> None:
     """Green control: with no operator variables the snapshot observer still launches bwrap.
 
-    `review check` runs its reviewer in the `findings` namespace; on a host with a working
-    bwrap the plain command succeeds with no `LCB_ISOLATION_*` variable set (the legacy
-    default this unit preserves). Where user namespaces are unavailable the control is
-    skipped, not faked.
+    `project init` checks the records profile in the `findings` namespace; on a host with a
+    working bwrap the plain command observes the project with no `LCB_ISOLATION_*` variable set
+    (the legacy default this unit preserves). Where user namespaces are unavailable the control
+    is skipped, not faked.
     """
     if not _bwrap_works():
         import pytest
 
         pytest.skip("needs `bwrap` that can create a user namespace")
-    repo = new_repo(tmp_path / "repo", {"README.md": "# r\n", "app.py": "print(1)\n"})
-    contract, reviewer, _ = _contract(repo, tmp_path)
-    outputs = tmp_path / "outs"
-    outputs.mkdir()
-    green = outputs / "green"
     env = clean_env(tmp_path / "h")
     assert not any(k.startswith("LCB_ISOLATION_") for k in env)
-    proc = subprocess.run(
-        [sys.executable, str(ROOT / "scripts/lcb.py"), "--repo", str(repo),
-         "review", "check", "--ref", "HEAD", "--contract", str(contract),
-         "--reviewer", str(reviewer), "--output", str(green)],
-        env=env, capture_output=True, text=True, timeout=300, check=False)
-    assert proc.returncode == 0, (proc.returncode, proc.stdout[-2000:], proc.stderr[-1000:])
+    proc = _init_records(tmp_path / "project", env)
+    assert proc.returncode == 3, (proc.returncode, proc.stdout[-2000:], proc.stderr[-1000:])
     report = json.loads(proc.stdout)
-    assert report["status"] == "complete" and report["problems"] == [], report
-    assert report["findings"] and report["findings"][0]["cases"][0]["status"] == "guarded"
+    assert report["status"] == "red" and report["reason"] == "behavior_mismatch", report
+    assert report["checks"] and report["checks"][0]["evidence"][0]["exit"] == 0, report
 
 
 def test_podman_selected_snapshot_observer_is_a_typed_refusal_without_an_image(tmp_path: Path) -> None:
     """U4 negative: `LCB_ISOLATION_BACKEND=podman` without a digest-pinned local image is
-    the typed `isolation_unavailable` problem on the real `review check` output — never a
+    the typed `isolation_unavailable` reason on the real `project init` output — never a
     silent bwrap fallback and never an unisolated run. With a pinned image but no local
     podman storage the same typed refusal fires (nothing is ever pulled)."""
     if not _bwrap_works():
         import pytest
 
         pytest.skip("needs `bwrap` that can create a user namespace")
-    repo = new_repo(tmp_path / "repo", {"README.md": "# r\n", "app.py": "print(1)\n"})
-    contract, reviewer, output = _contract(repo, tmp_path)
-    outputs = tmp_path / "outs"
-    outputs.mkdir()
     for case, extra in enumerate(({}, {"LCB_ISOLATION_IMAGE": "python:3.12"},  # mutable tag
                                   {"LCB_ISOLATION_IMAGE": PINNED},             # pinned, not preloaded
                                   {"LCB_ISOLATION_IMAGE": PINNED, "LCB_ISOLATION_TOOL": "relative/python3"})):
-        output = outputs / f"case{case}"
         env = clean_env(tmp_path / "h", LCB_ISOLATION_BACKEND="podman", **extra)
-        proc = subprocess.run(
-            [sys.executable, str(ROOT / "scripts/lcb.py"), "--repo", str(repo),
-             "review", "check", "--ref", "HEAD", "--contract", str(contract),
-             "--reviewer", str(reviewer), "--output", str(output)],
-            env=env, capture_output=True, text=True, timeout=300, check=False)
-        assert proc.returncode == 3, (extra, proc.returncode, proc.stdout[-1500:])
+        proc = _init_records(tmp_path / f"case{case}", env)
+        assert proc.returncode == 5, (extra, proc.returncode, proc.stdout[-1500:])
         report = json.loads(proc.stdout)
-        assert "isolation_unavailable" in report["problems"], (extra, report)
-        assert report["findings"][0]["cases"][0]["status"] == "hypothesis", report
+        assert report["reason"] == "isolation_unavailable", (extra, report)
+        assert report["checks"] == [], report
 
 
 def test_unsupported_roles_refuse_explicit_podman(tmp_path: Path) -> None:

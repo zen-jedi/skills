@@ -58,45 +58,21 @@ jobs:
           fi
           python scripts/ci/check_ground_diff.py --diff "$RANGE" --check-links
 
-      - name: Install bubblewrap and the distribution pytest
-        # `review packet`'s paired-test probes run `/usr/bin/python3 -s -P` inside bwrap's read-only
-        # /usr, where setup-python's interpreter (and its pytest) is invisible: the distribution's
-        # python3-pytest is what the frozen P5.U3 replay binds real test votes with.
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap python3-pytest
+      - name: Install bubblewrap
+        # `project` and the OpenCode build check a snapshot inside a bwrap namespace.
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap
 
       - name: Probe bubblewrap
-        # The same probe as the U4 tests' bwrap_works(). It reports; it never fails the job.
+        # The same probe as the tests' bwrap_works(). It reports; it never fails the job.
         run: |
           if bwrap --unshare-all --ro-bind / / /bin/true; then
-            msg="bwrap --unshare-all works: P3.U4's isolated cases run"
+            msg="bwrap --unshare-all works: the isolated cases run"
             echo "::notice::$msg"
           else
-            msg="bwrap --unshare-all fails on this runner (no unprivileged user namespaces): P3.U4's isolated cases skip"
+            msg="bwrap --unshare-all fails on this runner (no unprivileged user namespaces): the isolated cases skip"
             echo "::warning::$msg"
           fi
           echo "$msg" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Probe the snapshot namespace's pytest
-        # Independently check the real dependency in the same read-only namespace as
-        # findings._bwrap_command() (which /usr, /bin, /lib and /lib64 it binds), invoking the
-        # probe interpreter exactly as discovery.py does (`-s -P`). Unlike the bubblewrap probe
-        # this fails the job: without the distribution pytest the frozen P5.U3 paired-test replay
-        # cannot bind a test vote, so it would fail instead of skipping.
-        run: |
-          args=()
-          for mount in /usr /bin /lib /lib64; do
-            if [ -e "$mount" ]; then
-              args+=(--ro-bind "$mount" "$mount")
-            fi
-          done
-          if bwrap --unshare-all --die-with-parent --new-session "${args[@]}" \
-              --dev /dev --proc /proc --tmpfs /tmp \
-              -- /usr/bin/python3 -s -P -c 'import pytest'; then
-            echo "python3-pytest is importable as /usr/bin/python3 -s -P inside the snapshot namespace: P5.U3's paired-test replay runs" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "::error::python3-pytest is not importable as /usr/bin/python3 -s -P inside the read-only namespace the probes run in"
-            exit 1
-          fi
 
       - name: Qualify the OCI isolation backend (rootless podman, 3.11 only)
         # The Phase 12 F1 OCI backend is fail-closed and unit-tested against a CLI contract
@@ -197,7 +173,7 @@ jobs:
           try:
               probe = isolation._interpreter_probe(
                   isolation._podman_binary(), isolation.image_reference(),
-                  isolation.tool_path(), {}, isolation._mounts(snap, None, None, None),
+                  isolation.tool_path(), {}, isolation._mounts(snap, None),
                   cidfile)
               print(f"preflight diagnostic: benign preflight ok={probe}")
           except (OSError, ValueError) as exc:

@@ -1,4 +1,4 @@
-"""Bounded JSON summaries and lossless file output for review, ground and triage."""
+"""Bounded JSON summaries and lossless file output for ground and triage."""
 
 from __future__ import annotations
 
@@ -11,47 +11,19 @@ from pathlib import Path
 from .git_ops import EXIT_CLI_ERROR, EXIT_OK, EXIT_POLICY_FAIL, LcbError, json_emit, json_encoder, recheck_git_dirs
 
 SUMMARY_BYTES = 50_000
-TOP_AREAS = 10
 _PREVIEW_BYTES = 4096
 _BLOCK_BYTES = 64 * 1024
 # Keep the list of live encoder fragments small, even for punctuation-heavy input.
 _BATCH_CHARS = 2048
 
 
-def add_compact_option(parser, requires="--ref"):
+def add_compact_option(parser, requires):
     parser.add_argument(
         "--compact",
         type=Path,
         metavar="FILE",
         help=f"With {requires}, save full JSON to a new file outside the checkout and print a short JSON summary",
     )
-
-
-def _snapshot_summary(snapshot, full_json):
-    areas = snapshot["areas"]
-    reads = snapshot["blob_reads"]
-    summary = {
-        "format": "review-summary-v1",
-        **{key: snapshot[key] for key in ("ok", "sha", "status", "budget", "inspected")},
-        "full_json": full_json,
-        "counts": {key: len(snapshot.get(key, ())) for key in (
-            "packages", "areas", "edges", "remaining", "polyglot_pending", "shard_excluded"
-        )},
-        "blob_reads": len(reads) if isinstance(reads, list) else reads,
-        "area_statuses": Counter(a["status"] for a in areas),
-        "area_reasons": Counter(a["reason"] for a in areas if a["reason"]),
-        "edge_kinds": Counter(e["kind"] for e in snapshot["edges"]),
-        "top_areas": [
-            {**{key: a[key] for key in ("path", "priority", "status", "reason")}, "consumers": len(a["consumers"])}
-            for a in areas[:TOP_AREAS]
-        ],
-    }
-    if plan := snapshot.get("shards"):
-        summary["shards"] = {k: plan[k] for k in ("shard_count", "shard_size", "universe_digest", "coverage")}
-        if selected := plan.get("selected"):
-            summary["shards"]["selected"] = {k: selected[k] for k in ("shard_id", "index", "count", "coverage")}
-
-    return summary
 
 
 def _fits_pretty_json(value, limit):
@@ -144,10 +116,6 @@ def triage_summary(report, full_json):
     return summary
 
 
-def emit_snapshot(root, args, snapshot):
-    emit_report(root, args, snapshot, _snapshot_summary)
-
-
 def _json_blocks(report, pretty, ensure_ascii):
     """Encode small fragments together and split long strings into bounded UTF-8 writes."""
     encoder = json_encoder(pretty=pretty, ensure_ascii=ensure_ascii)
@@ -217,10 +185,8 @@ def emit_report(root, args, report, summarize):
                 os.fsync(stream.fileno())
             summary = summarize(report, {"path": str(target), "bytes": size, "sha256": digest})
             # Count the largest encoding before publication, including the final newline.
-            while not _fits_pretty_json(summary, SUMMARY_BYTES - 1):
-                if not summary.get("top_areas"):
-                    raise LcbError("Summary exceeds the byte limit", EXIT_CLI_ERROR, code="summary_too_large")
-                summary["top_areas"].pop()
+            if not _fits_pretty_json(summary, SUMMARY_BYTES - 1):
+                raise LcbError("Summary exceeds the byte limit", EXIT_CLI_ERROR, code="summary_too_large")
             recheck_git_dirs()
             os.link(temp.name, target)
         finally:

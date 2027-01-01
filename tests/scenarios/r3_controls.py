@@ -14,7 +14,7 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-_REVIEW = "tests/scenarios/test_review_check.py::test_unavailable_or_stale_leaves_hypotheses"
+_PINNED = "tests/unit/test_review_ground.py::test_wrong_snapshot_supplies_no_review_evidence[other_commit]"
 _VERIFY = "tests/acceptance/phase3/test_u2_durable_run.py::test_verify_killed_before_its_receipt_is_written"
 _BASE = "tests/acceptance/phase9/test_u4_cli_baseline.py::test_interrupt_at_private_base_publication_recovers"
 _BUILD = "tests/acceptance/phase5/test_u4_opencode.py::test_recovers_verified_candidate_and_accepted_wave"
@@ -25,9 +25,8 @@ _TIMEOUT = 540
 # Each entry binds a decision to the exact tests that observe it. The hosted
 # build recipe injects both losses during one build and checks the commit count.
 CONTROLS = {
-    "missing_reviewer": (_REVIEW,),
     "empty_test_set": ("tests/acceptance/phase0/test_u5_oracle.py::test_empty_oracle_detected_without_policy_too",),
-    "stale_sha": (_REVIEW,),
+    "stale_sha": (_PINNED,),
     "missing_policy": ("tests/unit/test_ci_policy.py::test_legacy_repo_without_policy_skips_the_oracle",),
     "changed_contract": (_JOURNAL + "a_changed_brief_is_refused_without_a_request",),
 }

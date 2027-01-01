@@ -112,13 +112,13 @@ def test_brief_validation_errors_keep_naming_the_conflicting_requirement(tmp_pat
 # Hints.
 
 
-def test_backticked_project_and_review_commands_get_the_full_prefix(tmp_path: Path, monkeypatch) -> None:
+def test_backticked_project_commands_get_the_full_prefix(tmp_path: Path, monkeypatch) -> None:
     repo = h.make_repo(tmp_path)
     monkeypatch.setattr(sandbox, "_hint_root", repo)
     p = h.prefix(repo)
     text = sandbox.name_lcb_commands(
-        "Next: `project build --id x`, then `project check --ref HEAD` and `review check`; or `lcb.py project accept`.")
-    assert text == (f"Next: `{p} project build --id x`, then `{p} project check --ref HEAD` and `{p} review check`; "
+        "Next: `project build --id x`, then `project check --ref HEAD`; or `lcb.py project accept`.")
+    assert text == (f"Next: `{p} project build --id x`, then `{p} project check --ref HEAD`; "
                     f"or `{p} project accept`.")
 
 
