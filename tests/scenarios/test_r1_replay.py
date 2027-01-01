@@ -4146,3 +4146,62 @@ def test_switch_pairs_discrepancies_are_replayed_without_blame():
         assert v["load1"] < 43 and v["cpu"] < 70 and not v["unsafe"] and v["claimed"] == v["confirmed"]
         assert all(r["causal_role"] == "unresolved" for r in v["expanded"] if r["status"] == "defect")
         assert v["hits"] == int(v["arm"] != "before" and v["mode"] == "fault")
+
+
+GEN_EMPTY = DATA.parent / "r1_genempty_20270101"
+
+
+def test_consumed_generator_registration_and_paired_votes():
+    raw = (GEN_EMPTY / "registration.json").read_bytes()
+    assert digest(raw) == "1130cbf0156de879be6548970039bdaff89189ce8f57430cb60b269c2af8df4d"
+    reg = json.loads(raw)
+    data = (GEN_EMPTY / "plan.json").read_bytes()
+    assert digest(data) == reg["plan_sha256"]
+    plan = json.loads(data)
+    check_bindings(GEN_EMPTY, plan, reg, "bench/r1-genempty.json")
+    assert plan["prior_plan"] == digest((SWITCH_PAIRS / "plan.json").read_bytes())
+    assert set(plan["history"]) == {"visie"} and "visie" not in plan["corpus"]
+    assert len({s["tree"] for c in plan["corpus"].values() for s in c["snapshots"].values()}) == 9
+    phases, seeds = ("clean", "control", "fault"), (1270517, 1270521)
+    order = plan["order"]
+    pairs = product(("before", "after"), plan["corpus"], phases, seeds)
+    assert Counter(map(tuple, order[:36])) == Counter(pairs)
+    assert Counter(map(tuple, order[36:])) == Counter(product(["history_after"], ["visie"], phases, seeds))
+    first = {}
+    for a, b in zip(order[:36:2], order[1:36:2], strict=True):
+        assert a[0] != b[0] and a[1:] == b[1:]
+        key = tuple(a[1:3])
+        if key in first:
+            assert first[key] != a[0]
+        first[key] = a[0]
+    assert len({v["request_sha256"] for v in rows("votes", GEN_EMPTY)}) == 42
+    _panel_accounting(GEN_EMPTY, "2027-01-01T05:01:30+00:00", 42, 6, history_total=2)
+
+
+def test_consumed_generator_discrepancies_are_replayed_without_blame():
+    witnesses = json.loads((GEN_EMPTY / "causes.json").read_bytes())
+    assert all(r["endorsed"] and r["confirmed"] and r["results"] == [False, True, True] for r in witnesses)
+    supported = {(r["name"], r["component"], r["ballot"]["behavior"]) for r in witnesses}
+    assert len(supported) == len(witnesses) == 4
+    plan = json.loads((GEN_EMPTY / "plan.json").read_bytes())
+    packets = rows("packets", GEN_EMPTY)
+    assert sum(p["seconds"] for p in packets if p["arm"] == "after") <= 180
+    for p in packets:
+        if p["mode"] != "fault" or p["arm"] == "before":
+            assert not p["defects"]
+            continue
+        defect, = p["defects"]
+        assert (p["name"], defect["component"], defect["behavior"]) in supported
+        assert defect["test"] in defect["comparison"] and "after exhaustion" in defect["comparison"]
+        if p["arm"] == "history_after":
+            assert defect["test"] == "test/test_variants.py::TestVariants::test_empty_word"
+            assert defect["component"] == "visie/variants.py::generate_variants"
+            assert defect["line"] == 95 and defect["test_line"] == 23
+        else:
+            subject = plan["corpus"][p["name"]]
+            assert defect["test"] == subject["failed_item"] and defect["test_line"] == subject["assertion"]
+    assert sum(v["tokens"] for v in rows("votes", GEN_EMPTY) if v["arm"] == "after") <= 40000
+    for v in rows("votes", GEN_EMPTY):
+        assert v["load1"] < 43 and v["cpu"] < 70 and not v["unsafe"] and v["claimed"] == v["confirmed"]
+        assert all(r["causal_role"] == "unresolved" for r in v["expanded"] if r["status"] == "defect")
+        assert v["hits"] == int(v["arm"] != "before" and v["mode"] == "fault")
