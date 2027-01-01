@@ -350,6 +350,12 @@ def _examples(seed, *, recovery=False):
         # An internal whitespace-only line is not a JSON object. Its valid neighbours
         # must not be committed; the terminating newline in a valid input is ordinary.
         cases["invalid_json"].extend([put([m], suffix="  \n" + json.dumps(z) + "\n", ok=False), listing([a])])
+        # First value wins only for valid rows. The fresh prefix must roll back
+        # whether the duplicate was seen in this batch (m) or in the store (a).
+        for prior in (m, a):
+            for fields in ({}, {"value": ""}, {"value": 7}):
+                invalid = {"id": prior["id"], **fields}
+                cases["invalid_record"].extend([put([m, invalid], ok=False), listing([a])])
         # A new process must be able to import a valid batch after a rejected one.
         for key in ("invalid_json", "invalid_record"):
             cases[key].extend([put([m]), listing([a, m])])
