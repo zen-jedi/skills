@@ -62,21 +62,18 @@ def test_assumptions_with_review_pin_and_other_ground_checks(tmp_path, run_lcb, 
     assert git_run(repo, "status", "--porcelain").stdout == ""
 
 
-@pytest.mark.parametrize("stop", [None, "pre_pmf", "missing_oracle"])
-def test_triage_fixed_clock_preserves_exact_json_and_stop(tmp_path, temp_repo, clean_home, monkeypatch, capsys, stop):
+@pytest.mark.parametrize("criterion", [None, "missing_oracle"])
+def test_triage_fixed_clock_preserves_exact_json(tmp_path, temp_repo, clean_home, monkeypatch, capsys, criterion):
     monkeypatch.setenv("HOME", str(clean_home))
     monkeypatch.setattr(triage, "_utc_now_iso", lambda: "2026-01-02T03:04:05Z")
     args = ["--repo", str(temp_repo), "triage", "--targets", "src/app.py", "--dry-run"]
-    if stop != "missing_oracle":
-        args += ["--verification-cmd", "python -m pytest"]
-    if stop == "pre_pmf":
-        args += ["--pre-pmf", "--pretty"]
+    if criterion is None:
+        args += ["--verification-cmd", "python -m pytest", "--pretty"]
     dest = tmp_path / "triage.json"
-    rc = 4 if stop else 0
-    assert lcb.main(args) == rc
+    assert lcb.main(args) == 0
     normal = capsys.readouterr().out
-    assert lcb.main([*args, "--compact", str(dest)]) == rc
-    brief, full = _check(capsys.readouterr().out, dest, normal.encode(), rc)
+    assert lcb.main([*args, "--compact", str(dest)]) == 0
+    brief, full = _check(capsys.readouterr().out, dest, normal.encode(), 0)
     assert brief["format"] == "triage-summary-v1" and brief["dry_run"] is True
     for key in ("base_ref", "lane", "plan_required", "door_kind", "stop_criteria_triggered"):
         assert brief[key] == full[key]
@@ -86,14 +83,8 @@ def test_triage_fixed_clock_preserves_exact_json_and_stop(tmp_path, temp_repo, c
     assert brief["counts"]["discovered_tests"] == len(full["discovered_tests"])
     assert brief["warnings"]["items"] == full["warnings"] and full["warnings"]
     assert brief["targets"]["items"] == full["targets"]
-    assert brief["approved"] is False
-    if stop:
-        assert brief["lane"] == "stop_for_human" and stop in brief["stop_criteria_triggered"]
-        assert brief["approval_request"] == full["approval_request"]
-        assert brief["next_steps"]["items"] == full["next_steps"]
-    else:
-        assert "approval_request" not in brief
-        assert brief["next_steps"]["omitted"] == len(full["next_steps"]) - 1
+    assert ("missing_oracle" in brief["stop_criteria_triggered"]) is (criterion is not None)
+    assert brief["next_steps"]["omitted"] == len(full["next_steps"]) - 1
     assert not (temp_repo / ".lcb").exists() and not (temp_repo / ".git/lcb").exists()
 
 

@@ -9,7 +9,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .approval import scope_request_id
 from .git_ops import (
     WORKTREE_RECORDS,
     git_state_dir,
@@ -21,11 +20,16 @@ from .git_ops import (
 )
 from .scope_paths import SCOPE_REL
 
-# Lanes whose active scope may be narrowed or released on a clean tree; any other lane value is locked.
-RELEASABLE_LANES = frozenset({"direct", "plan", "wave"})
+# `stop_for_human` comes only from scope files of older versions, whose `allowed_paths` is empty.
+SCOPE_LANES = ("direct", "plan", "wave", "stop_for_human")
 RECORD_FILE = "scope.json"  # inside `git_state_dir(root)`, i.e. `<git-dir>/lcb/scope.json`
 # Legacy scopes have no record directory. Keep the Stop block directly in the Git directory.
 LEGACY_STOP_BLOCK = "lcb-stop-block.json"
+# The only way out of a tampered scope. No lcb command lifts it.
+TAMPER_NEXT = (
+    "stop editing and ask a human: they check what changed the scope state, remove <git-dir>/lcb/ and .lcb/ by hand, "
+    "and run `triage` again."
+)
 
 
 @dataclass(frozen=True)
@@ -35,8 +39,8 @@ class ScopeState:
     `recorded`: a writing triage left a copy of the scope under `<git-dir>/lcb/`.
     `tampered`: why `.lcb/scope.json` no longer matches that copy (missing, unreadable, a symlink,
     replaced), or why the record itself is unusable; None when it matches or nothing is recorded.
-    `scope`: the raw scope (`{}` when present but unreadable, None when absent); when tampered, a
-    `stop_for_human` copy of the recorded scope carrying `tampered` (see `_stopped_copy`).
+    `scope`: the raw scope (`{}` when present but unreadable, None when absent); when tampered, a copy of
+    the recorded scope that allows no path and carries `tampered` (see `_tampered_copy`).
     `malformed`: why `.lcb/scope.json` (with no record) is a readable regular file whose bytes are not a
     JSON object (a parse error, or JSON of another type); the scope is then still `{}`, so every lane
     refuses as before. None in every other case.
@@ -165,18 +169,17 @@ def _current_scope_problem(root: Path, recorded: bytes) -> str | None:
     return None
 
 
-def _stopped_copy(root: Path, recorded: dict[str, Any] | None, why: str) -> dict[str, Any]:
-    """A `stop_for_human` scope built from the recorded copy: it allows nothing and keeps the
-    recorded base_ref, targets and stop criteria, so a release approval is computed from what triage
-    recorded."""
+def _tampered_copy(root: Path, recorded: dict[str, Any] | None, why: str) -> dict[str, Any]:
+    """The recorded scope with no allowed path and `tampered` set. Its lane says nothing about what it
+    permits, so every check looks at `tampered` first."""
     scope = dict(recorded or {})
-    scope.pop("approval", None)
     locked = scope.get("locked_test_paths")
     base = scope.get("base_ref")
     scope.update(
         {
-            "lane": "stop_for_human",
+            "lane": scope.get("lane") if scope.get("lane") in SCOPE_LANES else "direct",
             "allowed_paths": [],
+            "literal_paths": [],
             "locked_test_paths": locked if isinstance(locked, list) and all(isinstance(p, str) for p in locked) else [],
             "base_ref": base if isinstance(base, str) and base.strip() else (head_sha(root) or "HEAD"),
             "tampered": why,
@@ -201,26 +204,7 @@ def scope_state(root: Path) -> ScopeState:
     if problem is None and record_bytes is not None:
         return ScopeState(_parse_scope_bytes(record_bytes), True, None)
     recorded_scope = _parse_scope_bytes(record_bytes) if record_bytes is not None else None
-    return ScopeState(_stopped_copy(root, recorded_scope, str(problem)), True, str(problem))
-
-
-def tamper_next_step(scope: dict[str, Any]) -> str:
-    """The way out of a tampered (`stop_for_human`) scope: a human-approved `scope release`.
-
-    The approval id is computed from the recorded copy's base_ref, targets and stop criteria.
-    """
-    request_id = scope_request_id(scope)
-    if request_id:
-        return (
-            "stop editing and ask a human: they check what changed .lcb/, sign the recorded scope's request "
-            f"(`git tag -s -m \"lcb-approve {request_id}\" <tag>`), then run "
-            "`lcb.py scope release --approval <tag>`."
-        )
-    return (
-        "stop editing and ask a human: the record under <git-dir>/lcb/ is unusable, so "
-        "`lcb.py scope release --approval <tag>` has no request to approve; they inspect it, remove "
-        "<git-dir>/lcb/ and .lcb/ by hand, and run `triage` again."
-    )
+    return ScopeState(_tampered_copy(root, recorded_scope, str(problem)), True, str(problem))
 
 
 def read_active_scope(root: Path) -> dict[str, Any] | None:

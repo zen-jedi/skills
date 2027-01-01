@@ -45,7 +45,7 @@ def _write_scope(
         "base_ref": resolved_base,
         "verification_cmd": verification_cmd,
         "created_at": "2026-11-28T00:00:00Z",
-        "stop_criteria_triggered": ["non_hotspot"] if lane == "stop_for_human" else [],
+        "stop_criteria_triggered": [],
         "wave_id": 1 if lane == "wave" else None,
     }
     scope_file.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -106,13 +106,13 @@ def test_scope_lock_tests_wave_flow_bug2(tmp_path: Path, run_lcb) -> None:
     assert "locked_test_modified" in codes
 
 
-def test_guard_enforces_stop_out_of_scope_and_symlink(temp_repo: Path, run_lcb) -> None:
-    # 1. stop_for_human blocks edits.
-    _write_scope(temp_repo, allowed_paths=[], lane="stop_for_human")
+def test_guard_enforces_out_of_scope_and_symlink(temp_repo: Path, run_lcb) -> None:
+    # 1. An empty allowed_paths blocks edits.
+    _write_scope(temp_repo, allowed_paths=[])
     (temp_repo / "src" / "app.py").write_text("def run():\n    return 2\n", encoding="utf-8")
     stop_guard = run_lcb("--repo", str(temp_repo), "guard")
     assert stop_guard.returncode == EXIT_POLICY_FAIL
-    assert {v["code"] for v in json.loads(stop_guard.stdout)["violations"]} >= {"stop_for_human", "out_of_scope"}
+    assert {v["code"] for v in json.loads(stop_guard.stdout)["violations"]} == {"out_of_scope"}
 
     # 2. 10 non-test files + 2 test files -> allowed and counted.
     _write_scope(temp_repo, allowed_paths=["src/**", "tests/**"], lane="wave")
@@ -600,15 +600,15 @@ def test_hook_zcode_pretool_write_edit_notebook_and_errors(temp_repo: Path, run_
     )
     _assert_zcode_pretool_deny(sub_deny, "subdir_deny_locked_test")
 
-    # stop_for_human blocks all writes.
-    _write_scope(temp_repo, allowed_paths=["src/**"], lane="stop_for_human")
-    stop_human = run_lcb(
+    # An empty allowed_paths blocks all writes.
+    _write_scope(temp_repo, allowed_paths=[])
+    closed = run_lcb(
         "guard",
         "--mode",
         "hook-zcode-pretool",
         stdin=json.dumps({"cwd": str(temp_repo), "tool_name": "Write", "tool_input": {"file_path": "src/app.py"}}),
     )
-    _assert_zcode_pretool_deny(stop_human, "stop_for_human")
+    _assert_zcode_pretool_deny(closed, "outside allowed_paths")
 
 
 
@@ -1421,7 +1421,7 @@ def test_hook_pretool_external_harness_memory_allowlist_and_security(
         extra_env={"LCB_ALLOW_EXTERNAL_WRITE_PATHS": str(temp_repo.parent)},
     )
 
-    # 8. stop_for_human blocks repo writes while still allowing external memory writes.
-    _write_scope(temp_repo, allowed_paths=["src/**"], lane="stop_for_human")
+    # 8. An empty allowed_paths blocks repo writes while still allowing external memory writes.
+    _write_scope(temp_repo, allowed_paths=[])
     _assert_all_file_hooks_allow(allowed_memory_targets[0])
     _assert_all_file_hooks_deny("src/app.py")

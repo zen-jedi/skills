@@ -110,7 +110,7 @@ def test_checks_both_names_and_keeps_legacy_mode(checkout):
     both = {**SCOPE, "allowed_paths": ["aliases/**", "src/**"]}
     assert check(checkout, "unlink aliases/item", scope=both) is None
     assert check(checkout, "unlink aliases/item", scope={**both, "locked_test_paths": ["aliases/item"]})
-    assert check(checkout, "unlink aliases/item", scope={**both, "lane": "stop_for_human"})
+    assert check(checkout, "unlink aliases/item", scope={**both, "tampered": ".lcb/scope.json is missing"})
 
 
 def test_find_policy_name_selection_still_clears_unrelated_links(checkout):

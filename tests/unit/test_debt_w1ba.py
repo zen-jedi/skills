@@ -345,7 +345,7 @@ def test_env_chdir_uses_actual_directory_and_scope(repo: Path) -> None:
         assert _run(repo, f'env -C "{sub}" touch new.py', {**SCOPE, "lane": lane}) is None
     assert _run(repo, "env -C tests touch test_a.py", {**SCOPE, "locked_test_paths": ["tests/test_a.py"]})
     assert _run(repo, "env -C migrations touch 001.sql", WIDE_SCOPE, POLICY)
-    assert _run(repo, "env -C src touch app.py", {**SCOPE, "lane": "stop_for_human"})
+    assert _run(repo, "env -C src touch app.py", {**SCOPE, "tampered": ".lcb/scope.json is missing"})
     assert _run(repo, "env -C src touch app.py", {**SCOPE, "tampered": "changed"})
 
 

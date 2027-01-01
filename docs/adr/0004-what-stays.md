@@ -1,8 +1,8 @@
 # ADR 0004: which parts of LCB stay
 
 - **Date:** 2027-01-01
-- **Status:** measured and decided by the registered rule. Frozen tests pin every part below, so the removals wait for the
-  owner.
+- **Status:** measured, decided by the registered rule and carried out. The owner approved every removal except
+  `sandbox-profile`. The count on sessions after the removals is still open.
 - **Evidence:** [plan](../../tests/scenarios/real_use/PLAN.md), published as `90478d5` before the first replay, and
   [counts](../../tests/scenarios/results/real_use_20270101/report.json). The repositories and logs are private, so only
   counts are here.
@@ -65,29 +65,30 @@ were import errors on the old code, which is what a test of new code has to show
 test. In four of the ten, one of several files did pass on the old code, but that was not the reason it gave. In the logs
 it was called 36 times and refused almost nothing.
 
-## What the owner has to decide
+## What was removed
 
-Too little data is not counted as a benefit. By the plan, removal is proposed for those parts as well. Every removal needs
-changes in frozen files. The numbers count files that mention the part.
+Too little data is not counted as a benefit, so those parts went as well. Each part is one change of its own, with the
+tests and documents that belong to it. The specifications keep their text. [PROGRESS](../PROGRESS.md) marks the units.
 
-| Step | Frozen tests | Specifications | Own tests |
-|---|---|---|---|
-| Stops for a human and `approve` | 20 | 11 | 25 |
-| `verify` and its receipt | 39 | 9 | 24 |
-| `weakened_test` | 5 | 5 | 2 |
-| File cap | 5 | 4 | 62 |
-| `ground --diff` down to removed names | 2 | 0 | 7 |
-| `review` | 19 | 6 | 64 |
-| `run` | 21 | 0 | 4 |
-| `worktree` | 14 | 0 | 10 |
-| `goldfish` | 11 | 8 | 8 |
-| `sandbox-profile` | 18 | 8 | 7 |
-| `conformance` | 7 | 7 | 4 |
-| `deploy-qualify` | 1 | 1 | 2 |
-| `prove-test` down to one reason | 2 | 3 | 9 |
+| Change | What went with it |
+|---|---|
+| `ground --diff` down to removed names | |
+| CI rehearsal of `deploy-qualify`, then the command | |
+| `conformance` | |
+| `weakened_test` | the local check that a locked test still runs; CI and the hook still refuse |
+| `prove-test` down to one reason | any failure on the old code now counts as proof |
+| `goldfish` | |
+| `worktree` | LCB refuses every linked git worktree |
+| `run` | `project slice` and `--verify-seconds`; the journal stays for `project build` |
+| `review` | the skill `lcb-deep-review` stays and needs no command |
+| File cap | |
+| `verify` and its receipt | the hooks no longer ask for a receipt |
+| Stops for a human and `approve` | no approval opens a protected path locally; the signed waiver in CI stays |
 
-`sandbox-profile` deserves a second look before it goes: [ADR 0001](0001-shell-writes.md) names a sandbox that knows the
-scope as the real boundary for shell writes.
+`sandbox-profile` stays although nobody called it: [ADR 0001](0001-shell-writes.md) names a sandbox that knows the scope as
+the real boundary for shell writes.
+
+`67503b1` is the last commit with all parts.
 
 ## Limits
 

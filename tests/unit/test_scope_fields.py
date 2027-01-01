@@ -116,13 +116,13 @@ def test_after_a_clean_release_any_policy_permitted_command_may_be_set(tmp_path:
     assert _scope(repo)["verification_cmd"] == "pytest -q"
 
 
-def test_stopped_scope_still_needs_an_approval_to_set_a_command(tmp_path: Path, run_lcb: Runner) -> None:
-    """F9 keeps the stopped lane's approval requirement: a set command cannot buy a lift without a signature."""
+def test_an_old_stopped_scope_keeps_its_recorded_command(tmp_path: Path, run_lcb: Runner) -> None:
+    """A `stop_for_human` scope of an older version may be replaced, but its recorded command may not change."""
     repo = _repo(tmp_path, policy=False)
     _write_scope(repo, verification_cmd=None, lane="stop_for_human", allowed_paths=[])
     before = (repo / SCOPE).read_bytes()
     rc, out = _retriage(run_lcb, repo, "--verification-cmd", "pytest")
-    assert (rc, out.get("code")) == (EXIT_POLICY_FAIL, "scope_locked"), out
+    assert (rc, out.get("code")) == (EXIT_POLICY_FAIL, "scope_widening_blocked"), out
     assert (repo / SCOPE).read_bytes() == before
 
 

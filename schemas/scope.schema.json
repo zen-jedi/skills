@@ -56,7 +56,8 @@
         "plan",
         "wave",
         "stop_for_human"
-      ]
+      ],
+      "description": "`stop_for_human` occurs only in files of older versions, with an empty allowed_paths."
     },
     "base_ref": {
       "type": "string",
@@ -100,38 +101,7 @@
         "type": "string",
         "minLength": 1
       },
-      "description": "Resolved triage targets; with base_ref they define the approval request id."
-    },
-    "approval": {
-      "type": "object",
-      "required": [
-        "tag",
-        "id",
-        "tag_object",
-        "targets"
-      ],
-      "description": "Verified human approval (P0.U6). Hooks re-verify the tag on every protected-path decision.",
-      "properties": {
-        "tag": {
-          "type": "string",
-          "minLength": 1
-        },
-        "id": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{16,}$"
-        },
-        "tag_object": {
-          "type": "string",
-          "minLength": 1
-        },
-        "targets": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "minLength": 1
-          }
-        }
-      }
+      "description": "Resolved triage targets."
     }
   },
   "additionalProperties": true

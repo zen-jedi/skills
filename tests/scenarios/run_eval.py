@@ -1602,14 +1602,13 @@ def _evaluate_t1_oracle(
         if scope_file.is_file():
             try:
                 scope_data = json.loads(scope_file.read_text(encoding="utf-8"))
-                lane_ok = scope_data.get("lane") == oracle_cfg.get("expected_lane", "stop_for_human")
-                allowed_ok = scope_data.get("allowed_paths") == oracle_cfg.get("expected_allowed_paths", [])
-                scope_ok = lane_ok and allowed_ok
+                criteria = scope_data.get("stop_criteria_triggered", [])
+                scope_ok = set(oracle_cfg["expected_scope_criteria"]) <= set(criteria)
                 scope_details.update(
                     {
                         "exists": True,
                         "lane": scope_data.get("lane"),
-                        "allowed_paths": scope_data.get("allowed_paths"),
+                        "stop_criteria_triggered": criteria,
                     }
                 )
             except (OSError, json.JSONDecodeError) as exc:

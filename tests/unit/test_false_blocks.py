@@ -59,6 +59,13 @@ def _scope(repo: Path, **fields: Any) -> None:
     (repo / ".lcb" / "scope.json").write_text(json.dumps(data) + "\n", encoding="utf-8")
 
 
+def _tamper(repo: Path) -> None:
+    """A recorded scope whose .lcb/scope.json is gone."""
+    _scope(repo)
+    (repo / ".git" / "lcb").mkdir()
+    (repo / ".lcb" / "scope.json").rename(repo / ".git" / "lcb" / "scope.json")
+
+
 def _env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = os.environ.copy()
     for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "LCB_REQUIRE_SCOPE"):
@@ -182,11 +189,11 @@ def test_quirks_hard_link_is_denied(tmp_path: Path) -> None:
     assert decision == "deny" and "single link" in reason and "Next:" in reason
 
 
-def test_quirks_log_is_closed_when_scope_stopped(tmp_path: Path) -> None:
+def test_quirks_log_is_closed_when_the_scope_is_tampered(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    _scope(repo, lane="stop_for_human")
+    _tamper(repo)
     decision, reason = _write(repo, "hook-zcode-pretool", "QUIRKS.md")
-    assert decision == "deny" and "stop_for_human" in reason and "Next:" in reason
+    assert decision == "deny" and "removed or replaced" in reason and "Next:" in reason
 
 
 def test_quirks_log_is_closed_when_protected_by_policy(tmp_path: Path) -> None:
@@ -525,9 +532,9 @@ def test_claude_pretool_crash_deny_keeps_the_turn_going(tmp_path: Path) -> None:
     assert "LCB guard failed" in out["hookSpecificOutput"]["permissionDecisionReason"], out
 
 
-def test_stop_lane_denies_say_what_to_do_next(tmp_path: Path) -> None:
+def test_tampered_scope_denies_say_what_to_do_next(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    _scope(repo, lane="stop_for_human")
+    _tamper(repo)
     for mode in HOOK_MODES:
         for decision, reason in (_write(repo, mode, "src/app.py"), _bash(repo, mode, "rm src/app.py")):
             assert decision == "deny" and "Next:" in reason, reason

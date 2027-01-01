@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Any
 
 from . import host_hooks
-from .approval import approved_targets, request_for_id, scope_request_id, verify_approval
 from .ci_guard import (
     _evaluate_ci_policy,
     _resolve_commit_sha,
@@ -81,7 +80,6 @@ from .host_protocol import (  # noqa: F401 - re-exported: hook modes, tests and 
     _zcode_pretool_deny,
 )
 from .policy import (
-    is_policy_path,
     policy_ref,
     protected_write_reason,
     read_policy_at,
@@ -103,6 +101,7 @@ from .scope_rules import (
     nontest_base_ref,
     pretool_link_lookup,
     resolve_audit_base,
+    unusable_scope,
 )
 from .scope_rules import validate_scope as _validate_scope
 from .shell_guard import (
@@ -113,13 +112,14 @@ from .shell_guard import (
     _hits_lcb_state,
     _record_hint,
     _resolve_hook_target_rel,
-    _stop_lane_denial,
+    _tamper_denial,
     _with_next,
 )
 from .triage import (
     LEGACY_STOP_BLOCK,
-    RELEASABLE_LANES,
+    SCOPE_LANES,
     SCOPE_REL,
+    TAMPER_NEXT,
     _dirty_status_paths,
     _glob_syntax_problem,
     _is_lcb_path,
@@ -129,7 +129,6 @@ from .triage import (
     clear_scope_record,
     read_active_scope,
     scope_state,
-    tamper_next_step,
     write_scope,
 )
 
@@ -163,7 +162,7 @@ _AGENT_MEMORY_ROOTS = (
 )
 _BRAIN_MEMORY_ROOTS = ((".gemini", "antigravity", "brain"),)
 _EXTERNAL_WRITE_ENV_VAR = "LCB_ALLOW_EXTERNAL_WRITE_PATHS"
-# The quirks log: writable under any active scope except `stop_for_human`.
+# The quirks log: writable under any active scope except a tampered one.
 QUIRKS_REL = "QUIRKS.md"
 
 def _quirks_exempt(root: Path, scope: dict[str, Any]) -> bool:
@@ -233,7 +232,7 @@ def _active_guard_scope(root: Path, scope_path: Path) -> dict[str, Any] | None:
     """The scope the guard enforces, or None when no scope is active.
 
     A tampered scope (`scope_state`: `.lcb/scope.json` missing, replaced or a symlink while triage's
-    record exists) is the recorded copy turned `stop_for_human`. A recorded scope that still matches is
+    record exists) is the recorded copy that allows no path. A recorded scope that still matches is
     validated from the bytes that were compared, so it cannot be swapped between check and use.
     """
     state = scope_state(root)
@@ -273,8 +272,7 @@ def _guard_path(root: Path, raw: str) -> Path:
 
 def _tamper_error(scope: dict[str, Any]) -> LcbError:
     return LcbError(
-        f"LCB scope state was removed or replaced: {scope.get('tampered')}. The scope stopped for a human. "
-        f"Next: {tamper_next_step(scope)}",
+        f"LCB scope state was removed or replaced: {scope.get('tampered')}. Next: {TAMPER_NEXT}",
         EXIT_STOP_FOR_HUMAN,
         code="scope_state_tampered",
         details={"tampered": scope.get("tampered"), "scope_path": SCOPE_REL},
@@ -479,11 +477,7 @@ def _handle_scope_show(args: argparse.Namespace) -> int:
     result: dict[str, Any] = {"ok": True, "scope_path": _rel_display(root, scope_file), "scope": scope}
     if scope.get("tampered"):
         result["tampered"] = scope["tampered"]
-        result["next"] = name_lcb_commands(tamper_next_step(scope))
-    # The recorded stop's own request (base_ref, targets, stop criteria): what a human signs to lift it.
-    request_id = scope_request_id(scope) if scope.get("lane") == "stop_for_human" else ""
-    if request_id:
-        result["approval_request"] = request_for_id(request_id)
+        result["next"] = name_lcb_commands(TAMPER_NEXT)
     json_emit(result, pretty=bool(getattr(args, "pretty", False)))
     return EXIT_OK
 
@@ -515,29 +509,14 @@ def _hidden_tracked_changes(root: Path) -> list[str]:
 
 
 def _handle_scope_release(args: argparse.Namespace) -> int:
-    """Delete the active scope: from a releasable lane, or with a verified human approval
-    for the scope's request, and only on a clean tracked tree."""
+    """Delete the active scope, only on a clean tracked tree. A tampered or unreadable one stays."""
     root = repo_root(args.repo)
     scope = read_active_scope(root)
-    approval: dict[str, str] | None = None
     if scope is not None:
-        lane = scope.get("lane")
-        if lane not in RELEASABLE_LANES:
-            if args.approval is None and scope.get("tampered"):
-                raise _tamper_error(scope)
-            if args.approval is None:
-                raise LcbError(
-                    f"The active scope ({SCOPE_REL}, lane {lane!r}) stopped for a human; releasing it requires "
-                    "a human approval. Next: a human signs the approval_request from `scope show` "
-                    "(`git tag -s -m \"lcb-approve <id>\" <tag>`), then run `scope release --approval <tag>`.",
-                    EXIT_STOP_FOR_HUMAN,
-                    code="approval_required",
-                    details={"lane": lane, "scope_path": SCOPE_REL},
-                )
-            request_id = scope_request_id(scope)
-            if not request_id and scope.get("tampered"):
-                raise _tamper_error(scope)
-            approval = verify_approval(root, read_policy_at(root, policy_ref(scope)), args.approval, request_id)
+        if scope.get("tampered"):  # before the lane: the copy of a tampered scope keeps the recorded one
+            raise _tamper_error(scope)
+        if scope.get("lane") not in SCOPE_LANES:
+            raise unusable_scope(scope.get("lane"))
         dirty = sorted(set(_dirty_status_paths(root, untracked=False)) | set(_hidden_tracked_changes(root)))
         if dirty:
             raise LcbError(
@@ -546,25 +525,19 @@ def _handle_scope_release(args: argparse.Namespace) -> int:
                 code="release_requires_clean_tree",
                 details={"paths": sorted(dirty)[:50], "count": len(dirty)},
             )
-    removed: list[str] = []
     if (root / ".lcb").is_symlink():
-        if approval is None:
-            raise LcbError(".lcb is a symlink; refusing to delete through it", EXIT_POLICY_FAIL, code="invalid_path")
-        (root / ".lcb").unlink()  # an approved release of a tampered scope removes the link itself
-        removed.append(".lcb")
-    else:
-        for rel in (SCOPE_REL, ".lcb/verify_receipt.json"):  # older versions left a receipt
-            path = root / rel  # unresolved on purpose: unlink a symlink itself, never its target
-            if rel == SCOPE_REL and scope is None and not path.is_symlink():
-                continue  # A host placeholder belongs to the running sandbox.
-            if path.is_symlink() or path.is_file():
-                path.unlink()
-                removed.append(rel)
-    # Last: if anything above fails, the record still stops the scope instead of lifting it.
+        raise LcbError(".lcb is a symlink; refusing to delete through it", EXIT_POLICY_FAIL, code="invalid_path")
+    removed: list[str] = []
+    for rel in (SCOPE_REL, ".lcb/verify_receipt.json"):  # older versions left a receipt
+        path = root / rel  # unresolved on purpose: unlink a symlink itself, never its target
+        if rel == SCOPE_REL and scope is None and not path.is_symlink():
+            continue  # A host placeholder belongs to the running sandbox.
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+            removed.append(rel)
+    # Last: if anything above fails, the record still locks the scope instead of lifting it.
     clear_scope_record(root)
     result: dict[str, Any] = {"ok": True, "released": scope is not None, "removed": removed}
-    if approval is not None:
-        result["approval"] = approval
     json_emit(result, pretty=bool(getattr(args, "pretty", False)))
     return EXIT_OK
 
@@ -631,18 +604,10 @@ def _evaluate_guard(
         violations.append(
             {
                 "code": "scope_state_tampered",
-                "message": f"LCB scope state was removed or replaced ({scope['tampered']}); the scope stopped "
-                "for a human and blocks all edits",
+                "message": f"LCB scope state was removed or replaced ({scope['tampered']}); the scope "
+                "blocks all edits",
                 "path": SCOPE_REL,
-                "next": name_lcb_commands(tamper_next_step(scope)),
-            }
-        )
-    elif scope.get("lane") == "stop_for_human":
-        violations.append(
-            {
-                "code": "stop_for_human",
-                "message": "Scope lane is stop_for_human; all edits are blocked until human review.",
-                "path": None,
+                "next": name_lcb_commands(TAMPER_NEXT),
             }
         )
 
@@ -888,14 +853,8 @@ def _check_proposed_write(
         return _with_next(f"Direct modification of internal LCB state path '{rel}' is blocked", _NEXT_LCB_STATE)
 
     protected = protected_write_reason(rel, policy, root)
-    if protected is not None and not _approved_protected_write(root, scope, policy, rel):
-        if is_policy_path(rel):
-            return _with_next(protected, f"leave it unchanged and {_record_hint(scope)}.")
-        return _with_next(
-            protected,
-            f"leave it unchanged and {_record_hint(scope)}; only a human-approved scope may change it "
-            "(`lcb.py triage --dry-run` shows the approval_request a human signs).",
-        )
+    if protected is not None:
+        return _with_next(protected, f"leave it unchanged and {_record_hint(scope)}; a human makes this change.")
     quirks_owns_refusal = scope is not None and _normalize_rel(rel) == QUIRKS_REL
     if (scope is not None or policy is not None) and content_write and not quirks_owns_refusal:
         # Another hard link to this inode can be a protected file outside the write's own path, and a
@@ -907,8 +866,8 @@ def _check_proposed_write(
     if scope is None:
         return None
 
-    if scope.get("lane") == "stop_for_human":
-        return _stop_lane_denial(scope, "all file modifications")
+    if scope.get("tampered"):
+        return _tamper_denial(scope, "all file modifications")
 
     locked_test_paths = [str(p) for p in scope["locked_test_paths"]]
     reverse = entry_rel is not None or any(ch in rel for ch in ("*", "?", "["))
@@ -943,23 +902,6 @@ def _check_proposed_write(
         )
 
     return None
-
-
-def _approved_protected_write(
-    root: Path, scope: dict[str, Any] | None, policy: dict[str, Any] | None, rel: str
-) -> bool:
-    """True when `rel` is exactly one of the scope's approved targets and the approval tag verifies now.
-
-    Never true for the policy file. The tag is re-verified on every call, so deleting or moving it
-    revokes the permission.
-    """
-    norm = _normalize_rel(rel)
-    record = scope.get("approval") if scope is not None else None
-    if not isinstance(record, dict) or not isinstance(record.get("targets"), list) or is_policy_path(norm):
-        return False
-    if norm not in {_normalize_rel(str(t)) for t in record["targets"]}:
-        return False
-    return norm in approved_targets(root, scope, policy)
 
 
 def _hook_project_dir(args: argparse.Namespace, mode: str) -> str | None:
@@ -1304,13 +1246,10 @@ def _pretool_decision(args: argparse.Namespace) -> dict[str, Any]:
     return deny(denial) if denial is not None else allow()
 
 
-_HUMAN_ONLY_CODES = frozenset({"stop_for_human", "scope_state_tampered"})
-
-
-def _only_a_human_can_help(violations: list[dict[str, Any]]) -> bool:
-    """A human-only stop: the first block already said to ask a human, and the agent can clear nothing else."""
+def _only_tampered(violations: list[dict[str, Any]]) -> bool:
+    """The first block already said to ask a human, and the agent can clear nothing else."""
     codes = {v.get("code") for v in violations}
-    return bool(codes & _HUMAN_ONLY_CODES) and codes <= _HUMAN_ONLY_CODES
+    return codes == {"scope_state_tampered"}
 
 
 _STOP_BLOCK = "stop_block.json"  # in <git-dir>/lcb/, never created by lcb (without scope.json it reads as tampered)
@@ -1418,7 +1357,7 @@ def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
         )
         return EXIT_OK
 
-    if code == EXIT_OK or (repeat_stop and _only_a_human_can_help(report["violations"])):
+    if code == EXIT_OK or (repeat_stop and _only_tampered(report["violations"])):
         json_emit({}, pretty=pretty)
         return EXIT_OK
 
@@ -1873,13 +1812,7 @@ def register_subparsers(subparsers: Any) -> None:
 
     scope_release = scope_sub.add_parser(
         "release",
-        help="Delete .lcb/scope.json (clean tracked tree; not in stop_for_human)",
-    )
-    scope_release.add_argument(
-        "--approval",
-        default=None,
-        metavar="TAG",
-        help="Signed annotated tag `lcb-approve <id>` from a policy approver (required in stop_for_human)",
+        help="Delete .lcb/scope.json (clean tracked tree; not a tampered scope)",
     )
     scope_release.set_defaults(func=_handle_scope_release)
 

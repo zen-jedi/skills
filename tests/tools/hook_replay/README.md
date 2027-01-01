@@ -34,7 +34,7 @@ runs through `hook-pretool`, `hook-zcode-pretool` and `hook-opencode-pretool` in
 |---|---|---|
 | `policy` | policy committed, no scope | repo root |
 | `plan` | `triage --targets src/app.py --allowed-paths src/** tests/**` | repo root, `src/`, and OpenCode `workdir: src` |
-| `stop` | the same triage with `--targets migrations/001.sql` (`stop_for_human`) | repo root |
+| `stop` | the same triage with `--targets migrations/001.sql`, a file the policy protects | repo root |
 
 The baseline copy runs triage, and both copies replay against the same repos, so paths in reasons match.
 

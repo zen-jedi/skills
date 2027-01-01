@@ -37,7 +37,7 @@ from .positional_params import (
     shell_arguments,
 )
 from .scope_paths import _glob_to_regex, _normalize_rel
-from .scope_record import tamper_next_step
+from .scope_record import TAMPER_NEXT
 from .shell_commands import (
     _FILE_WRAPPERS,
     _FIND_EXEC_ACTIONS,
@@ -93,11 +93,6 @@ _INLINE_LCB_WRITE_RE = re.compile(
 _NEXT_LCB_STATE = (
     "change LCB state only through lcb.py (`triage`, `scope lock-tests`, `scope release`)."
 )
-_NEXT_STOP = (
-    "stop editing and ask a human to review the stop: they sign the approval_request from "
-    "`lcb.py scope show` (`git tag -s -m \"lcb-approve <id>\" <tag>`), then run "
-    "`lcb.py triage --approval <tag>`, or `lcb.py scope release --approval <tag>`."
-)
 _NEXT_NO_BYPASS = "run the git command without the bypass and fix what the git hooks report."
 
 
@@ -126,9 +121,9 @@ def _brace_expand(word: str, limit: int = shell_commands.BRACE_LIMIT) -> list[st
 
 
 def _record_hint(scope: dict[str, Any] | None) -> str:
-    """Where the agent writes down work it may not do: QUIRKS.md, except when the scope stopped for a human."""
-    if scope is not None and scope.get("lane") == "stop_for_human":
-        return "report it to a human; the scope stopped for human review"
+    """Where the agent writes down work it may not do: QUIRKS.md, except when no write is left."""
+    if scope is not None and scope.get("tampered"):
+        return "report it to a human"
     return "record it in QUIRKS.md"
 
 
@@ -371,8 +366,7 @@ def _git_config_file_denial(
         if candidates is None:
             return _with_next("Blocked oversized git config file pattern", _NEXT_EDIT_TOOLS)
         for candidate in candidates:
-            # A scope may carry a verified approval for a protected destination.
-            # Ordinary config files remain subject to the existing Git key checks.
+            # The policy alone first. Ordinary config files remain subject to the existing Git key checks.
             denial = check_write(root, cwd, None, candidate, allow_outside_tmp=True,
                                  policy=policy, content_write=content)
             if denial and scope is not None:
@@ -1684,7 +1678,7 @@ def _pipefail_reader(rest: list[str], scope: dict[str, Any] | None) -> bool:
         case ["-eo" | "-euo" | "-euxo", "pipefail", "-c", script]:
             single = False
         case ["-eou", "pipefail", "-c", script] | ["-oo", "pipefail", "errexit", "-c", script]:
-            if scope is not None and (scope.get("tampered") or scope.get("lane") not in ("direct", "plan", "wave")):
+            if scope is not None and scope.get("tampered"):
                 return False
             single = True
         case _:
@@ -2327,14 +2321,10 @@ def _shell_stdin_arguments(tokens: list[str], *, enrolled: bool) -> list[str] | 
     raise shell.ShellSyntaxError("unbounded input wrapper")
 
 
-def _stop_lane_denial(scope: dict[str, Any], what: str) -> str:
-    if scope.get("tampered"):
-        return _with_next(
-            f"LCB scope state was removed or replaced ({scope['tampered']}); the scope stopped for a human and "
-            f"{what} are blocked",
-            tamper_next_step(scope),
-        )
-    return _with_next(f"LCB scope lane is stop_for_human; {what} are blocked", _NEXT_STOP)
+def _tamper_denial(scope: dict[str, Any], what: str) -> str:
+    return _with_next(
+        f"LCB scope state was removed or replaced ({scope['tampered']}); {what} are blocked", TAMPER_NEXT
+    )
 
 
 def _locations(parsed: shell.Program, base: Path, work: _Budget) -> Iterator[tuple[shell.Command, _Directories]]:
@@ -2802,7 +2792,7 @@ def _walk_program(
             inner_cwd = cur_cwd
             if (
                 cmd == "env" and inner_argv and scope is not None and not scope.get("tampered")
-                and scope.get("lane") in ("direct", "plan", "wave") and not cwd_uncertain
+                and not cwd_uncertain
                 and len(raw_tokens) == len(tokens) and _direct_literals(parsed, seg, _depth)
                 and _single_static_command(parsed)
             ):
@@ -3084,8 +3074,8 @@ def _walk_program(
                     "Blocked mutating command after dynamic cd/pushd/popd: cannot prove allowed_paths",
                     _NEXT_LITERAL_CD,
                 )
-            if scope.get("lane") == "stop_for_human" and is_mutating:
-                return _stop_lane_denial(scope, "mutating shell commands")
+            if scope.get("tampered") and is_mutating:
+                return _tamper_denial(scope, "mutating shell commands")
 
         for raw_target, content_write in write_targets:
             for target in _brace_expand(raw_target):
@@ -3119,9 +3109,9 @@ def _walk_program(
                 if denial:
                     return denial
 
-        if scope is not None and scope.get("lane") == "stop_for_human" and cmd in _ARCHIVE_EXTRACTORS:
+        if scope is not None and scope.get("tampered") and cmd in _ARCHIVE_EXTRACTORS:
             if _work_budget.word_denial is None and not _archive_lists_only(cmd, rest):
-                _work_budget.word_denial = _stop_lane_denial(scope, "mutating shell commands")
+                _work_budget.word_denial = _tamper_denial(scope, "mutating shell commands")
 
     if enrolled and _depth == 0 and len(_work_budget) > _CWD_OVERFLOW:
         return _with_next(

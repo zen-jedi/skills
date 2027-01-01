@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from conftest import SCRIPTS_DIR, git_run, init_git_repo
-from lib.git_ops import EXIT_OK, EXIT_STOP_FOR_HUMAN, LcbError, read_regular_file, write_state_file
+from lib.git_ops import EXIT_OK, LcbError, read_regular_file, write_state_file
 from lib.triage import scope_state
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
@@ -204,41 +204,67 @@ TAMPERS = {
 
 
 @pytest.mark.parametrize("name", list(TAMPERS))
-def test_tampered_state_stops_for_a_human(tmp_path: Path, run_lcb: Runner, name: str) -> None:
+def test_tampered_state_is_locked(tmp_path: Path, run_lcb: Runner, name: str) -> None:
     repo = _repo(tmp_path)
     _triage(run_lcb, repo, "--allowed-paths", "**")
     assert _write(run_lcb, repo, "src/app.py") == "allow"
     TAMPERS[name](repo)
 
     state = scope_state(repo)
-    assert state.tampered and state.scope is not None and state.scope["lane"] == "stop_for_human", state
+    assert state.tampered and state.scope is not None, state
     assert state.scope["allowed_paths"] == []
     assert _write(run_lcb, repo, "src/app.py") == "deny"
+    assert _write(run_lcb, repo, "QUIRKS.md") == "deny"
+    for command in ("rm src/app.py", "echo x > src/app.py", "tar -xf a.tar -C src", "pip install x; touch src/z"):
+        decision, reason = _bash(run_lcb, repo, command)
+        assert decision == "deny" and "Next:" in reason, (command, reason)
+    for command in ("cat src/app.py", "git status", "grep -r x src 2>/dev/null"):
+        assert _bash(run_lcb, repo, command)[0] == "allow", command
 
     (repo / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
     _rc, stop = _lcb(run_lcb, repo, "guard", "--mode", "hook-stop", stdin=json.dumps({"cwd": str(repo)}))
-    assert stop["decision"] == "continue" and "scope release --approval" in stop["reason"], stop
+    assert stop["decision"] == "continue" and "scope_state_tampered" in stop["reason"], stop
+    assert ".lcb/ by hand" in stop["reason"], stop
     git_run(repo, "checkout", "--", "src/app.py")
+    for mode in ("cli", "pre-commit", "pre-push", "ci"):
+        rc, out = _lcb(run_lcb, repo, "guard", "--mode", mode)
+        assert rc != EXIT_OK and "scope_state_tampered" in {v["code"] for v in out["violations"]}, (mode, out)
 
-    for args in (("triage", "--targets", "src/app.py", "--verification-cmd", "pytest"),
-                 ("scope", "lock-tests", "--ref", "HEAD"), ("scope", "release")):  # fmt: skip
+    for args, want in ((("triage", "--targets", "src/app.py", "--verification-cmd", "pytest"), (3, "scope_locked")),
+                       (("scope", "release"), (4, "scope_state_tampered"))):
         rc, out = _lcb(run_lcb, repo, *args)
-        assert rc != EXIT_OK, (args, out)
+        assert (rc, out.get("code")) == want, (args, out)
+        assert "remove <git-dir>/lcb/ and .lcb/ by hand" in out["error"], (args, out)
+    rc, out = _lcb(run_lcb, repo, "scope", "lock-tests", "--ref", "HEAD")  # a symlink is refused as a path first
+    assert rc != EXIT_OK and out["code"] in ("scope_state_tampered", "invalid_path", "path_escapes_repo"), out
     assert scope_state(repo).tampered, "a refused lcb call must not launder the tampered state"
 
 
-def test_release_without_approval_names_the_recorded_request(tmp_path: Path, run_lcb: Runner) -> None:
+def test_the_way_out_of_a_tampered_scope_is_by_hand(tmp_path: Path, run_lcb: Runner) -> None:
     repo = _repo(tmp_path)
-    rc, triaged = _lcb(run_lcb, repo, "triage", "--targets", "migrations/001.sql", "--verification-cmd", "pytest")
-    assert rc == EXIT_STOP_FOR_HUMAN, triaged
-    shutil.rmtree(repo / ".lcb")
-    rc, out = _lcb(run_lcb, repo, "scope", "release")
-    assert rc == EXIT_STOP_FOR_HUMAN and out["code"] == "scope_state_tampered", out
+    _triage(run_lcb, repo)
+    (repo / SCOPE).unlink()
     rc, shown = _lcb(run_lcb, repo, "scope", "show")
-    tampered_id = shown["approval_request"]["id"]
-    assert rc == EXIT_OK and tampered_id in out["error"] and "scope release --approval" in out["error"], out
-    # The recorded request plus the tampered marker: a tag signed for the original stop cannot release it.
-    assert tampered_id != triaged["approval_request"]["id"], shown
+    assert rc == EXIT_OK and shown["tampered"] and "by hand" in shown["next"], shown
+    shutil.rmtree(_record(repo))
+    shutil.rmtree(repo / ".lcb")
+    _triage(run_lcb, repo)
+    assert _write(run_lcb, repo, "src/app.py") == "allow"
+
+
+@pytest.mark.parametrize("lane", ["direct", "plan", "wave", "stop_for_human", None])
+def test_no_recorded_lane_hides_the_tampering(tmp_path: Path, run_lcb: Runner, lane: str | None) -> None:
+    """The copy keeps the recorded lane, so every check must look at `tampered` before the lane."""
+    repo = _repo(tmp_path)
+    _triage(run_lcb, repo)
+    record = _record(repo) / "scope.json"
+    record.write_text(json.dumps({**json.loads(record.read_text(encoding="utf-8")), "lane": lane}), encoding="utf-8")
+    before = (record.read_bytes(), (repo / SCOPE).read_bytes())
+    assert _write(run_lcb, repo, "src/app.py") == "deny"
+    for args in (("triage", "--targets", "src/app.py", "--verification-cmd", "pytest"), ("scope", "release")):
+        rc, out = _lcb(run_lcb, repo, *args)
+        assert rc != EXIT_OK and out["code"] in ("scope_locked", "scope_state_tampered"), (args, out)
+    assert (record.read_bytes(), (repo / SCOPE).read_bytes()) == before
 
 
 # --- shell commands that would reach the state -----------------------------------------------------

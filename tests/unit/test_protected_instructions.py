@@ -19,7 +19,7 @@ def test_ci_signs_exact_change_and_never_unlocks_local_hook(tmp_path, path):
     policy = _policy([_signer(key)], ci_commands=[command], protected_paths=paths)
     repo, base = _repo(tmp_path, policy, {**dict.fromkeys(paths, "original\n"), "test_ok.py": "def test_ok(): pass\n"})
     rc, triage = lcb(repo, "triage", "--targets", path, "--verification-cmd", PYTEST_CMD)
-    assert rc == 0 and triage["lane"] == "direct" and "approval_request" not in triage
+    assert rc == 0 and triage["lane"] == "direct"
     assert write_hook(repo, path)[0] == "deny"
     _write(repo, path, "maintainer change\n")
     _commit(repo)

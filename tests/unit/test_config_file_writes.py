@@ -94,14 +94,11 @@ def test_scope_only_key_checks_still_own_configuration_without_policy(repo):
     assert check(repo, "git config --file src/user.cfg include.path value", SCOPE, None) is not None
 
 
-def test_only_the_approved_destination_can_be_written(repo, monkeypatch):
+def test_an_old_approval_in_the_scope_opens_no_protected_destination(repo):
     target = "migrations/001.sql"
-    scope = {**SCOPE, "approval": {"targets": [target]}}
-    monkeypatch.setattr(guard, "approved_targets", lambda *_: {target})
-    assert check(repo, f"git config --file {target} key.name value", scope) is None
-    assert check(repo, "git config --file migrations/other.sql key.name value", scope) is not None
-    monkeypatch.setattr(guard, "approved_targets", lambda *_: set())
-    assert check(repo, f"git config --file {target} key.name value", scope) is not None
+    scope = {**SCOPE, "allowed_paths": ["**"], "targets": [target], "approval": {"tag": "t", "targets": [target]}}
+    reason = check(repo, f"git config --file {target} key.name value", scope)
+    assert reason and "a human makes this change" in reason
 
 
 def test_editor_and_lockfile_replacement_have_different_inode_effects(repo):

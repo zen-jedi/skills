@@ -107,11 +107,8 @@ def triage_summary(report, full_json):
         },
         "targets": _preview(report["targets"]),
         "warnings": _preview(report["warnings"]),
-        "next_steps": _preview(report["next_steps"], limit=5 if "approval_request" in report else 1),
-        "approved": "approval" in report,
+        "next_steps": _preview(report["next_steps"], limit=1),
     }
-    if "approval_request" in report:
-        summary["approval_request"] = report["approval_request"]
     return summary
 
 

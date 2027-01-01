@@ -236,12 +236,13 @@ def _lcb_mentions_are_exact(text: str, repo: Path) -> None:
 
 def test_cli_errors_and_stop_hints_name_lcb_exactly(tmp_path: Path, run_lcb: Runner) -> None:
     repo = _repo(tmp_path)
-    _rc, out = _lcb(run_lcb, repo, "triage", "--targets", "migrations/001.sql", "--verification-cmd", "pytest")
-    assert out.get("lane") == "stop_for_human", out
+    rc, _out = _lcb(run_lcb, repo, "triage", "--targets", "src/app.py", "--verification-cmd", "pytest")
+    assert rc == 0
+    (repo / ".lcb" / "scope.json").unlink()
     _rc, out = _lcb(run_lcb, repo, "scope", "release")
-    assert out.get("code") == "approval_required", out
+    assert out.get("code") == "scope_state_tampered", out
     exact = sandbox.lcb_prefix(repo.resolve())
-    assert f"`{exact} scope release --approval <tag>`" in out["error"]
+    assert f"`{exact} triage`" in out["error"]
     _lcb_mentions_are_exact(out["error"], repo)
 
     stop = run_lcb("--repo", str(repo), "guard", "--mode", "hook-claude-stop", stdin=json.dumps({"cwd": str(repo)}))
@@ -292,7 +293,7 @@ def _git(repo: Path, *args: str) -> str:
 def test_replace_refs_cannot_hide_the_policy(tmp_path: Path, run_lcb: Runner) -> None:
     repo = _repo(tmp_path)
     rc, out = _lcb(run_lcb, repo, "triage", "--targets", "migrations/001.sql", "--verification-cmd", "pytest")
-    assert out.get("lane") == "stop_for_human", out
+    assert rc == 0, out
     profile = _lcb(run_lcb, repo, "sandbox-profile", "--harness", "claude")[1]["settings"]
     head = _git(repo, "rev-parse", "HEAD")
     entries = [e for e in _git(repo, "ls-tree", "HEAD").splitlines() if not e.endswith("\t.lcb-policy.json")]
@@ -303,7 +304,7 @@ def test_replace_refs_cannot_hide_the_policy(tmp_path: Path, run_lcb: Runner) ->
 
     rc, out = _lcb(run_lcb, repo, "triage", "--targets", "src/app.py", "--verification-cmd", "pytest",
                    "--allowed-paths", "**")
-    assert out.get("code") == "scope_locked", out
+    assert out.get("code") == "scope_widening_blocked", out
     assert (repo / ".git" / "lcb" / "scope.json").is_file()
     rc, out = _lcb(run_lcb, repo, "sandbox-profile", "--harness", "claude")
     assert rc == 0 and out["settings"] == profile, out
@@ -651,15 +652,16 @@ def test_hints_from_an_install_path_with_spaces_are_shell_quoted(tmp_path: Path,
     copy = tmp_path / "space pkg" / "my scripts"
     shutil.copytree(SCRIPTS_DIR, copy)
     repo = _repo(tmp_path)
-    _rc, out = _lcb(run_lcb, repo, "triage", "--targets", "migrations/001.sql", "--verification-cmd", "pytest")
-    assert out.get("lane") == "stop_for_human", out
+    rc, _out = _lcb(run_lcb, repo, "triage", "--targets", "src/app.py", "--verification-cmd", "pytest")
+    assert rc == 0
+    (repo / ".lcb" / "scope.json").unlink()
     res = subprocess.run(
         [sys.executable, str(copy / "lcb.py"), "--repo", str(repo), "scope", "release"],
         capture_output=True, text=True, check=False,
         env={**os.environ, "HOME": str(tmp_path / "home"), "GIT_CONFIG_NOSYSTEM": "1"},
     )
     out = json.loads(res.stdout)
-    assert out["code"] == "approval_required", out
+    assert out["code"] == "scope_state_tampered", out
     body = re.findall(r"`([^`]*)`", out["error"])[0]
     assert shlex.split(body)[:2] == ["python3", str(copy / "lcb.py")], out["error"]
     assert str(copy / "lcb.py") in body and "'" in body, out["error"]

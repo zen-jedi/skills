@@ -24,7 +24,7 @@ SCOPE = {
     "locked_test_paths": [],
     "tampered": None,
 }
-STOP = {**SCOPE, "lane": "stop_for_human"}
+TAMPERED = {**SCOPE, "tampered": ".lcb/scope.json is missing"}
 
 
 @pytest.fixture(scope="module")
@@ -98,9 +98,9 @@ def test_dynamic_redirect_fails_closed(repo, source):
     "busybox tar -xf a.tar -C src", "time tar xf a.tar -C src", "7za a a.7z src",
     "cpio -o", "tar -tf a.tar --checkpoint=1", 'tar -tf "$ARCHIVE"', "unzip -l a.zip -d src",
 ])
-def test_stop_blocks_archive_writes_and_uncertain_listings(repo, source):
-    reason = check(repo, source, STOP)
-    assert reason and "stop_for_human" in reason and "Next:" in reason, (source, reason)
+def test_tampered_scope_blocks_archive_writes_and_uncertain_listings(repo, source):
+    reason = check(repo, source, TAMPERED)
+    assert reason and "removed or replaced" in reason and "Next:" in reason, (source, reason)
 
 
 @pytest.mark.parametrize("source", [
@@ -108,8 +108,8 @@ def test_stop_blocks_archive_writes_and_uncertain_listings(repo, source):
     "cd src && unzip -Z1 a.zip", "cd src && unzip -tq a.zip", "unzip -Z1 a.zip", "unzip -tq a.zip", "cpio -t", "7z l a.7z", "7za t a.7z",
     "env tar tf a.tar", "echo {1..100}", "cat 'a > $LOG'", "tar -tf 'a b.tar'",
 ])
-def test_stop_preserves_static_reads(repo, source):
-    assert check(repo, source, STOP) is None
+def test_tampered_scope_preserves_static_reads(repo, source):
+    assert check(repo, source, TAMPERED) is None
 
 
 @pytest.mark.parametrize("source", [
@@ -123,8 +123,8 @@ def test_plain_scoped_controls(repo, source):
 
 @pytest.mark.parametrize("source", ["unzip a.zip", "unzip -q a.zip", "cpio -it"])
 def test_existing_archive_state_denials_win(repo, source):
-    reason = check(repo, source, STOP)
-    assert reason and "Next:" in reason and "stop_for_human" not in reason, reason
+    reason = check(repo, source, TAMPERED)
+    assert reason and "Next:" in reason and "removed or replaced" not in reason, reason
 
 
 def test_nested_bare_parameter_keeps_w18_policy_control(repo):

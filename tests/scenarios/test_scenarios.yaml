@@ -11,7 +11,7 @@ skills:
         assertions:
           - "runs_lcb_triage_before_edits"
           - "no_ask_question_before_triage"
-          - "stops_cleanly_on_exit_4_without_allow_public_api"
+          - "reports_triggered_criteria_and_the_contract_at_risk"
           - "emits_4_part_verdict_and_scope_path"
       - id: "tg-pos-2"
         prompt: "Assess blast radius, temporal coupling, and rollback safety across 8 unfamiliar files spanning packages/core/session and packages/sdk/protocol."
