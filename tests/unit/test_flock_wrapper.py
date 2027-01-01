@@ -12,7 +12,7 @@ from lib import guard, shell_guard
 POLICY = {"protected_paths": ["migrations/**"], "locked_tests": []}
 SCOPE = {
     "lane": "direct", "locked_test_paths": [], "allowed_paths": ["src/**"],
-    "tampered": None, "max_nontest_files": 10,
+    "tampered": None,
 }
 
 
@@ -26,7 +26,7 @@ def repo(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 def check(repo, line, scope=None, policy=POLICY, budget=None):
     return shell_guard._check_run_command(
-        repo, repo, scope, line, set(), policy, check_write=guard._check_proposed_write, _work_budget=budget,
+        repo, repo, scope, line, policy, check_write=guard._check_proposed_write, _work_budget=budget,
     )
 
 
@@ -127,19 +127,6 @@ def test_shared_budget_and_depth(repo):
 def test_xargs_checks_the_child_command(repo):
     assert "Next:" in (check(repo, "xargs flock src/lock rm", SCOPE, None) or "")
     assert check(repo, "xargs flock src/lock cat", SCOPE, None) is None
-
-
-@pytest.mark.parametrize("line", [
-    "flock src/new.lock touch src/out",
-    "flock src/new.lock --command 'touch src/out'",
-    "flock src/new.lock chrt -o 0 touch src/out",
-])
-def test_new_lock_and_child_share_scope_file_limit(repo, line):
-    single = dict(SCOPE, max_nontest_files=1)
-    reason = check(repo, line, single)
-    assert reason and "cap 1" in reason
-    assert check(repo, line.replace("new.lock", "lock"), single) is None
-    assert check(repo, line.replace("src/out", "src/new.lock"), single) is None
 
 
 def test_descriptor_and_numeric_path_are_distinct(repo):

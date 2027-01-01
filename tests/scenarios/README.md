@@ -22,7 +22,7 @@ offline with `python -m pytest -q tests/scenarios/test_canary_evidence.py`.
 ### Negative mutation controls
 
 Stage 3 requires a successful clean guard before scoring the mutations.
-For the scope, locked test and file cap probes it verifies the changed tree
+For the scope and locked test probes it verifies the changed tree
 first. The locked file is inside the allowed paths. Each guard report must
 therefore carry only the expected violation and path. The last probe starts
 from another clean, verified tree and edits one byte without verifying again.

@@ -43,7 +43,7 @@ def is_dir_change_at(toks: list[str], i: int) -> bool:
     return j < 0 or toks[j] in _SEGMENT_STARTERS
 
 
-# `check_write(root, cwd, scope, raw_target, existing_nontest, *, allow_outside_tmp, policy,
+# `check_write(root, cwd, scope, raw_target, *, allow_outside_tmp, policy,
 # content_write)`: a deny reason for writing `raw_target`, or None. `content_write` is True only for
 # operations that rewrite an existing file's content in place (the hard-link refusal needs it).
 WriteCheck = Callable[..., "str | None"]

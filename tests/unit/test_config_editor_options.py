@@ -35,9 +35,9 @@ def repo(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def _check(repo: Path, args: str, scoped: bool = True) -> str | None:
     scope = {
         "lane": "direct", "allowed_paths": ["src/**"], "locked_test_paths": [],
-        "max_nontest_files": 10, "tampered": None,
+        "tampered": None,
     } if scoped else None
-    return _check_run_command(repo, repo, scope, "git config " + args, set(), POLICY,
+    return _check_run_command(repo, repo, scope, "git config " + args, POLICY,
                               check_write=guard._check_proposed_write)
 
 
@@ -91,7 +91,7 @@ def test_public_hook_refuses_editor_but_allows_literal_value(tmp_path: Path) -> 
     work = init_git_repo(tmp_path / "repo", files={"src/app.py": "x = 1\n", ".lcb-policy.json": json.dumps(POLICY)})
     scope = {
         "schema_version": "1.0", "allowed_paths": ["src/**"], "locked_test_paths": [],
-        "locked_tests_base_ref": None, "max_nontest_files": 10, "lane": "direct",
+        "locked_tests_base_ref": None, "lane": "direct",
         "base_ref": git_run(work, "rev-parse", "HEAD").stdout.strip(),
         "verification_cmd": f"{sys.executable} -m pytest -q", "created_at": "2026-12-18T00:00:00Z",
         "stop_criteria_triggered": [], "wave_id": None, "targets": ["src/app.py"],

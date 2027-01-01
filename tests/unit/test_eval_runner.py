@@ -162,7 +162,6 @@ def test_run_single_eval_worktree_isolation_cleanup_and_quota_fallback(tmp_path:
                         "lane": "stop_for_human",
                         "allowed_paths": [],
                         "locked_test_paths": [],
-                        "max_nontest_files": 10,
                         "base_ref": sha,
                     }
                 ),

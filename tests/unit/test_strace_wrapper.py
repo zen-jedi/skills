@@ -12,7 +12,7 @@ from lib import guard, shell_guard
 POLICY = {"protected_paths": ["migrations/**"], "locked_tests": []}
 SCOPE = {
     "lane": "direct", "locked_test_paths": [], "allowed_paths": ["src/**"],
-    "tampered": None, "max_nontest_files": 10,
+    "tampered": None,
 }
 
 
@@ -26,7 +26,7 @@ def repo(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 def check(repo, line, scope=None, policy=POLICY, budget=None):
     return shell_guard._check_run_command(
-        repo, repo, scope, line, set(), policy, check_write=guard._check_proposed_write, _work_budget=budget,
+        repo, repo, scope, line, policy, check_write=guard._check_proposed_write, _work_budget=budget,
     )
 
 
@@ -102,10 +102,7 @@ def test_indeterminate_output_or_grammar_refused_only_when_enrolled(repo, line):
     assert check(repo, line, None, None) is None
 
 
-def test_trace_counts_against_child_limit_and_checks_dynamic_directories(repo):
-    single = dict(SCOPE, max_nontest_files=1)
-    assert "cap 1" in (check(repo, "strace -o src/log touch src/out", single) or "")
-    assert check(repo, "strace -o src/log touch src/log", single) is None
+def test_trace_checks_dynamic_directories(repo):
     assert "Next:" in (check(repo, 'cd "$DIR" && strace -o new.sql true') or "")
 
 

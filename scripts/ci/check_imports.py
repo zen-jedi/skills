@@ -11,10 +11,9 @@ from pathlib import Path
 # Restrict foundational components, not every coordinator. A new edge merits review.
 ALLOWED = {
     **dict.fromkeys(("errors", "ts_lexer", "host_hooks", "pack_validate", "c_source",
-                     "schema_check", "shell_tokens"), frozenset()),
+                     "schema_check", "shell_tokens", "find_args"), frozenset()),
     "ground_links": {"ts_lexer"},
     "assumptions": {"git_ops"},
-    "find_args": {"shell_tokens"},
     "interpreter_check": {"git_ops"},
     "junit": {"git_ops", "shell_commands"},
     "project_spec": {"approval", "git_ops", "policy", "sandbox", "schema_check"},

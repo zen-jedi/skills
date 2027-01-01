@@ -22,7 +22,6 @@ SCOPE = {
     "lane": "direct",
     "allowed_paths": ["src/**"],
     "locked_test_paths": [],
-    "max_nontest_files": 10,
     "tampered": None,
 }
 STOP = {**SCOPE, "lane": "stop_for_human"}
@@ -41,7 +40,7 @@ def repo(tmp_path_factory) -> Path:
 
 def check(repo, source, scope=None, budget=None):
     return shell_guard._check_run_command(
-        repo, repo, scope, source, set(), POLICY, check_write=guard._check_proposed_write, _work_budget=budget,
+        repo, repo, scope, source, POLICY, check_write=guard._check_proposed_write, _work_budget=budget,
     )
 
 
@@ -151,11 +150,6 @@ def test_ranges_share_the_command_budget(repo):
     ):
         reason = check(repo, line, budget=[3])
         assert reason and "brace range" in reason and "Next:" in reason, reason
-
-
-def test_expansions_count_towards_scope_file_limit(repo):
-    assert check(repo, "touch src/f{1..10}.py", SCOPE) is None
-    assert check(repo, "touch src/f{1..11}.py", SCOPE) is not None
 
 
 def test_range_projection_never_retokenizes_text(repo, monkeypatch):

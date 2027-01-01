@@ -66,7 +66,7 @@ def test_assumptions_with_review_pin_and_other_ground_checks(tmp_path, run_lcb, 
 def test_triage_fixed_clock_preserves_exact_json_and_stop(tmp_path, temp_repo, clean_home, monkeypatch, capsys, stop):
     monkeypatch.setenv("HOME", str(clean_home))
     monkeypatch.setattr(triage, "_utc_now_iso", lambda: "2026-01-02T03:04:05Z")
-    args = ["--repo", str(temp_repo), "triage", "--targets", "src/app.py", "--dry-run", "--max-nontest-files", "11"]
+    args = ["--repo", str(temp_repo), "triage", "--targets", "src/app.py", "--dry-run"]
     if stop != "missing_oracle":
         args += ["--verification-cmd", "python -m pytest"]
     if stop == "pre_pmf":

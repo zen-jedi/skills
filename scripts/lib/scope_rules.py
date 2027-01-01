@@ -1,6 +1,6 @@
 """Rules an active scope imposes whether or not `.lcb-policy.json` is committed (P11.U1, owner decision D1).
 
-- `validate_scope`: the keys guard needs, typed, with `lane` in the schema enum and `max_nontest_files >= 0`.
+- `validate_scope`: the keys guard needs, typed, with `lane` in the schema enum.
 - `commands_match`: one matcher for a receipt's command and `scope.verification_cmd` (a `bash -c` / `sh -c`
   wrapper of the exact command matches).
 - `oracle_problem`: why a passing receipt does not count under the scope; without a `verification_cmd` the
@@ -36,7 +36,7 @@ from .scope_paths import SCOPE_REL, _glob_syntax_problem, _matches_glob, _normal
 from .scope_record import RELEASABLE_LANES, read_active_scope, tamper_next_step
 from .test_inventory import _module_disables_collection, _static_tests
 
-REQUIRED_SCOPE_KEYS = ("lane", "allowed_paths", "locked_test_paths", "max_nontest_files", "base_ref")
+REQUIRED_SCOPE_KEYS = ("lane", "allowed_paths", "locked_test_paths", "base_ref")
 SCOPE_LANES = ("direct", "plan", "wave", "stop_for_human")
 # A locked non-`.py` file is a test by its NAME alone (`locked_files`), in any language: `is_test_path(name)`
 # or one of these, matched case-sensitively. The CamelCase forms need `Test`/`Tests`/`Spec` right before a
@@ -105,11 +105,6 @@ def validate_scope(scope: dict[str, Any]) -> dict[str, Any]:
                     field=field,
                     pattern=str(pattern),
                 )
-    cap = scope["max_nontest_files"]
-    if not isinstance(cap, int) or isinstance(cap, bool):
-        raise _invalid("max_nontest_files must be an integer", field="max_nontest_files")
-    if cap < 0:
-        raise _invalid(f"max_nontest_files must be >= 0, not {cap}", field="max_nontest_files", value=cap)
     if scope["lane"] not in SCOPE_LANES:
         lane = scope["lane"]
         raise _invalid(f"lane must be one of {list(SCOPE_LANES)}, not {lane!r}", field="lane", value=lane)
@@ -408,15 +403,12 @@ def guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[st
         return None
     lane = scope.get("lane")
     allowed, locked = scope.get("allowed_paths"), scope.get("locked_test_paths")
-    cap, cmd = scope.get("max_nontest_files"), scope.get("verification_cmd")
+    cmd = scope.get("verification_cmd")
     well_formed = (
         isinstance(allowed, list)
         and all(isinstance(p, str) for p in allowed)
         and isinstance(locked, list)
         and all(isinstance(p, str) for p in locked)
-        and isinstance(cap, int)
-        and not isinstance(cap, bool)
-        and cap >= 0
         and (cmd is None or isinstance(cmd, str))
     )
     if approval_given and lane == "stop_for_human" and well_formed:

@@ -22,7 +22,7 @@ from typing import Any
 
 from . import find_args, shell_commands
 from . import shell_tokens as shell
-from .git_ops import LcbError, git_state_dir, is_test_path, run_git
+from .git_ops import LcbError, git_state_dir, run_git
 from .policy import (
     inline_write_regex,
     relative_target_may_hit,
@@ -343,7 +343,7 @@ def _git_config_file_write(args: list[str], assignments: list[str]) -> tuple[str
 
 def _git_config_file_denial(
     root: Path, cwd: Path, scope: dict[str, Any] | None, policy: dict[str, Any],
-    args: list[str], dirs: list[str], uncertain: bool, existing: set[str], check_write: WriteCheck, work: _Budget,
+    args: list[str], dirs: list[str], uncertain: bool, check_write: WriteCheck, work: _Budget,
     assignments: list[str],
 ) -> str | None:
     """Check command-local destinations without consulting the hook's own environment."""
@@ -373,10 +373,10 @@ def _git_config_file_denial(
         for candidate in candidates:
             # A scope may carry a verified approval for a protected destination.
             # Ordinary config files remain subject to the existing Git key checks.
-            denial = check_write(root, cwd, None, candidate, existing, allow_outside_tmp=True,
+            denial = check_write(root, cwd, None, candidate, allow_outside_tmp=True,
                                  policy=policy, content_write=content)
             if denial and scope is not None:
-                denial = check_write(root, cwd, scope, candidate, existing, allow_outside_tmp=True,
+                denial = check_write(root, cwd, scope, candidate, allow_outside_tmp=True,
                                      policy=policy, content_write=content)
             if denial:
                 return denial
@@ -1300,7 +1300,7 @@ _MAX_NEW_CHECK_WORK = 4096
 
 def _entry_denial(
     root: Path, cwd: Path, scope: dict[str, Any] | None, policy: dict[str, Any] | None, entry: Path,
-    prospective: set[str], check_write: WriteCheck, *, include_target: bool = False,
+    check_write: WriteCheck, *, include_target: bool = False,
 ) -> str | None:
     """Use the write gate for the entry and retain the normal target or traversal check."""
     if not entry.is_symlink():
@@ -1316,13 +1316,13 @@ def _entry_denial(
             f"Blocked removal of '{entry}': cannot resolve the link's parent",
             "use a readable path below the repository root.",
         )
-    denial = check_write(root, cwd, scope, str(own), prospective, policy=policy,
-                         content_write=False, count_nontest=False, entry_rel=rel)
+    denial = check_write(root, cwd, scope, str(own), policy=policy,
+                         content_write=False, entry_rel=rel)
     if denial or not include_target:
         return denial
     # The normal write list can contain just one side of a move into a directory.
-    return check_write(root, cwd, scope, str(own), prospective, policy=policy,
-                       allow_outside_tmp=True, content_write=False, count_nontest=False)
+    return check_write(root, cwd, scope, str(own), policy=policy,
+                       allow_outside_tmp=True, content_write=False)
 
 
 def _removal_operands(cmd: str, rest: list[str], cwd: Path) -> Iterator[tuple[str, Path | None]]:
@@ -1366,7 +1366,7 @@ def _removal_candidates(operands: list[str], cwd: Path, work: _Budget) -> dict[s
 
 def _removal_entry_denial(
     root: Path, cwd: Path, scope: dict[str, Any] | None, policy: dict[str, Any] | None, cmd: str, rest: list[str],
-    prospective: set[str], check_write: WriteCheck, work: _Budget,
+    check_write: WriteCheck, work: _Budget,
 ) -> str | None:
     for operand, directory in _removal_operands(cmd, rest, cwd):
         # The positional pass charges the bound words. A parameter token is
@@ -1382,7 +1382,7 @@ def _removal_entry_denial(
         if scoped_rm:
             # Preserve the literal bracket check beside the expanded glob view.
             if "[" in operand and _is_literal_existing_path(root, cwd, operand):
-                denial = check_write(root, cwd, scope, operand, prospective,
+                denial = check_write(root, cwd, scope, operand,
                                      allow_outside_tmp=True, policy=policy, content_write=False)
                 if denial:
                     return denial
@@ -1399,13 +1399,13 @@ def _removal_entry_denial(
             if directory is not None:
                 entries.append(directory / Path(candidate).name)
             for entry in entries:
-                denial = _entry_denial(root, cwd, scope, policy, entry, prospective, check_write, include_target=True)
+                denial = _entry_denial(root, cwd, scope, policy, entry, check_write, include_target=True)
                 if denial:
                     return denial
         # A literal entry can coexist with pattern matches. Keep the earlier
         # direct check even when a glob expansion did not return the word.
         if (not bound or scoped_rm) and operand not in candidates and not operand.endswith(("/", "/.")):
-            denial = _entry_denial(root, cwd, scope, policy, cwd / operand, prospective, check_write, include_target=True)
+            denial = _entry_denial(root, cwd, scope, policy, cwd / operand, check_write, include_target=True)
             if denial:
                 return denial
     return None
@@ -1431,11 +1431,8 @@ def _find_start_point_write_denial(
     scope: dict[str, Any],
     policy: dict[str, Any] | None,
     rest: list[str],
-    prospective_nontest: set[str],
     check_write: WriteCheck,
     work_budget: list[int] | None = None,
-    *,
-    selected: Callable[[str], bool] | None = None,
 ) -> str | None:
     """Destructive `find` start points go through the caller's write check, like `rm` operands.
 
@@ -1445,10 +1442,9 @@ def _find_start_point_write_denial(
     points. A start point the guard cannot evaluate exactly (a dynamic value, an oversized expansion)
     is refused under the active scope; a glob start point is checked through its expansions, exactly
     as the write-target loop checks a glob target. A directory start point stands for the files under
-    it. Even with a known name filter for the non-test cap, each file under it goes
-    through `check_write` — the same view `rm -rf <dir>`'s operands get through the protected-path
-    directory expansion — never the directory name alone, which `allowed_paths` patterns like `src/**`
-    do not match.
+    it: each file under it goes through `check_write` — the same view `rm -rf <dir>`'s operands get
+    through the protected-path directory expansion — never the directory name alone, which
+    `allowed_paths` patterns like `src/**` do not match.
     """
     if work_budget is None:
         work_budget = [_MAX_NEW_CHECK_WORK]  # direct unit calls only; the run lane passes the shared budget
@@ -1498,7 +1494,7 @@ def _find_start_point_write_denial(
             follows_dir = operand.endswith(("/", "/.")) or word.endswith(("/", "/."))
             start = seg_cwd / word
             if not follows_dir:
-                denial = _entry_denial(root, seg_cwd, scope, policy, start, prospective_nontest, check_write)
+                denial = _entry_denial(root, seg_cwd, scope, policy, start, check_write)
                 if denial is not None:
                     return denial
             rel, err = _resolve_hook_target_rel(root, seg_cwd, word)
@@ -1519,23 +1515,13 @@ def _find_start_point_write_denial(
                     # is checked too; a non-empty one stands for its entries (rm -rf's view)
                     words_to_check = under or [word]
             for target in words_to_check:
-                # Match the directory entry before link resolution. A start
-                # point itself may have been spelled through an alias.
-                charge = selected is None or target == word or selected(Path(target).name)
                 denial = check_write(
-                    root, seg_cwd, scope, target, prospective_nontest, allow_outside_tmp=True,
-                    policy=policy, count_nontest=charge,
+                    root, seg_cwd, scope, target, allow_outside_tmp=True, policy=policy,
                 )
                 if denial is None and target != word:
-                    denial = _entry_denial(root, seg_cwd, scope, policy, Path(target), prospective_nontest, check_write)
+                    denial = _entry_denial(root, seg_cwd, scope, policy, Path(target), check_write)
                 if denial is not None:
                     return denial
-                # count a non-test target exactly as the literal-target loop counts one, so a
-                # covered `find src -name '*.pyc' -delete` is not denied by max_nontest_files when
-                # the equivalent literal targets are not; only test files are exempt, as on main.
-                rel_t, _err_t = _resolve_hook_target_rel(root, seg_cwd, target)
-                if charge and rel_t is not None and not is_test_path(rel_t):
-                    prospective_nontest.add(rel_t)
                 work_budget[0] -= 1
                 if work_budget[0] < 0:
                     return _with_next(
@@ -1726,7 +1712,6 @@ def _shell_option_denial(
     scope: dict[str, Any] | None,
     policy: dict[str, Any] | None,
     tokens: list[str],
-    existing_nontest: set[str],
     check_write: WriteCheck,
     _depth: int,
     work_budget: list[int],
@@ -1760,7 +1745,7 @@ def _shell_option_denial(
             if _depth >= 4:
                 return _with_next("Blocked deeply nested wrapper commands", "run the inner command directly.")
             denial = _recurse_script(
-                root, cur_cwd, scope, policy, extra, existing_nontest, check_write, _depth, work_budget,
+                root, cur_cwd, scope, policy, extra, check_write, _depth, work_budget,
                 creation_arguments(tokens, extra) if name == "mksh" else None,
             )
             if denial is not None:
@@ -1769,7 +1754,7 @@ def _shell_option_denial(
             if charge := _charge_wrapper_line(work_budget, sequence.program, "fish commands"):
                 return charge
             return _check_run_command(
-                root, cur_cwd, scope, sequence.program, existing_nontest, policy, check_write=check_write,
+                root, cur_cwd, scope, sequence.program, policy, check_write=check_write,
                 _depth=_depth + 1, _work_budget=work_budget, _fish_sequence=sequence,
             )
     if name == "busybox":
@@ -1788,7 +1773,7 @@ def _shell_option_denial(
     if leading is not None:
         return leading
     if direct and name == "bash" and _pipefail_reader(rest, scope):
-        return _recurse_script(root, cur_cwd, scope, policy, rest[-1], existing_nontest, check_write,
+        return _recurse_script(root, cur_cwd, scope, policy, rest[-1], check_write,
                                _depth, work_budget)
     _, checked = _unwrap_command(tokens)
     skip_next = False
@@ -1826,12 +1811,12 @@ def _shell_option_denial(
                 return None
             return _recurse_script(
                 root, cur_cwd, scope, policy, script if script is not None else arg,
-                existing_nontest, check_write, _depth, work_budget,
+                check_write, _depth, work_budget,
             )
         # a script file before any -c: main already treated it as not-a-wrapper
         return None
     if script is not None and script is not checked:
-        return _recurse_script(root, cur_cwd, scope, policy, script, existing_nontest, check_write, _depth, work_budget)
+        return _recurse_script(root, cur_cwd, scope, policy, script, check_write, _depth, work_budget)
     return None
 
 
@@ -1940,14 +1925,13 @@ def _recurse_script(
     scope: dict[str, Any] | None,
     policy: dict[str, Any] | None,
     script: str,
-    existing_nontest: set[str],
     check_write: WriteCheck,
     _depth: int,
     work_budget: list[int],
     arguments: list[str] | None = None,
 ) -> str | None:
     return _check_run_command(
-        root, cur_cwd, scope, script, existing_nontest, policy, check_write=check_write,
+        root, cur_cwd, scope, script, policy, check_write=check_write,
         _depth=_depth + 1, _work_budget=work_budget, _arguments=arguments,
     )
 
@@ -1992,7 +1976,6 @@ def _wrapper_chdir_denial(
     scope: dict[str, Any] | None,
     policy: dict[str, Any] | None,
     tokens: list[str],
-    existing_nontest: set[str],
     check_write: WriteCheck,
     _depth: int,
     work_budget: list[int],
@@ -2009,7 +1992,7 @@ def _wrapper_chdir_denial(
     if name not in ("env", "sudo"):
         return None
     main_denial = _main_wrapper_chdir_denial(
-        root, cur_cwd, scope, policy, tokens, existing_nontest, check_write, _depth, work_budget,
+        root, cur_cwd, scope, policy, tokens, check_write, _depth, work_budget,
     )
     if main_denial is not None:
         return main_denial
@@ -2040,7 +2023,7 @@ def _wrapper_chdir_denial(
                 if charge := _charge_wrapper_line(work_budget, line, "sudo argument recheck"):
                     return charge
                 return _check_run_command(
-                    root, cur_cwd, scope, line, existing_nontest, policy, check_write=check_write,
+                    root, cur_cwd, scope, line, policy, check_write=check_write,
                     _depth=_depth + 1, _work_budget=work_budget,
                 )
         return None
@@ -2068,7 +2051,7 @@ def _wrapper_chdir_denial(
         if charge is not None:
             return charge
         return _check_run_command(
-            root, cur_cwd, scope, line, existing_nontest, policy, check_write=check_write,
+            root, cur_cwd, scope, line, policy, check_write=check_write,
             _depth=_depth + 1, _work_budget=work_budget,
         )
     chdir_cwds = _wrapper_chdir_cwds(cur_cwd, chdir) if chdir is not None else [cur_cwd]
@@ -2089,7 +2072,7 @@ def _wrapper_chdir_denial(
         if charge is not None:
             return charge
         chdir_denial = _check_run_command(
-            root, inner_cwd, scope, inner_line, existing_nontest, policy, check_write=check_write,
+            root, inner_cwd, scope, inner_line, policy, check_write=check_write,
             _depth=_depth + 1, _work_budget=work_budget,
         )
         if chdir_denial is not None:
@@ -2194,7 +2177,6 @@ def _main_wrapper_chdir_denial(
     scope: dict[str, Any] | None,
     policy: dict[str, Any] | None,
     tokens: list[str],
-    existing_nontest: set[str],
     check_write: WriteCheck,
     _depth: int,
     work_budget: list[int],
@@ -2242,7 +2224,7 @@ def _main_wrapper_chdir_denial(
         if charge is not None:
             return charge
         chdir_denial = _check_run_command(
-            root, inner_cwd, scope, inner_line, existing_nontest, policy, check_write=check_write,
+            root, inner_cwd, scope, inner_line, policy, check_write=check_write,
             _depth=_depth + 1, _work_budget=work_budget,
         )
         if chdir_denial is not None:
@@ -2555,7 +2537,6 @@ def _check_run_command(
     base_cwd: Path,
     scope: dict[str, Any] | None,
     cmd_line: str | shell.Program,
-    existing_nontest: set[str],
     policy: dict[str, Any] | None = None,
     *,
     check_write: WriteCheck,
@@ -2594,7 +2575,7 @@ def _check_run_command(
         ):
             parsed = _bind_pwd_redirect(parsed)
         denial = _walk_program(
-            root, base_cwd, scope, parsed, existing_nontest, policy, check_write, _depth, work,
+            root, base_cwd, scope, parsed, policy, check_write, _depth, work,
             fish_sequence=_fish_sequence,
         )
         if denial or (scope is None and policy is None):
@@ -2607,7 +2588,7 @@ def _check_run_command(
         if work.word_denial is None and (expanded := _word_projection(parsed, work)) is not None:
             work.compound, work.uncertain, work.location = compound, uncertain, location
             denial = _walk_program(
-                root, base_cwd, scope, expanded, existing_nontest, policy, check_write, _depth, work,
+                root, base_cwd, scope, expanded, policy, check_write, _depth, work,
                 fish_sequence=_fish_sequence,
             )
             if denial:
@@ -2633,7 +2614,7 @@ def _check_run_command(
 
 def _find_action_denial(
     root: Path, cwd: Path, scope: dict[str, Any] | None, policy: dict[str, Any] | None,
-    action: str, argv: list[str], prospective: set[str], check_write: WriteCheck, depth: int, work: _Budget,
+    action: str, argv: list[str], check_write: WriteCheck, depth: int, work: _Budget,
 ) -> str | None:
     """Check an action once as argv. Its operands are independent of traversal name filters."""
     program = shell.from_argv(argv)
@@ -2643,7 +2624,7 @@ def _find_action_denial(
     work.find_action = action
     try:
         return _check_run_command(
-            root, cwd, scope, program, prospective, policy, check_write=check_write,
+            root, cwd, scope, program, policy, check_write=check_write,
             _depth=depth + 1, _work_budget=work,
         )
     finally:
@@ -2652,7 +2633,7 @@ def _find_action_denial(
 
 def _walk_program(
     root: Path, base_cwd: Path, scope: dict[str, Any] | None, parsed: shell.Program,
-    existing_nontest: set[str], policy: dict[str, Any] | None,
+    policy: dict[str, Any] | None,
     check_write: WriteCheck, _depth: int, _work_budget: _Budget,
     *, fish_sequence: _FishSequence | None = None,
 ) -> str | None:
@@ -2700,9 +2681,6 @@ def _walk_program(
                     return charge
 
     protected_files: list[str] | None = None
-    # An action is part of the same invocation. Count its explicit targets
-    # alongside the traversal and all other actions, never in the caller's set.
-    prospective_nontest = existing_nontest if _work_budget.find_action else set(existing_nontest)
     functions: dict[str, _Function] = {}
     may_have_written = False
     parent_compound, parent_uncertain = _work_budget.compound, _work_budget.uncertain
@@ -2727,16 +2705,9 @@ def _walk_program(
                 return charge
         write_targets, is_mutating = _extract_shell_write_targets(seg)
         wrapper = _FILE_WRAPPERS[cmd](tokens) if enrolled and cmd in _FILE_WRAPPERS else None
-        child_nontest = existing_nontest
         if wrapper and (output := wrapper.write_target(cur_cwd, cwd_uncertain)) is not None:
             write_targets.append((output, wrapper.content_write))
             is_mutating = True
-            if scope is not None:
-                # The file is opened before the child runs. Count it once,
-                # without changing the caller's set or the outer write check.
-                rel, _ = _resolve_hook_target_rel(root, cur_cwd, output)
-                if rel is not None and not is_test_path(rel):
-                    child_nontest = prospective_nontest | {rel}
         if fish_sequence and write_targets:
             write_targets += list(fish_sequence.write_arguments(index, write_targets, _work_budget))
         if _work_budget.find_action:
@@ -2806,7 +2777,7 @@ def _walk_program(
         for child in children:
             # Only the effective stdin script receives the words following -s.
             arguments = ["", *binding[1]] if binding and child is binding[0] else None
-            denial = _recurse_script(root, cur_cwd, scope, policy, child, existing_nontest, check_write,
+            denial = _recurse_script(root, cur_cwd, scope, policy, child, check_write,
                                      _depth, _work_budget, arguments)
             if denial is not None:
                 return denial
@@ -2837,7 +2808,7 @@ def _walk_program(
             ):
                 inner_cwd = _literal_env_cwd(root, cur_cwd, tokens, inner_argv)
             inner_denial = _check_run_command(
-                root, inner_cwd, scope, inner_line, child_nontest, policy, check_write=check_write,
+                root, inner_cwd, scope, inner_line, policy, check_write=check_write,
                 _depth=_depth + 1, _work_budget=_work_budget,
                 _standalone_c=cmd in _SHELLS and inner_script is tokens[-1],
                 _arguments=creation_arguments(tokens, inner_script)
@@ -2852,13 +2823,13 @@ def _walk_program(
             and tokens[0] in (cmd, f"/bin/{cmd}", f"/usr/bin/{cmd}") and _direct_literals(parsed, seg, _depth)
         )
         new_denial = _shell_option_denial(
-            root, cur_cwd, scope, policy, tokens, existing_nontest, check_write, _depth, _work_budget,
+            root, cur_cwd, scope, policy, tokens, check_write, _depth, _work_budget,
             direct=direct,
         )
         if new_denial is not None:
             return new_denial
         new_denial = _wrapper_chdir_denial(
-            root, cur_cwd, scope, policy, tokens, existing_nontest, check_write, _depth, _work_budget,
+            root, cur_cwd, scope, policy, tokens, check_write, _depth, _work_budget,
             stdin if enrolled else None,
         )
         if new_denial is not None:
@@ -2902,27 +2873,27 @@ def _walk_program(
             if cwd_uncertain:
                 check_cwds.add(base_cwd)
             denial = time_output_denial(
-                root, cur_cwd, scope, policy, tokens, existing_nontest, check_write, _work_budget, _depth,
+                root, cur_cwd, scope, policy, tokens, check_write, _work_budget, _depth,
                 check_cwds, protected_files if cwd_uncertain else None,
                 recheck=_check_run_command,
             )
             if denial:
                 return denial
             denial = busybox_applet_denial(
-                root, cur_cwd, scope, policy, tokens, existing_nontest, check_write, _work_budget, _depth,
+                root, cur_cwd, scope, policy, tokens, check_write, _work_budget, _depth,
                 recheck=_check_run_command,
             )
             if denial:
                 return denial
             for here in sorted(check_cwds):
                 for fn in (positional_script_denial, positional_xargs_denial, positional_find_exec_denial):
-                    denial = fn(root, here, scope, policy, tokens, existing_nontest, check_write,
+                    denial = fn(root, here, scope, policy, tokens, check_write,
                                 _work_budget, protected_files, cwd_uncertain)
                     if denial is not None:
                         return denial
                 if binding is not None:
                     denial = positional_script_denial(
-                        root, here, scope, policy, tokens, existing_nontest, check_write,
+                        root, here, scope, policy, tokens, check_write,
                         _work_budget, protected_files, cwd_uncertain, stdin=binding,
                     )
                     if denial is not None:
@@ -2931,12 +2902,12 @@ def _walk_program(
                     if here != cur_cwd:
                         if charge := _budget_charge(_work_budget, "alternative working directories"):
                             return charge
-                        denial = check_write(root, here, scope, target, prospective_nontest,
+                        denial = check_write(root, here, scope, target,
                                              allow_outside_tmp=True, policy=policy, content_write=content)
                         if denial:
                             return denial
                 denial = _removal_entry_denial(
-                    root, here, scope, policy, cmd, rest, prospective_nontest, check_write, _work_budget,
+                    root, here, scope, policy, cmd, rest, check_write, _work_budget,
                 )
                 if denial is not None:
                     return denial
@@ -2958,7 +2929,7 @@ def _walk_program(
             if sub == "config" and policy is not None:
                 denial = _git_config_file_denial(
                     root, seg_cwd, scope, policy, sub_args, c_dirs, cwd_uncertain,
-                    prospective_nontest, check_write, _work_budget, raw_tokens[:len(raw_tokens) - len(tokens)],
+                    check_write, _work_budget, raw_tokens[:len(raw_tokens) - len(tokens)],
                 )
                 if denial:
                     return denial
@@ -3011,8 +2982,7 @@ def _walk_program(
                 return traversal_denial
             if cmd == "find" and shell_commands._find_is_destructive(rest):
                 find_write_denial = _find_start_point_write_denial(
-                    root, seg_cwd, scope, policy, rest, prospective_nontest, check_write, _work_budget,
-                    selected=find_args.delete_filter(rest) if direct else None,
+                    root, seg_cwd, scope, policy, rest, check_write, _work_budget,
                 )
                 if find_write_denial is not None:
                     return find_write_denial
@@ -3061,7 +3031,7 @@ def _walk_program(
                     find_denial = _w24_find_start_point_denial(
                         root, seg_cwd, w24_find_rest, w24_protected, cwd_uncertain=cwd_uncertain,
                         check_entry=lambda path, cwd=seg_cwd: _entry_denial(
-                            root, cwd, None, policy, path, prospective_nontest, check_write,
+                            root, cwd, None, policy, path, check_write,
                         ),
                     )
                     if find_denial is not None:
@@ -3073,7 +3043,7 @@ def _walk_program(
                 if applet_rest and applet_rest[0] in _REMOVAL_CMDS:
                     for operand in [a for a in applet_rest[1:] if not a.startswith("-")]:
                         applet_denial = check_write(
-                            root, seg_cwd, None, operand, prospective_nontest,
+                            root, seg_cwd, None, operand,
                             allow_outside_tmp=True, policy=policy,
                         )
                         if applet_denial is not None:
@@ -3133,21 +3103,17 @@ def _walk_program(
                         seg_cwd,
                         scope,
                         candidate,
-                        prospective_nontest,
                         allow_outside_tmp=True,
                         policy=policy,
                         content_write=content_write,
                     )
                     if denial is not None:
                         return denial
-                    rel, _err = _resolve_hook_target_rel(root, seg_cwd, candidate)
-                    if rel is not None and not is_test_path(rel):
-                        prospective_nontest.add(rel)
 
         for action, payload in find_actions:
             if action in _FIND_EXEC_ACTIONS:
                 denial = _find_action_denial(
-                    root, seg_cwd, scope, policy, action, payload, prospective_nontest,
+                    root, seg_cwd, scope, policy, action, payload,
                     check_write, _depth, _work_budget,
                 )
                 if denial:

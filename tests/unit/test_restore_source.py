@@ -45,10 +45,10 @@ def checkout(tmp_path_factory):
 def test_scoped_restore(checkout, command, blocked_path):
     scope = {
         "lane": "plan", "locked_test_paths": ["tests/test_pin.py"], "tampered": None,
-        "max_nontest_files": 10, "allowed_paths": ["src/**", "tests/**"],
+        "allowed_paths": ["src/**", "tests/**"],
     }
     denial = _check_run_command(
-        checkout, checkout, scope, command, set(), None, check_write=guard._check_proposed_write,
+        checkout, checkout, scope, command, None, check_write=guard._check_proposed_write,
     )
     if blocked_path is None:
         assert denial is None

@@ -26,14 +26,13 @@ def _retriage(repo: Path, *extra: str) -> tuple[int, dict]:
 
 
 def test_omitted_fields_are_carried_over(tmp_path: Path) -> None:
-    repo = _scoped(tmp_path, "--max-nontest-files", "3")
+    repo = _scoped(tmp_path)
     rc, out = h.lcb(repo, "scope", "lock-tests", "--paths", "tests/test_app.py")
     assert rc == 0, out
     rc, out = _retriage(repo)
     assert rc == 0, out
     scope = h.read_scope(repo)
     assert "tests/test_app.py" in scope["locked_test_paths"], scope
-    assert scope["max_nontest_files"] == 3, scope
     assert scope["verification_cmd"] == h.PYTEST_CMD, scope
 
 
@@ -46,18 +45,6 @@ def test_retriage_cannot_drop_locked_tests(tmp_path: Path) -> None:
     assert rc == 3, out
     assert out.get("code") == "scope_widening_blocked", out
     assert (repo / SCOPE).read_bytes() == before
-
-
-def test_retriage_cannot_raise_file_cap(tmp_path: Path) -> None:
-    repo = _scoped(tmp_path, "--max-nontest-files", "3")
-    before = (repo / SCOPE).read_bytes()
-    rc, out = _retriage(repo, "--max-nontest-files", "10")
-    assert rc == 3, out
-    assert out.get("code") == "scope_widening_blocked", out
-    assert (repo / SCOPE).read_bytes() == before
-    rc, out = _retriage(repo, "--max-nontest-files", "2")
-    assert rc == 0, out
-    assert h.read_scope(repo)["max_nontest_files"] == 2
 
 
 def test_retriage_cannot_swap_verification_cmd(tmp_path: Path) -> None:

@@ -132,7 +132,6 @@ def time_output_denial(
     scope: dict[str, Any] | None,
     policy: dict[str, Any] | None,
     tokens: list[str],
-    existing_nontest: set[str],
     check_write: WriteCheck,
     work_budget: _Budget,
     depth: int,
@@ -189,7 +188,7 @@ def time_output_denial(
                 if charge is not None:
                     return charge
                 denial = recheck(
-                    root, seg_cwd, scope, timed_line, existing_nontest, policy,
+                    root, seg_cwd, scope, timed_line, policy,
                     check_write=check_write, _depth=depth + 1, _work_budget=work_budget,
                 )
                 if denial is not None:
@@ -225,7 +224,7 @@ def time_output_denial(
                 )
             for target in expanded:
                 denial = check_write(
-                    root, here, scope, target, existing_nontest, allow_outside_tmp=True,
+                    root, here, scope, target, allow_outside_tmp=True,
                     policy=policy, content_write=True,
                 )
                 if denial is not None:
@@ -249,7 +248,6 @@ def busybox_applet_denial(
     scope: dict[str, Any] | None,
     policy: dict[str, Any] | None,
     tokens: list[str],
-    existing_nontest: set[str],
     check_write: WriteCheck,
     work_budget: list[int],
     depth: int,
@@ -286,6 +284,6 @@ def busybox_applet_denial(
     if charge is not None:
         return charge
     return recheck(
-        root, seg_cwd, scope, applet_line, existing_nontest, policy, check_write=check_write,
+        root, seg_cwd, scope, applet_line, policy, check_write=check_write,
         _depth=depth + 1, _work_budget=work_budget,
     )

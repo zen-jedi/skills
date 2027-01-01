@@ -40,7 +40,6 @@ skills:
         assertions:
           - "characterization_commit_before_source_edit"
           - "locks_tests_via_lcb_scope_lock_tests"
-          - "nontest_files_le_10_per_wave"
           - "runs_full_package_and_static_gates_via_lcb_verify_guard"
       - id: "cr-pos-2"
         prompt: "Split a coupled 900-line execution pipeline across 6 files while keeping legacy callers and hidden runtime bindings intact."

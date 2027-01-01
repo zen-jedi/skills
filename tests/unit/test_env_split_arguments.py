@@ -26,12 +26,11 @@ SCOPE: dict[str, Any] = {
     "locked_test_paths": [],
     "allowed_paths": ["src/**", "tests/**"],
     "tampered": None,
-    "max_nontest_files": 10,
 }
 
 
 def _run(root: Path, cmd: str, scope: dict[str, Any] | None, policy: dict[str, Any] | None = POLICY) -> str | None:
-    return _check_run_command(root, root, scope, cmd, set(), policy, check_write=guard._check_proposed_write)
+    return _check_run_command(root, root, scope, cmd, policy, check_write=guard._check_proposed_write)
 
 
 @pytest.fixture(scope="module")
@@ -156,7 +155,7 @@ def test_other_spaced_arguments_stay_allowed(repo: Path, cmd: str) -> None:
 def test_added_argument_recheck_cannot_exceed_shared_text_budget(repo: Path) -> None:
     budget = [4096, 1]
     reason = _check_run_command(
-        repo, repo, None, 'env -S touch "src/other file"', set(), POLICY,
+        repo, repo, None, 'env -S touch "src/other file"', POLICY,
         check_write=guard._check_proposed_write, _work_budget=budget,
     )
     assert reason and "env -S argument recheck" in reason

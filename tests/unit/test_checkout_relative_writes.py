@@ -19,7 +19,7 @@ def repo(tmp_path_factory):
 
 def check(repo, source, policy=POLICY):
     return shell_guard._check_run_command(
-        repo, repo, None, source, set(), policy, check_write=guard._check_proposed_write,
+        repo, repo, None, source, policy, check_write=guard._check_proposed_write,
     )
 
 

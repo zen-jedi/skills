@@ -16,7 +16,7 @@ POLICY = {
 }
 SCOPE = {
     "lane": "direct", "allowed_paths": ["**"], "locked_test_paths": [],
-    "max_nontest_files": 10, "tampered": None,
+    "tampered": None,
 }
 
 
@@ -29,7 +29,7 @@ def repo(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 def _check(repo: Path, line: str, *, scoped: bool = True, budget: list[int] | None = None) -> str | None:
     return _check_run_command(
-        repo, repo, SCOPE if scoped else None, line, set(), POLICY,
+        repo, repo, SCOPE if scoped else None, line, POLICY,
         check_write=guard._check_proposed_write, _work_budget=budget,
     )
 

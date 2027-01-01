@@ -15,7 +15,6 @@ SCOPE = {
     "lane": "plan",
     "allowed_paths": ["src/**", "docs/v2/**", "docs/v2"],
     "locked_test_paths": [],
-    "max_nontest_files": 20,
     "tampered": None,
 }
 
@@ -32,7 +31,7 @@ def checkout(tmp_path: Path):
 
 
 def check(root, command, scope=SCOPE, policy=None):
-    return _check_run_command(root, root, scope, command, set(), policy, check_write=guard._check_proposed_write)
+    return _check_run_command(root, root, scope, command, policy, check_write=guard._check_proposed_write)
 
 
 @pytest.mark.parametrize(
@@ -176,7 +175,7 @@ def test_quoted_directory_and_active_wildcard_only_select_the_literal_child(chec
 def test_one_match_fits_one_entry_check_and_a_second_match_exhausts_it(checkout):
     def one_entry(command):
         return _check_run_command(
-            checkout, checkout, SCOPE, command, set(), check_write=guard._check_proposed_write, _work_budget=[1],
+            checkout, checkout, SCOPE, command, check_write=guard._check_proposed_write, _work_budget=[1],
         )
 
     assert one_entry("rm src/i*") is None
@@ -190,7 +189,7 @@ def test_one_match_fits_one_entry_check_and_a_second_match_exhausts_it(checkout)
 def test_positional_entry_checks_charge_the_bound_words_once(checkout, source):
     def bound(paths, budget):
         return _check_run_command(
-            checkout, checkout, None, source.replace("PATHS", paths), set(), POLICY,
+            checkout, checkout, None, source.replace("PATHS", paths), POLICY,
             check_write=guard._check_proposed_write, _work_budget=[budget],
         )
 
@@ -203,6 +202,6 @@ def test_stdin_two_inputs_fit_the_existing_three_units(checkout):
     source = """bash -s -- src/item src/other <<< 'rm "$@"'"""
     budget = [3]
     assert _check_run_command(
-        checkout, checkout, None, source, set(), POLICY, check_write=guard._check_proposed_write, _work_budget=budget,
+        checkout, checkout, None, source, POLICY, check_write=guard._check_proposed_write, _work_budget=budget,
     ) is None
     assert budget[0] == 0

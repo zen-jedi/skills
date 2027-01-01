@@ -96,7 +96,6 @@ def triage_summary(report, full_json):
         )},
         "full_json": full_json,
         "created_at": scope["created_at"],
-        "max_nontest_files": scope["max_nontest_files"],
         "wave_id": scope["wave_id"],
         "counts": {
             **{k: len(report[k]) for k in (

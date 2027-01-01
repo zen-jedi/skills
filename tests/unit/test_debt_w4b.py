@@ -35,7 +35,6 @@ def _scope(**fields: Any) -> dict[str, Any]:
         "lane": "direct",
         "allowed_paths": ["src/**"],
         "locked_test_paths": [],
-        "max_nontest_files": 10,
         "base_ref": "HEAD",
         "verification_cmd": None,
     }
@@ -67,7 +66,7 @@ def _triage(run_lcb, repo: Path, *extra: str) -> None:
 
 def _write_decision(root: Path, rel: str, scope: dict[str, Any] | None, policy: dict[str, Any] | None) -> str | None:
     return _check_proposed_write(
-        root, root, scope, rel, existing_nontest=set(), allow_external_memory=True, policy=policy
+        root, root, scope, rel, allow_external_memory=True, policy=policy
     )
 
 

@@ -50,7 +50,6 @@ def _scope(repo: Path) -> None:
         "allowed_paths": ["src/**", "tests/**"],
         "locked_test_paths": ["tests/test_app.py"],
         "locked_tests_base_ref": None,
-        "max_nontest_files": 10,
         "lane": "direct",
         "base_ref": base,
         "verification_cmd": f"{sys.executable} -m pytest -q -p no:cacheprovider tests",

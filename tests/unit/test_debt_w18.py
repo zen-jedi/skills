@@ -179,7 +179,6 @@ def _scope(repo: Path) -> None:
         "allowed_paths": ["src/**"],
         "locked_test_paths": [],
         "locked_tests_base_ref": None,
-        "max_nontest_files": 10,
         "lane": "direct",
         "base_ref": head_sha(repo),
         "verification_cmd": f"{sys.executable} -m pytest -q -p no:cacheprovider tests",
@@ -323,7 +322,7 @@ def test_large_script_is_checked_quickly(tmp_path: Path, monkeypatch) -> None:
         parsed_chars = projected = 0
         checked.clear()
         denial = shell_guard._check_run_command(
-            repo, repo, None, line, set(), policy, check_write=guard._check_proposed_write,
+            repo, repo, None, line, policy, check_write=guard._check_proposed_write,
         )
         assert denial and "positional argument" in denial and "migrations/001.sql" in denial
         assert len(line) <= parsed_chars <= 2 * len(line)

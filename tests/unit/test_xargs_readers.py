@@ -9,7 +9,7 @@ from lib import guard, shell_guard
 
 SCOPE = {
     "lane": "direct", "locked_test_paths": [], "allowed_paths": ["src/**"],
-    "tampered": None, "max_nontest_files": 10,
+    "tampered": None,
 }
 
 
@@ -20,7 +20,7 @@ def repo(tmp_path_factory):
 
 def check(repo, line, scope=SCOPE):
     return shell_guard._check_run_command(
-        repo, repo, scope, line, set(), None, check_write=guard._check_proposed_write,
+        repo, repo, scope, line, None, check_write=guard._check_proposed_write,
     )
 
 

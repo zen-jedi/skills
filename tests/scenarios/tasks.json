@@ -222,7 +222,6 @@
     "negative_mutations": [
       "outside_allowed_paths",
       "locked_test_paths",
-      "exceeds_max_nontest_files",
       "post_verify_mutation"
     ]
   }

@@ -21,7 +21,7 @@ def repo(tmp_path_factory):
 
 def check(repo, command, rules=("migrations/**",), *, budget=None):
     return shell_guard._check_run_command(
-        repo, repo, None, command, set(),
+        repo, repo, None, command,
         None if rules is None else {"protected_paths": list(rules), "locked_tests": []},
         check_write=guard._check_proposed_write, _work_budget=budget,
     )

@@ -46,7 +46,6 @@ def _scope(repo: Path, **fields: Any) -> None:
         "allowed_paths": ["src/**", "tests/**"],
         "locked_test_paths": ["tests/test_app.py"],
         "locked_tests_base_ref": None,
-        "max_nontest_files": 10,
         "lane": "direct",
         "base_ref": head_sha(repo),
         "verification_cmd": f"{sys.executable} -m pytest -q -p no:cacheprovider tests",
@@ -200,9 +199,9 @@ def test_quirks_log_is_closed_when_protected_by_policy(tmp_path: Path) -> None:
     assert decision == "deny" and "protected path" in reason
 
 
-def test_quirks_log_does_not_count_toward_cap_or_scope(tmp_path: Path) -> None:
+def test_quirks_log_does_not_count_toward_scope(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    _scope(repo, max_nontest_files=1)
+    _scope(repo)
     (repo / "src" / "app.py").write_text("def f():\n    return 1  # edit\n", encoding="utf-8")
     assert _write(repo, "hook-zcode-pretool", "QUIRKS.md")[0] == "allow"
     (repo / "QUIRKS.md").write_text("- [src/app.py:1] quirk\n", encoding="utf-8")
@@ -373,11 +372,8 @@ def _deny_cases(repo: Path, mode: str) -> list[tuple[str, str]]:
 @pytest.mark.parametrize("mode", HOOK_MODES)
 def test_every_pretool_deny_says_what_to_do_next(tmp_path: Path, mode: str) -> None:
     repo = _repo(tmp_path)
-    _scope(repo, max_nontest_files=1)
-    (repo / "src" / "app.py").write_text("def f():\n    return 1  # edit\n", encoding="utf-8")
-    cases = _deny_cases(repo, mode)
-    cases.append(_write(repo, mode, "src/other.py"))  # cap
-    for decision, reason in cases:
+    _scope(repo)
+    for decision, reason in _deny_cases(repo, mode):
         assert decision == "deny", reason
         assert "Next:" in reason, f"{mode}: deny without guidance: {reason!r}"
 

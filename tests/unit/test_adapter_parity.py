@@ -289,7 +289,6 @@ def test_opencode_plugin_runtime_unit_and_real_lcb_e2e(tmp_path: Path) -> None:
         "allowed_paths": ["src/**", "tests/**"],
         "locked_test_paths": ["tests/char_*.py"],
         "locked_tests_base_ref": base_sha,
-        "max_nontest_files": 2,
         "base_ref": base_sha,
         "verification_cmd": f"{sys.executable} -c pass",
     }
@@ -421,13 +420,6 @@ await assert.rejects(
 );
 await assert.rejects(
   () => realHooks["tool.execute.before"](
-    {{ tool: "apply_patch", sessionID: "s2", callID: "c4" }},
-    {{ args: {{ patchText: "*** Begin Patch\\n*** Add File: src/a.py\\n*** Add File: src/b.py\\n*** Add File: src/c.py\\n*** End Patch\\n" }} }}
-  ),
-  /cap 2/
-);
-await assert.rejects(
-  () => realHooks["tool.execute.before"](
     {{ tool: "bash", sessionID: "s2", callID: "c5" }},
     {{ args: {{ command: "git -C . commit --no-verify -m bypass" }} }}
   ),
@@ -513,7 +505,6 @@ def test_opencode_251_plugin_runtime_unit_and_real_lcb_e2e(tmp_path: Path) -> No
         "allowed_paths": ["src/**"],
         "locked_test_paths": [],
         "locked_tests_base_ref": base_sha,
-        "max_nontest_files": 2,
         "base_ref": base_sha,
         "verification_cmd": f"{sys.executable} -c pass",
     }

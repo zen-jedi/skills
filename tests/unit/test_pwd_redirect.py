@@ -23,7 +23,7 @@ def checkout(tmp_path_factory):
     (root / ".lcb").mkdir(exist_ok=True)
     (root / ".lcb/scope.json").write_text(json.dumps({
         "schema_version": "1.0", "lane": "direct", "allowed_paths": ["src/**", "tests/**"],
-        "locked_test_paths": ["tests/test_lock.py"], "locked_tests_base_ref": None, "max_nontest_files": 10,
+        "locked_test_paths": ["tests/test_lock.py"], "locked_tests_base_ref": None,
         "base_ref": git_run(root, "rev-parse", "HEAD").stdout.strip(), "targets": ["src/a.py"],
         "verification_cmd": "python3 -m pytest", "stop_criteria_triggered": [], "wave_id": None,
         "created_at": "2026-12-15T00:00:00Z",
@@ -111,16 +111,12 @@ def test_directory_search_is_ambiguous(decide, monkeypatch):
     assert decide('cd src && echo ok > "$PWD/a.py"')
 
 
-@pytest.mark.parametrize(("restriction", "reason"), [
-    ({"lane": "stop_for_human"}, "stop_for_human"),
-    ({"max_nontest_files": 0}, "cap 0"),
-])
-def test_stop_and_quota_still_apply(decide, monkeypatch, restriction, reason):
+def test_a_stop_still_applies(decide, monkeypatch):
     load = guard._load_hook_scope_and_policy
 
     def restricted(*args):
         scope, policy, check = load(*args)
-        return {**scope, **restriction}, policy, check
+        return {**scope, "lane": "stop_for_human"}, policy, check
 
     monkeypatch.setattr(guard, "_load_hook_scope_and_policy", restricted)
-    assert reason in decide('echo ok > "$PWD/src/a.py"')
+    assert "stop_for_human" in decide('echo ok > "$PWD/src/a.py"')

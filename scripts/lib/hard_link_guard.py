@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from .host_protocol import _apply_patch_delete_targets
-from .shell_work import _resolve_hook_target_rel, _with_next
+from .shell_work import _with_next
 
 
 def _has_extra_hard_link(root: Path, rel: str) -> bool:
@@ -57,12 +57,8 @@ def _check_patch_targets(
     policy: dict[str, Any] | None,
     tool_input: dict[str, Any],
     targets: list[str],
-    existing_nontest: set[str],
 ) -> str | None:
     """Check every ApplyPatch/MultiEdit target; a pure Delete target is not a content write (debt-w4)."""
-    from .git_ops import is_test_path
-
-    prospective_nontest = set(existing_nontest)
     deletions = _apply_patch_delete_targets(tool_input)
     for target in targets:
         denial = check_write(
@@ -70,14 +66,10 @@ def _check_patch_targets(
             base_cwd,
             scope,
             target,
-            prospective_nontest,
             allow_external_memory=True,
             policy=policy,
             content_write=target not in deletions,
         )
         if denial is not None:
             return denial
-        rel, _err = _resolve_hook_target_rel(root, base_cwd, target)
-        if rel is not None and not is_test_path(rel):
-            prospective_nontest.add(rel)
     return None

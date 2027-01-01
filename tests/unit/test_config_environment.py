@@ -13,7 +13,7 @@ from lib import guard, shell_guard
 POLICY = {"protected_paths": ["migrations/**"]}
 SCOPE = {
     "lane": "direct", "locked_test_paths": [], "allowed_paths": ["**"],
-    "tampered": None, "max_nontest_files": 10,
+    "tampered": None,
 }
 
 
@@ -27,7 +27,7 @@ def repo(tmp_path_factory):
 
 def check(repo, line, scope=None, policy=POLICY):
     return shell_guard._check_run_command(
-        repo, repo, scope, line, set(), policy, check_write=guard._check_proposed_write,
+        repo, repo, scope, line, policy, check_write=guard._check_proposed_write,
     )
 
 

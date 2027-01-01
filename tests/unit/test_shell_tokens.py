@@ -23,7 +23,6 @@ SCOPE = {
     "lane": "direct",
     "allowed_paths": ["src/**"],
     "locked_test_paths": [],
-    "max_nontest_files": 10,
     "tampered": None,
 }
 
@@ -46,7 +45,6 @@ def decision(repo, line, scope=None, budget=None):
         repo,
         scope,
         line,
-        set(),
         POLICY,
         check_write=guard._check_proposed_write,
         _work_budget=budget,

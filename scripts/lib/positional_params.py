@@ -213,7 +213,6 @@ def _check_word(
     scope: dict[str, Any] | None,
     policy: dict[str, Any] | None,
     word: str,
-    existing_nontest: set[str],
     check_write: WriteCheck,
     work_budget: _Budget,
     protected_files: list[str] | None,
@@ -247,7 +246,7 @@ def _check_word(
                     "protected_paths)"
                 )
         denial = check_write(
-            root, seg_cwd, scope, target, existing_nontest, allow_outside_tmp=True, policy=policy,
+            root, seg_cwd, scope, target, allow_outside_tmp=True, policy=policy,
             content_write=True,
         )
         if denial is not None:
@@ -270,7 +269,6 @@ def positional_script_denial(
     scope: dict[str, Any] | None,
     policy: dict[str, Any] | None,
     tokens: list[str],
-    existing_nontest: set[str],
     check_write: WriteCheck,
     work_budget: _Budget,
     protected_files: list[str] | None,
@@ -310,7 +308,7 @@ def positional_script_denial(
             continue
         seen.add(key)
         denial = _check_word(
-            root, seg_cwd, scope, policy, word, existing_nontest, check_write, work_budget, prot,
+            root, seg_cwd, scope, policy, word, check_write, work_budget, prot,
             uncertain, "-s" if stdin is not None else "-c",
         )
         if denial is not None:
@@ -401,7 +399,6 @@ def positional_xargs_denial(
     scope: dict[str, Any] | None,
     policy: dict[str, Any] | None,
     tokens: list[str],
-    existing_nontest: set[str],
     check_write: WriteCheck,
     work_budget: _Budget,
     protected_files: list[str] | None,
@@ -462,7 +459,6 @@ def positional_find_exec_denial(
     scope: dict[str, Any] | None,
     policy: dict[str, Any] | None,
     tokens: list[str],
-    existing_nontest: set[str],
     check_write: WriteCheck,
     work_budget: _Budget,
     protected_files: list[str] | None,

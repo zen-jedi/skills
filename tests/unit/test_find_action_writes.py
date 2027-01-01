@@ -9,7 +9,7 @@ from lib import guard, shell_guard
 
 SCOPE = {
     "lane": "direct", "allowed_paths": ["src/**"], "locked_test_paths": [],
-    "max_nontest_files": 10, "tampered": None,
+    "tampered": None,
 }
 POLICY = {"protected_paths": ["migrations/**"], "locked_tests": []}
 
@@ -23,7 +23,7 @@ def repo(tmp_path_factory):
 
 def check(repo, source, scope=None, budget=None, policy=POLICY):
     return shell_guard._check_run_command(
-        repo, repo, scope, source, set(), policy, check_write=guard._check_proposed_write,
+        repo, repo, scope, source, policy, check_write=guard._check_proposed_write,
         _work_budget=budget,
     )
 
@@ -71,10 +71,9 @@ def test_policy_cannot_be_cleared_by_disjoint_filter_or_start(repo, source):
     "find src -execdir rm src/app \\;",
     "find src -exec rm -f {}/../docs/file \\;",
     "find src -exec touch docs/new \\;",
-    "find src -exec touch src/one \\; -exec touch src/two \\;",
 ])
 def test_scope_applies_to_all_payload_writes_without_a_policy(repo, source):
-    reason = check(repo, source, {**SCOPE, "max_nontest_files": 3}, policy=None)
+    reason = check(repo, source, SCOPE, policy=None)
     assert reason and "Next:" in reason, reason
 
 
@@ -113,6 +112,5 @@ def test_many_independent_action_checks_share_the_outer_limit(repo):
     assert reason and "cannot check" in reason and "Next:" in reason, reason
 
 
-def test_one_new_target_within_the_scope_limit_passes(repo):
-    scope = {**SCOPE, "max_nontest_files": 3}
-    assert check(repo, "find src -exec touch src/one \\;", scope, policy=None) is None
+def test_new_targets_in_scope_pass(repo):
+    assert check(repo, "find src -exec touch src/one \\; -exec touch src/two \\;", SCOPE, policy=None) is None

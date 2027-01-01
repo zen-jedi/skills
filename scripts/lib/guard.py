@@ -163,7 +163,6 @@ from .triage import (
     tamper_next_step,
     write_scope,
 )
-from .wave_caps import ci_wave_caps as _ci_wave_caps
 
 _WRITE_TOOLS = frozenset(
     {
@@ -195,11 +194,11 @@ _AGENT_MEMORY_ROOTS = (
 )
 _BRAIN_MEMORY_ROOTS = ((".gemini", "antigravity", "brain"),)
 _EXTERNAL_WRITE_ENV_VAR = "LCB_ALLOW_EXTERNAL_WRITE_PATHS"
-# The quirks log: writable under any active scope except `stop_for_human`, and not counted toward the cap.
+# The quirks log: writable under any active scope except `stop_for_human`.
 QUIRKS_REL = "QUIRKS.md"
 
 def _quirks_exempt(root: Path, scope: dict[str, Any]) -> bool:
-    """True when a changed QUIRKS.md is exempt from out_of_scope and the cap at stop/commit time.
+    """True when a changed QUIRKS.md is exempt from out_of_scope at stop/commit time.
 
     Same rules as the pretool: a regular single-link file, not protected by the policy at the scope's base.
     """
@@ -360,71 +359,6 @@ def _collect_working_changes(root: Path) -> set[str]:
     unstaged = _git_nul_paths(root, ["diff", "--no-renames", "--name-only", "-z"])
     untracked = _git_nul_paths(root, ["ls-files", "--others", "--exclude-standard", "-z"], skip_tool_caches=True)
     return staged | unstaged | untracked
-
-
-# Files `setuptools`' `egg_info` command writes into a `<name>.egg-info/` directory next to the package
-# (root or `src/` layout), per its `egg_info.writers` list. An install step (`pip install -e .`) leaves
-# them untracked and unignored, so the no-scope CI cap would count build leftovers as the change.
-_EGG_INFO_FILES = frozenset(
-    {
-        "PKG-INFO",
-        "SOURCES.txt",
-        "dependency_links.txt",
-        "eager_resources.txt",
-        "entry_points.txt",
-        "namespace_packages.txt",
-        "requires.txt",
-        "top_level.txt",
-        "zip-safe",
-        "not-zip-safe",
-    }
-)
-
-
-def _untracked_egg_info(root: Path, untracked: set[str]) -> set[str]:
-    """Untracked files that lie directly inside a named `<package>.egg-info/` directory.
-
-    A generated directory qualifies only when git lists its `PKG-INFO` untracked too, as a regular file
-    (setuptools writes that in every `egg_info` run; a symlink is not an accepted marker); each sibling
-    file must be one of `egg_info.writers`' conventional names and a regular file, and the directory's
-    name must be a real, nonempty prefix before `.egg-info` (`.egg-info` alone is not a package name).
-    Tracked or staged paths never match (only git's untracked list is read; files committed, staged or
-    unstaged under an identically named path stay counted by the caller, which subtracts them before
-    exempting). A nested path such as `<pkg>.egg-info/sub/x` does not match either. The caller passes
-    the untracked set it already read, so no extra `ls-files` runs; the checks are bounded by that set
-    and group paths by their full directory (`src/x.egg-info` and `x.egg-info` are different
-    directories).
-    """
-    by_dir: dict[str, set[str]] = {}
-    for rel in untracked:
-        parts = rel.split("/")
-        if len(parts) < 2:  # a file at the repository root lies in no `.egg-info` directory
-            continue
-        *dirs, dirname, name = parts
-        if not dirs and dirname == ".lcb":
-            continue
-        prefix = dirname[: -len(".egg-info")] if dirname.endswith(".egg-info") else ""
-        if not prefix:
-            continue
-        by_dir.setdefault("/".join([*dirs, dirname]), set()).add(name)
-    generated: set[str] = set()
-    for directory, names in by_dir.items():
-        if "PKG-INFO" not in names or not names <= _EGG_INFO_FILES:
-            continue
-        marker = root / directory / "PKG-INFO"
-        try:
-            if not stat.S_ISREG(marker.lstat().st_mode):
-                continue
-        except OSError:
-            continue
-        for name in names:
-            try:
-                info = (root / directory / name).lstat()
-            except OSError:
-                continue
-            if stat.S_ISREG(info.st_mode):
-                generated.add(f"{directory}/{name}")
-    return generated
 
 
 def _collect_diff_changes(root: Path, ref_spec: str | None) -> set[str]:
@@ -1038,16 +972,6 @@ def _evaluate_guard(
 
     test_files = [p for p in changed_files if is_test_path(p)]
     nontest_files = [p for p in changed_files if not is_test_path(p)]
-    capped = [p for p in nontest_files if not (p == QUIRKS_REL and _quirks_exempt(root, scope))]
-    effective_cap = min(int(scope["max_nontest_files"]), 10)
-    if len(capped) > effective_cap:
-        violations.append(
-            {
-                "code": "nontest_file_cap_exceeded",
-                "message": f"Modified {len(capped)} non-test files, exceeding cap {effective_cap}",
-                "path": None,
-            }
-        )
 
     if mode == "pre-push" and working_changed:
         violations.append(
@@ -1098,40 +1022,20 @@ def _evaluate_ci_without_scope(
     base_ref_override: str | None,
     receipt_file: Path,
 ) -> tuple[dict[str, Any], int]:
-    """Fallback CI mode when no .lcb/scope.json exists: enforce <=10 non-test file cap."""
-    staged = _git_nul_paths(root, ["diff", "--cached", "--no-renames", "--name-only", "-z"])
-    unstaged = _git_nul_paths(root, ["diff", "--no-renames", "--name-only", "-z"])
-    untracked = _git_nul_paths(root, ["ls-files", "--others", "--exclude-standard", "-z"],
-                              skip_tool_caches=True)
-    # An install step can leave generated setuptools metadata (`<pkg>.egg-info/`) untracked and
-    # unignored; CI does not count it toward the cap (docs/FOLLOWUPS.md, P0.U7 re-review D). The raw
-    # lists (`changed_files`, `nontest_files`) keep it: it is still in the report and in the tree hash.
-    # The untracked set is read once here and reused, instead of a second `ls-files`.
-    generated = _untracked_egg_info(root, untracked)
+    """Fallback CI mode when no .lcb/scope.json exists: report the change; the base policy judges it."""
     ref_to_diff = base_ref_override
     if ref_to_diff is None and _resolve_commit_sha(root, "HEAD~1") is not None:
         ref_to_diff = "HEAD~1"
-    committed_changed = _collect_diff_changes(root, ref_to_diff)
-    changed_files = sorted(staged | unstaged | untracked | committed_changed)
-    # Only pure working-tree leftovers are exempt. A committed, staged or unstaged change to a path
-    # that is untracked-exempt right now still counts toward the cap: staging `git rm --cached` also
-    # leaves the path untracked, and a real edit of a file inside the directory is a change, so all
-    # tracked-change lists (committed, staged, unstaged) are subtracted before exempting.
-    exempt = generated - committed_changed - staged - unstaged
-    cap_working = (staged | unstaged | untracked) - exempt
-
+    changed_files = sorted(_collect_working_changes(root) | _collect_diff_changes(root, ref_to_diff))
     test_files = [p for p in changed_files if is_test_path(p)]
     nontest_files = [p for p in changed_files if not is_test_path(p)]
-    capped_nontest = [p for p in nontest_files if p not in exempt]
-    violations, waves = _ci_wave_caps(root, ref_to_diff, capped_nontest, cap_working)
     tree_hash = compute_tree_hash(root, exclude_lcb=True)
-    ok = len(violations) == 0
     return (
         {
             "schema_version": "1.0",
-            "ok": ok,
+            "ok": True,
             "mode": "ci",
-            "violations": violations,
+            "violations": [],
             "nontest_count": len(nontest_files),
             "test_count": len(test_files),
             "nontest_files": nontest_files,
@@ -1141,9 +1045,8 @@ def _evaluate_ci_without_scope(
             "tree_hash": tree_hash,
             "scope_path": None,
             "receipt_path": _rel_display(root, receipt_file) if receipt_file.is_file() else None,
-            "waves": waves,
         },
-        EXIT_OK if ok else EXIT_POLICY_FAIL,
+        EXIT_OK,
     )
 
 
@@ -1233,20 +1136,17 @@ def _check_proposed_write(
     base_cwd: Path,
     scope: dict[str, Any] | None,
     raw_target: str,
-    existing_nontest: set[str],
     *,
     allow_outside_tmp: bool = False,
     allow_external_memory: bool = False,
     policy: dict[str, Any] | None = None,
     content_write: bool = True,
-    count_nontest: bool = True,
     locked_link: Callable[[str], str | None] | None = None,
     entry_rel: str | None = None,
 ) -> str | None:
     """Validate a prospective write/delete path against the committed policy and active scope.
 
-    Removals leave shared inodes unchanged. Entry checks and filtered find paths
-    still enforce the policy and scope without charging the file count twice.
+    Removals leave shared inodes unchanged.
     """
     cleaned = raw_target.strip().strip("\"'")
     if (scope is not None or policy is not None) and _hits_lcb_state(root, base_cwd, raw_target, ancestors=False):
@@ -1346,24 +1246,6 @@ def _check_proposed_write(
             "triage again with it in `lcb.py triage --allowed-paths`; otherwise record it in QUIRKS.md.",
         )
 
-    counted = existing_nontest - {QUIRKS_REL}
-    effective_cap = min(int(scope["max_nontest_files"]), 10)
-    cap_next = (
-        f"keep this wave within {effective_cap} non-test files: revert a file you do not need, or record "
-        "the rest in QUIRKS.md for a later wave."
-    )
-    if count_nontest and not is_test_path(rel) and rel not in counted:
-        if len(counted) + 1 > effective_cap:
-            return _with_next(
-                f"Blocked write to '{rel}': would modify {len(counted) + 1} non-test files (cap {effective_cap})",
-                cap_next,
-            )
-    elif len(counted) > effective_cap:
-        return _with_next(
-            f"Blocked write: existing modified non-test files ({len(counted)}) exceed cap {effective_cap}",
-            cap_next,
-        )
-
     return None
 
 
@@ -1442,14 +1324,13 @@ def _load_hook_scope_and_policy(
     return scope, read_policy_at(root, policy_ref(scope)), check_write
 
 
-def _hook_existing_nontest(root: Path, scope: dict[str, Any] | None, base_ref_override: str | None) -> set[str]:
+def _require_scope_base(root: Path, scope: dict[str, Any] | None, base_ref_override: str | None) -> None:
+    """Fail closed in a hook when the scope's base or its pinned original commit no longer resolves."""
     if scope is None:
-        return set()
+        return
     effective_base = base_ref_override if base_ref_override is not None else str(scope["base_ref"])
-    explicit = base_ref_override is not None
-    diff_spec, _ = resolve_audit_base(root, effective_base, explicit=explicit)
-    changed = _collect_working_changes(root) | _scope_committed_changes(root, scope, diff_spec, explicit=explicit)
-    return {p for p in changed if not is_test_path(p)}
+    resolve_audit_base(root, effective_base, explicit=base_ref_override is not None)
+    nontest_base_ref(root, scope)
 
 
 def _required_policy_problem(args: argparse.Namespace, root: Path | None, mode: str) -> str | None:
@@ -1553,7 +1434,7 @@ def _handle_hook_pretool(args: argparse.Namespace) -> int:
         tool_args = {}
 
     try:
-        existing_nontest = _hook_existing_nontest(root, scope, args.base_ref)
+        _require_scope_base(root, scope, args.base_ref)
     except LcbError as exc:
         json_emit(_plain_deny(_state_error_reason(exc)), pretty=pretty)
         return EXIT_OK
@@ -1569,13 +1450,12 @@ def _handle_hook_pretool(args: argparse.Namespace) -> int:
                 base_cwd,
                 scope,
                 target_val,
-                existing_nontest,
                 allow_external_memory=True,
                 policy=policy,
             )
     elif tool_name == "run_command":
         cmd_line = _shell_command_from_input(tool_args, keys=("CommandLine", "command", "cmd"))
-        denial = _check_run_command(root, base_cwd, scope, cmd_line, existing_nontest, policy, check_write=check_write)
+        denial = _check_run_command(root, base_cwd, scope, cmd_line, policy, check_write=check_write)
 
     if denial is not None:
         json_emit(_plain_deny(denial), pretty=pretty)
@@ -1685,7 +1565,7 @@ def _pretool_decision(args: argparse.Namespace) -> dict[str, Any]:
     tool_input = _tool_input_from_payload(payload, "tool_input", "toolInput")
 
     try:
-        existing_nontest = _hook_existing_nontest(root, scope, args.base_ref)
+        _require_scope_base(root, scope, args.base_ref)
     except LcbError as exc:
         return deny(_state_error_reason(exc))
 
@@ -1701,7 +1581,7 @@ def _pretool_decision(args: argparse.Namespace) -> dict[str, Any]:
         if target_val is None:
             denial = _missing_path_reason(tool_name)
         else:
-            denial = check_write(root, base_cwd, scope, target_val, existing_nontest,
+            denial = check_write(root, base_cwd, scope, target_val,
                                  allow_external_memory=True, policy=policy)
     elif tool_name in _ZCODE_PATCH_TOOLS or tool_name in _OPENCODE_MULTIEDIT_TOOLS:
         if tool_name in _OPENCODE_MULTIEDIT_TOOLS:
@@ -1712,7 +1592,7 @@ def _pretool_decision(args: argparse.Namespace) -> dict[str, Any]:
             _unknown_patch_targets_reason("patch", tool_name)
             if not targets
             else _check_patch_targets(
-                check_write, root, base_cwd, scope, policy, tool_input, targets, existing_nontest
+                check_write, root, base_cwd, scope, policy, tool_input, targets
             )
         )
     elif tool_name in _ZCODE_SHELL_TOOLS:
@@ -1724,7 +1604,7 @@ def _pretool_decision(args: argparse.Namespace) -> dict[str, Any]:
             and "cwd" not in tool_input and "workdir" not in tool_input
         ):
             bash_cwd = cwd_raw
-        denial = _check_run_command(root, base_cwd, scope, cmd_line, existing_nontest, policy,
+        denial = _check_run_command(root, base_cwd, scope, cmd_line, policy,
                                     check_write=check_write, deadline=deadline, bash_cwd=bash_cwd)
 
     return deny(denial) if denial is not None else allow()
@@ -1901,7 +1781,7 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
     tool_input = _tool_input_from_payload(payload, "args", "tool_input", "toolInput")
 
     try:
-        existing_nontest = _hook_existing_nontest(root, scope, args.base_ref)
+        _require_scope_base(root, scope, args.base_ref)
     except LcbError as exc:
         json_emit(_plain_deny(_state_error_reason(exc)), pretty=pretty)
         return EXIT_OK
@@ -1917,7 +1797,6 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
                 base_cwd,
                 scope,
                 target_val,
-                existing_nontest,
                 allow_external_memory=True,
                 policy=policy,
             )
@@ -1926,29 +1805,24 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
         if not targets:
             denial = _unknown_patch_targets_reason("multiedit", tool_name)
         else:
-            prospective_nontest = set(existing_nontest)
             for target in targets:
                 denial = check_write(
                     root,
                     base_cwd,
                     scope,
                     target,
-                    prospective_nontest,
                     allow_external_memory=True,
                     policy=policy,
                 )
                 if denial is not None:
                     break
-                rel, _err = _resolve_hook_target_rel(root, base_cwd, target)
-                if rel is not None and not is_test_path(rel):
-                    prospective_nontest.add(rel)
     elif tool_name in _PATCH_TOOLS:
         targets = _extract_apply_patch_targets(tool_input)
         denial = (
             _unknown_patch_targets_reason("patch", tool_name)
             if not targets
             else _check_patch_targets(
-                check_write, root, base_cwd, scope, policy, tool_input, targets, existing_nontest
+                check_write, root, base_cwd, scope, policy, tool_input, targets
             )
         )
     elif tool_name in _ZCODE_SHELL_TOOLS:
@@ -1959,7 +1833,7 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
             wd = raw_workdir.strip()
             wd_path = Path(wd) if Path(wd).is_absolute() else (base_cwd / wd)
             bash_cwd = wd_path.resolve(strict=False)
-        denial = _check_run_command(root, bash_cwd, scope, cmd_line, existing_nontest, policy, check_write=check_write)
+        denial = _check_run_command(root, bash_cwd, scope, cmd_line, policy, check_write=check_write)
 
     if denial is not None:
         json_emit(_plain_deny(denial), pretty=pretty)
@@ -2178,7 +2052,7 @@ def _handle_guard(args: argparse.Namespace) -> int:
         no_require_verify=bool(args.no_require_verify) or oracle_runs,
     )
     if args.mode == "ci":
-        # After the scope/cap checks, so files the oracle leaves behind do not count as changes.
+        # After the scope checks, so files the oracle leaves behind do not count as changes.
         ci = _evaluate_ci_policy(root, args.base_ref, run_verify)
         seen = {(v.get("code"), v.get("path")) for v in report["violations"]}
         for violation in ci.pop("violations"):
@@ -2346,7 +2220,7 @@ def register_subparsers(subparsers: Any) -> None:
 
     guard_parser = subparsers.add_parser(
         "guard",
-        help="Enforce scope, locked tests, non-test file cap, and fresh verification receipt",
+        help="Enforce scope, locked tests, and fresh verification receipt",
     )
     guard_parser.add_argument("--scope", default=".lcb/scope.json", help="Path to scope.json")
     guard_parser.add_argument("--receipt", default=".lcb/verify_receipt.json", help="Path to verify_receipt.json")

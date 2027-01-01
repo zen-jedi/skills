@@ -59,13 +59,12 @@ def _guard(run_lcb, repo, *args, rc=0):
 @pytest.mark.parametrize("mode", ["cli", "pre-commit", "pre-push"])
 @pytest.mark.parametrize("base", [(), ("--base-ref", "HEAD")])
 def test_earlier_violation_survives_retriage(run_lcb, repo, mode, base):
-    _triage(run_lcb, repo, "--max-nontest-files", "1")
+    _triage(run_lcb, repo)
     _commit(repo, "notes.md", "src/a.py")
     args = ("--mode", mode)
     before = _guard(run_lcb, repo, *args, rc=3)
     assert {(v["code"], v["path"]) for v in before["violations"]} == {
         ("out_of_scope", "notes.md"),
-        ("nontest_file_cap_exceeded", None),
     }
     assert _triage(run_lcb, repo, *base)["base_ref"] == head_sha(repo)
     after = _guard(run_lcb, repo, *args, rc=3)
@@ -75,39 +74,16 @@ def test_earlier_violation_survives_retriage(run_lcb, repo, mode, base):
 
 
 def test_repeated_moves_count_distinct_committed_and_working_paths(run_lcb, repo):
-    _triage(run_lcb, repo, "--max-nontest-files", "1")
+    _triage(run_lcb, repo)
     _commit(repo, "src/a.py")
     _triage(run_lcb, repo)
     _commit(repo, "src/b.py")
     _triage(run_lcb, repo)
     (repo / "src/a.py").write_text("a = 3\n")
     (repo / "src/c.py").write_text("c = 4\n")
-    report = _guard(run_lcb, repo, "--mode", "cli", rc=3)
+    report = _guard(run_lcb, repo, "--mode", "cli")
     assert report["nontest_files"] == ["src/a.py", "src/b.py", "src/c.py"]
     assert report["nontest_count"] == 3
-    assert [v["code"] for v in report["violations"]] == ["nontest_file_cap_exceeded"]
-
-
-def test_cap_is_shared_with_pretool_and_rewrites_are_free(run_lcb, repo):
-    _triage(run_lcb, repo, "--max-nontest-files", "1")
-    _commit(repo, "src/a.py")
-    _triage(run_lcb, repo, "--base-ref", "HEAD")
-
-    def pretool(path):
-        payload = {
-            "tool_name": "shell",
-            "tool_input": {"command": ["bash", "-lc", f"touch {path}"]},
-            "cwd": str(repo),
-            "hook_event_name": "PreToolUse",
-            "session_id": "test",
-        }
-        return _call(run_lcb, repo, "guard", "--mode", "hook-codex-pretool", stdin=json.dumps(payload))
-
-    assert pretool("src/a.py") == {}
-    assert pretool("QUIRKS.md") == {}
-    decision = pretool("src/b.py").get("hookSpecificOutput", {})
-    assert decision.get("permissionDecision") == "deny", decision
-    assert "cap 1" in decision["permissionDecisionReason"]
 
 
 def test_rename_and_delete_keep_the_old_side_after_narrowing(run_lcb, repo):
@@ -153,8 +129,8 @@ def test_locked_test_pin_and_scope_release_stay_independent(run_lcb, repo):
     assert _guard(run_lcb, repo, "--mode", "cli")["changed_files"] == []
 
 
-def test_test_edits_quirks_and_reverted_work_are_not_extra_charges(run_lcb, repo):
-    _triage(run_lcb, repo, "--max-nontest-files", "1")
+def test_test_edits_quirks_and_reverted_work_are_not_extra_changes(run_lcb, repo):
+    _triage(run_lcb, repo)
     _commit(repo, "src/b.py")
     git_run(repo, "revert", "--no-edit", "HEAD")
     _commit(repo, "src/a.py", "QUIRKS.md", "tests/test_a.py")
@@ -176,12 +152,12 @@ def test_an_unborn_scope_uses_the_first_commit_not_the_moving_head(run_lcb, unbo
     assert _guard(run_lcb, repo, "--mode", "cli", rc=3)["changed_files"] == ["notes.md"]
 
 
-def test_non_head_base_is_not_a_new_start_for_the_file_cap(run_lcb, repo):
-    _triage(run_lcb, repo, "--max-nontest-files", "1")
+def test_non_head_base_is_not_a_new_start_for_the_file_list(run_lcb, repo):
+    _triage(run_lcb, repo)
     _commit(repo, "src/a.py")
     _commit(repo, "src/b.py")
     scope = _triage(run_lcb, repo, "--base-ref", "HEAD~1")["scope"]
-    report = _guard(run_lcb, repo, "--mode", "cli", rc=3)
+    report = _guard(run_lcb, repo, "--mode", "cli")
     assert report["nontest_files"] == ["src/a.py", "src/b.py"]
     assert scope["base_ref"] == git_run(repo, "rev-parse", "HEAD~1").stdout.strip()
 
@@ -198,26 +174,28 @@ def test_bad_accounting_pin_cannot_silently_reset_or_rewrite_the_scope(tmp_path,
         result = _call(run_lcb, repo, *cmd, rc=2)
         assert result["code"] in {"invalid_base_ref", "invalid_scope"}
         assert path.read_bytes() == before
+    payload = {"cwd": str(repo), "tool_name": "Write", "tool_input": {"file_path": "src/a.py"}}
+    hook = _call(run_lcb, repo, "guard", "--mode", "hook-zcode-pretool", stdin=json.dumps(payload))
+    assert hook["hookSpecificOutput"]["permissionDecision"] == "deny", hook
 
 
 def test_same_base_needs_no_extra_pin_and_a_failed_widening_is_atomic(run_lcb, repo):
-    _triage(run_lcb, repo, "--max-nontest-files", "1")
+    _triage(run_lcb, repo)
     assert "nontest_base_ref" not in _triage(run_lcb, repo)["scope"]
     _commit(repo, "src/a.py")
     before = (repo / SCOPE).read_bytes()
-    refused = _call(run_lcb, repo, "triage", "--targets", "src/a.py", "--max-nontest-files", "2", rc=3)
+    refused = _call(run_lcb, repo, "triage", "--targets", "src/a.py", "--allowed-paths", "**", rc=3)
     assert refused["code"] == "scope_widening_blocked"
     assert (repo / SCOPE).read_bytes() == before
     assert _guard(run_lcb, repo, "--mode", "cli")["nontest_files"] == ["src/a.py"]
 
 
-def test_scoped_ci_uses_the_same_file_cap(run_lcb, repo):
-    _triage(run_lcb, repo, "--max-nontest-files", "1")
+def test_scoped_ci_uses_the_same_file_list(run_lcb, repo):
+    _triage(run_lcb, repo)
     _commit(repo, "src/a.py", "src/b.py")
     _triage(run_lcb, repo)
-    report = _guard(run_lcb, repo, "--mode", "ci", rc=3)
+    report = _guard(run_lcb, repo, "--mode", "ci")
     assert report["nontest_count"] == 2
-    assert "nontest_file_cap_exceeded" in {item["code"] for item in report["violations"]}
 
 
 def test_an_explicit_range_does_not_make_a_malformed_pin_valid(tmp_path, run_lcb):
@@ -247,20 +225,19 @@ def test_failed_accounting_diff_is_not_an_empty_diff(run_lcb, repo, monkeypatch)
 
     monkeypatch.setattr(guard, "run_git", fail_pinned_diff)
     with pytest.raises(LcbError) as exc:
-        guard._hook_existing_nontest(repo, scope, None)
+        guard._scope_committed_changes(repo, scope, "HEAD", explicit=False)
     assert exc.value.code == "invalid_base_ref"
 
 
 def test_an_untouched_first_commit_stays_visible_through_multiple_moves(run_lcb, repo):
     original = head_sha(repo)
-    _triage(run_lcb, repo, "--max-nontest-files", "1")
+    _triage(run_lcb, repo)
     _commit(repo, "src/a.py")
     _triage(run_lcb, repo)
     _commit(repo, "src/b.py")
     _triage(run_lcb, repo)
     # No working edit may reintroduce a path that the second move forgot.
     assert not git_run(repo, "status", "--porcelain", "--untracked-files=no").stdout
-    report = _guard(run_lcb, repo, "--mode", "cli", rc=3)
+    report = _guard(run_lcb, repo, "--mode", "cli")
     assert report["nontest_files"] == ["src/a.py", "src/b.py"]
-    assert [v["code"] for v in report["violations"]] == ["nontest_file_cap_exceeded"]
     assert json.loads((repo / SCOPE).read_text())["nontest_base_ref"] == original

@@ -12,7 +12,7 @@ from lib.shell_guard import _check_run_command
 PAGE = "app/users/[id]/page.tsx"
 LINK = "app/users/d/page.tsx"
 SCOPE = {
-    "lane": "plan", "locked_test_paths": [], "tampered": None, "max_nontest_files": 10,
+    "lane": "plan", "locked_test_paths": [], "tampered": None,
     "allowed_paths": [PAGE], "literal_paths": [PAGE],
 }
 
@@ -32,7 +32,7 @@ def repo(tmp_path_factory) -> Path:
 
 
 def _run(repo, cmd, scope=SCOPE):
-    return _check_run_command(repo, repo, scope, cmd, set(), None, check_write=guard._check_proposed_write)
+    return _check_run_command(repo, repo, scope, cmd, None, check_write=guard._check_proposed_write)
 
 
 @pytest.mark.parametrize("cmd", [
@@ -70,7 +70,7 @@ def test_ordinary_glob_without_a_literal_entry_stays_allowed(repo):
 
 def test_rm_cannot_silently_exhaust_the_entry_budget(repo):
     reason = _check_run_command(
-        repo, repo, {**SCOPE, "allowed_paths": ["**"]}, "rm src/control", set(), None,
+        repo, repo, {**SCOPE, "allowed_paths": ["**"]}, "rm src/control", None,
         check_write=guard._check_proposed_write, _work_budget=[0],
     )
     assert reason and "rm directory entries" in reason
