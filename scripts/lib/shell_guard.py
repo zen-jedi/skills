@@ -13,7 +13,7 @@ import os
 import re
 import shlex
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from functools import lru_cache
 from itertools import islice
@@ -621,7 +621,6 @@ def _word_projection(parsed: shell.Program, work: list[int]) -> shell.Program | 
     """One extra view after the original checks, preserving the same frames and cwd transitions."""
     if not parsed.tokens or "{" not in parsed.source:
         return None
-    from dataclasses import replace
 
     commands = []
     for seg in parsed.commands:
@@ -2494,6 +2493,46 @@ def _creation_targets(seg: shell.Command, cmd: str, rest: list[str], targets: li
                 yield args[0]
 
 
+def _fixed_child(path: str) -> bool:
+    """A literal relative name with no expansion or parent traversal."""
+    return bool(re.fullmatch(r"[\w .@+/-]+", path)) and all(
+        part and part == part.strip() and part not in {".", ".."} for part in path.split("/")
+    )
+
+
+def _bind_pwd_redirect(parsed: shell.Program) -> shell.Program:
+    """Use the walker's current directory for one quoted Bash output, without evaluating shell text."""
+    if len(parsed.commands) not in (1, 2):
+        return parsed
+    *prefix, command = parsed.commands
+    if any(c.frames or c.pipeline or c.substitutions for c in parsed.commands):
+        return parsed
+    if prefix:
+        # Only a successful literal cd can precede the output. The walker already
+        # follows its symlinks. An assignment or another command could rebind PWD.
+        cd = prefix[0]
+        if (cd.separator != "&&" or cd.redirects or len(cd.argv) != 2 or cd.argv[0] != "cd"
+                or os.environ.get("CDPATH") or cd.argv[1].startswith("-") or not _fixed_child(cd.argv[1])):
+            return parsed
+    if (command.separator or not command.argv or command.argv[0] not in {"echo", "printf", ":"}
+            or any(w.dynamic or w.unresolved for w in command.argv) or len(command.redirects) != 1):
+        return parsed
+    redir = command.redirects[0]
+    token = redir.target.token
+    if (redir.operator not in {">", ">>"} or redir.named_fd or not token or token.incomplete
+            or len(token.parts) != 3):
+        return parsed
+    opening, parameter, suffix = token.parts
+    if (opening.kind != "double" or opening.value or parameter.kind != "parameter" or not parameter.quoted
+            or parameter.value not in {"$PWD", "${PWD}"} or suffix.kind != "double"
+            or not suffix.value.startswith("/") or not _fixed_child(suffix.value[1:])):
+        return parsed
+    # Keep the original program and tokens for syntax checks. The normal scope,
+    # policy, test lock and file count checks all see the same relative target.
+    output = replace(redir, target=shell.Word("." + suffix.value))
+    return replace(parsed, commands=(*prefix, replace(command, redirects=(output,))))
+
+
 def _redirect_denial(parsed: shell.Program, standalone_c: bool) -> str | None:
     for seg in parsed.commands:
         for output in seg.outputs:
@@ -2523,6 +2562,7 @@ def _check_run_command(
     *,
     check_write: WriteCheck,
     deadline: float | None = None,
+    bash_cwd: str | None = None,
     _depth: int = 0,
     _work_budget: list[int] | None = None,
     _standalone_c: bool = False,
@@ -2550,6 +2590,11 @@ def _check_run_command(
         if _depth and (charge := _budget_charge(work, "nested shell commands")):
             return charge
         parsed = shell.program(cmd_line)
+        if (
+            not _depth and scope is not None and bash_cwd == str(base_cwd)
+            and "PWD" in parsed.source and base_cwd.is_dir()
+        ):
+            parsed = _bind_pwd_redirect(parsed)
         denial = _walk_program(
             root, base_cwd, scope, parsed, existing_nontest, policy, check_write, _depth, work,
             fish_sequence=_fish_sequence,
