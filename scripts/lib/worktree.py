@@ -665,11 +665,11 @@ def register_subparsers(subparsers: Any) -> None:
     remove_p.add_argument("--into", default="HEAD", help="Target branch/ref worktree commits must be merged into")
     remove_p.set_defaults(func=handle_worktree_remove)
 
-    # `prove-test` runs the change's tests in temporary snapshots; registered here so `scripts/lcb.py` keeps
+    # `prove-test` runs the change's tests in a temporary snapshot; registered here so `scripts/lcb.py` keeps
     # its module list (AST discovery reads this literal).
     prove_p = subparsers.add_parser(
         "prove-test",
-        help="Prove a test fails on the base code and passes on the change; write .lcb/prove_receipt.json",
+        help="Check that a test does not already pass on the base code; write .lcb/prove_receipt.json",
     )
     prove_test.add_arguments(prove_p)
     prove_p.set_defaults(func=prove_test.handle)

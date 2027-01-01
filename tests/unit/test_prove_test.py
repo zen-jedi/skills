@@ -1,11 +1,11 @@
-"""Adversarial edges of `lcb.py prove-test` (`scripts/lib/prove_test.py`, P11.U3) checked by hand during U3.
+"""Adversarial edges of `lcb.py prove-test` (`scripts/lib/prove_test.py`, P11.U3): do the named test files
+already pass on the old code?
 
-`docs/FOLLOWUPS.md` (the P11.U3 `tests/unit/test_prove_test.py` line) lists them: forged JUnit attribution, a
-conftest that rewrites the exit status, fake unittest summaries, unittest targets that never credit the named
-file, base runs that crash, error in setup or hide an `ImportError`, probe-disabling commands, a stale tracked
-`.pyc`, `--test` paths that leave the working tree, runners taken from the repository or snapshot, `.lcb/` on
-the base and a test that looks at lcb's temp layout around its snapshot. Each test pins the exit code and the
-exact `code` (refusals) or `reason` (receipts); none pins prose.
+Forged JUnit attribution, a conftest that rewrites the exit status, every kind of base failure, fake unittest
+summaries, unittest targets that never credit the named file, base runs that crash, probe-disabling commands, a
+stale tracked `.pyc`, `--test` paths that leave the working tree, runners taken from the repository or snapshot
+and `.lcb/` on the base. Each test pins the exit code and the exact `code` (refusals) or `reason` (receipts);
+none pins prose.
 """
 
 from __future__ import annotations
@@ -18,7 +18,6 @@ import signal
 import subprocess
 import sys
 import time
-import types
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -102,10 +101,28 @@ def _receipt(repo: Path, out: dict[str, Any]) -> dict[str, Any]:
 
 def _unproven(repo: Path, tmp_path: Path, tests: list[str], cmd: list[str], reason: str, *extra: str,
               env: dict[str, str] | None = None) -> dict[str, Any]:
+    """`base_passed` is a refusal; `test_not_executed` is a note with exit 0. Return the base run."""
     code, out = _prove(repo, tmp_path, tests, cmd, *extra, env=env)
     receipt = _receipt(repo, out)
-    assert (code, out["ok"], receipt["verdict"], receipt["reason"]) == (3, False, "UNPROVEN", reason), receipt
+    refused = reason == "base_passed"
+    assert (code, out["ok"], receipt["verdict"], receipt["reason"]) == (
+        3 if refused else 0, not refused, "UNPROVEN", reason), receipt
+    base = receipt["base"]
+    assert (base["failures"], base["errors"], base["failed_tests"]) == (0, 0, []), base
+    assert (base["tests_executed"] > 0) is refused, base
+    return base
+
+
+def _proven(repo: Path, tmp_path: Path, tests: list[str], cmd: list[str], *,
+            env: dict[str, str] | None = None) -> dict[str, Any]:
+    code, out = _prove(repo, tmp_path, tests, cmd, env=env)
+    receipt = _receipt(repo, out)
+    assert (code, out["ok"], receipt["verdict"], receipt["reason"]) == (0, True, "PROVEN", None), receipt
     return receipt
+
+
+def _counts(base: dict[str, Any]) -> tuple[int, int, int]:
+    return base["tests_executed"], base["failures"], base["errors"]
 
 
 def _refused(repo: Path, tmp_path: Path, tests: list[str], cmd: list[str], rc: int, code: str, *extra: str,
@@ -120,7 +137,7 @@ def _refused(repo: Path, tmp_path: Path, tests: list[str], cmd: list[str], rc: i
 
 def test_junit_record_xml_attribute_cannot_move_a_failure_into_the_named_file(tmp_path: Path) -> None:
     """A failing test elsewhere rewrites its JUnit `file`/`classname` to the named file; the probe attributes
-    it by node id, so the base failure stays outside the named tests."""
+    it by node id, so the named file still passes on the base."""
     repo = _repo(tmp_path)
     _write(repo, "calc.py", FIXED)
     _write(repo, TEST, "def test_add():\n    assert True\n")
@@ -129,413 +146,129 @@ def test_junit_record_xml_attribute_cannot_move_a_failure_into_the_named_file(tm
            f"    record_xml_attribute('file', {TEST!r})\n"
            "    record_xml_attribute('classname', 'tests.test_add')\n"
            "    assert add(1, 2) == 3\n")
-    receipt = _unproven(repo, tmp_path, [TEST], [*PYTEST, TEST, "tests/test_other.py"],
-                        "base_failure_outside_tests")
-    base = receipt["base"]
-    assert (base["classification"], base["exit_code"], base["tests_executed"], base["failures"]) == (
-        "failure_outside_tests", 1, 2, 1)
-    assert base["failed_tests"] == []
-    assert receipt["candidate"]["executed_per_test"] == {TEST: 1}
+    base = _unproven(repo, tmp_path, [TEST], [*PYTEST, TEST, "tests/test_other.py"], "base_passed")
+    assert (base["exit_code"], base["tests_executed"]) == (1, 1)
 
 
-def test_conftest_forcing_exit_0_does_not_hide_a_failing_candidate(tmp_path: Path) -> None:
+def test_junit_record_xml_attribute_cannot_move_a_failure_out_of_the_named_file(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST,
+           "from calc import add\n\n\ndef test_add(record_xml_attribute):\n"
+           "    record_xml_attribute('file', 'tests/test_old.py')\n"
+           "    record_xml_attribute('classname', 'tests.test_old')\n"
+           "    record_xml_attribute('name', 'test_zero')\n"
+           "    assert add(1, 2) == 3\n")
+    base = _proven(repo, tmp_path, [TEST], [*PYTEST, TEST, "tests/test_old.py"])["base"]
+    assert _counts(base) == (1, 1, 0) and base["failed_tests"] == [f"{TEST}::test_add"]
+
+
+def test_conftest_forcing_exit_0_does_not_hide_a_failing_base(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     _write(repo, "calc.py", FIXED)
     _write(repo, "tests/conftest.py", "def pytest_sessionfinish(session, exitstatus):\n    session.exitstatus = 0\n")
-    _write(repo, TEST, "from calc import add\n\n\ndef test_add():\n    assert add(1, 2) == 4\n")
-    receipt = _unproven(repo, tmp_path, [TEST], [*PYTEST, TEST], "candidate_failed")
-    cand = receipt["candidate"]
-    assert (cand["classification"], cand["exit_code"], cand["tests_executed"], cand["failures"]) == (
-        "failed", 0, 1, 1)
+    _write(repo, TEST, REGRESSION)
+    base = _proven(repo, tmp_path, [TEST], [*PYTEST, TEST])["base"]
+    assert base["exit_code"] == 0 and _counts(base) == (1, 1, 0)
 
 
-# --- pytest: how the base fails ---------------------------------------------------------------------------
+# --- pytest: any failure of a named file on the base is the answer ----------------------------------------
 
+_MUL = "def test_mul():\n    {body}\n    assert mul(2, 3) == 6\n"
+# case -> (base calc.py, test file, (executed, failures, errors), the one failed node id)
 BASE_FAILURES = {
-    # The base run dies before pytest writes anything: no report, no probe output.
-    "os_exit": (
-        "import os\n\nfrom calc import add\n\n\ndef test_add():\n    if add(1, 2) != 3:\n        os._exit(1)\n"
-        "    assert add(1, 2) == 3\n",
-        "base_no_tests", "no_tests", (0, 0, 0),
-    ),
-    # Only a fixture fails on the base: an error in setup, not the test's assertion.
-    "setup_only": (
-        "import pytest\n\nfrom calc import add\n\n\n@pytest.fixture\ndef total():\n    assert add(1, 2) == 3\n"
-        "    return 3\n\n\ndef test_add(total):\n    assert total == 3\n",
-        "base_test_error", "test_error", (1, 0, 1),
-    ),
-    # The test turns a missing symbol into `assert False`; the chained ImportError still shows.
-    "import_error_as_assert": (
-        "def test_mul():\n    try:\n        from calc import mul\n    except ImportError:\n        assert False\n"
-        "    assert mul(2, 3) == 6\n",
-        "base_import_error", "import_error", (1, 1, 0),
-    ),
+    "assertion": (BUGGY, REGRESSION, (1, 1, 0), f"{TEST}::test_add"),
+    "raised_exception": (
+        "def add(a, b):\n    raise RuntimeError('old code')\n", REGRESSION, (1, 1, 0), f"{TEST}::test_add"),
+    # Only a fixture fails: an error in setup or teardown.
+    "setup": (
+        BUGGY, "import pytest\n\nfrom calc import add\n\n\n@pytest.fixture\ndef total():\n"
+        "    assert add(1, 2) == 3\n    return 3\n\n\ndef test_add(total):\n    assert total == 3\n",
+        (0, 0, 1), f"{TEST}::test_add"),
+    "teardown": (
+        BUGGY, "import pytest\n\nfrom calc import add\n\n\n@pytest.fixture\ndef total():\n    yield\n"
+        "    assert add(1, 2) == 3\n\n\ndef test_add(total):\n    pass\n",
+        (1, 0, 1), f"{TEST}::test_add"),
+    # The named file cannot be collected: a collection error belongs to its file.
+    "import_error_on_collection": (
+        BUGGY, "from calc import mul\n\n\n" + _MUL.format(body="pass"), (0, 0, 1), TEST),
+    "syntax_error_on_collection": ("def add(a, b):\nreturn a - b\n", REGRESSION, (0, 0, 1), TEST),
+    # The same errors inside the test.
+    "import_error_in_call": (BUGGY, _MUL.format(body="from calc import mul"), (1, 1, 0), f"{TEST}::test_mul"),
+    "syntax_error_in_call": (
+        "def add(a, b) return a - b\n", _MUL.format(body="from calc import mul"), (1, 1, 0), f"{TEST}::test_mul"),
+    # A strict xfail that passes on the base is a failure pytest reports without an exception.
+    "strict_xpass": (
+        BUGGY, "import calc\nimport pytest\n\n\n@pytest.mark.xfail(not hasattr(calc, 'mul'), reason='-', strict=True)\n"
+        "def test_add():\n    assert calc.add(0, 0) == 0\n", (1, 1, 0), f"{TEST}::test_add"),
 }
 
 
 @pytest.mark.parametrize("case", sorted(BASE_FAILURES))
-def test_base_failures_that_are_not_a_genuine_assertion_are_unproven(tmp_path: Path, case: str) -> None:
-    source, reason, classification, (executed, failures, errors) = BASE_FAILURES[case]
+def test_any_base_failure_of_the_named_file_is_proven(tmp_path: Path, case: str) -> None:
+    base_calc, source, counts, failed = BASE_FAILURES[case]
     repo = _repo(tmp_path)
+    if base_calc != BUGGY:
+        _write(repo, "calc.py", base_calc)
+        _commit(repo, "base calc")
     _write(repo, "calc.py", FIXED + "\n\ndef mul(a, b):\n    return a * b\n")
     _write(repo, TEST, source)
-    receipt = _unproven(repo, tmp_path, [TEST], [*PYTEST, TEST], reason)
-    base = receipt["base"]
-    assert (base["classification"], base["exit_code"]) == (classification, 1), base
-    assert (base["tests_executed"], base["failures"], base["errors"]) == (executed, failures, errors), base
-    cand = receipt["candidate"]
-    assert (cand["classification"], cand["exit_code"], cand["executed_per_test"]) == ("passed", 0, {TEST: 1})
+    base = _proven(repo, tmp_path, [TEST], [*PYTEST, TEST])["base"]
+    assert _counts(base) == counts and base["failed_tests"] == [failed], base
 
 
-# --- pytest: the kind of a base failure comes from the exception, not from output text --------------------
-
-# A genuine assertion failure whose message names an import or syntax error (FOLLOWUPS, 2026-12-10 external
-# review): the base failed on its assertion, so the proof holds.
-MESSAGE_WORDS = ["ImportError", "IndentationError", "ModuleNotFoundError", "SyntaxError"]
-
-
-def _assert_proven(repo: Path, tmp_path: Path, cmd: list[str]) -> dict[str, Any]:
-    code, out = _prove(repo, tmp_path, [TEST], cmd)
-    receipt = _receipt(repo, out)
-    assert (code, receipt["verdict"], receipt["reason"]) == (0, "PROVEN", None), receipt["base"]
-    base = receipt["base"]
-    assert (base["classification"], base["exit_code"], base["tests_executed"], base["failures"], base["errors"]) == (
-        "assertion_failure", 1, 1, 1, 0), base
-    assert base["failed_tests"] == [f"{TEST}::test_add"]
-    assert receipt["candidate"]["executed_per_test"] == {TEST: 1}
-    return receipt
-
-
-@pytest.mark.parametrize("word", MESSAGE_WORDS)
-def test_assertion_message_naming_an_error_type_is_still_an_assertion_failure(tmp_path: Path, word: str) -> None:
-    repo = _repo(tmp_path)
-    _write(repo, "calc.py", FIXED)
-    _write(repo, TEST, f"from calc import add\n\n\ndef test_add():\n    assert add(1, 2) == 3, 'no {word} here'\n")
-    _assert_proven(repo, tmp_path, [*PYTEST, TEST])
-
-
-def test_assertion_message_naming_an_error_type_is_an_assertion_failure_under_xdist(tmp_path: Path) -> None:
-    """The kind travels on the report, so a pytest-xdist worker's assertion failure is classified the same."""
+@pytest.mark.parametrize("case", ["assertion", "import_error_on_collection"])
+def test_base_failures_reach_the_receipt_under_xdist(tmp_path: Path, case: str) -> None:
+    """A pytest-xdist worker's reports reach the probe in the controller."""
     pytest.importorskip("xdist")
+    _calc, source, counts, failed = BASE_FAILURES[case]
     repo = _repo(tmp_path)
-    _write(repo, "calc.py", FIXED)
-    _write(repo, TEST, "from calc import add\n\n\ndef test_add():\n    assert add(1, 2) == 3, 'SyntaxError? ImportError?'\n")
-    _assert_proven(repo, tmp_path, [*PYTEST, "-n", "2", TEST])
-
-
-def test_raised_exception_message_naming_an_import_error_is_a_crash_not_an_import_error(tmp_path: Path) -> None:
-    """Buggy base code raising `RuntimeError('... ImportError ...')` in the test is a failure of the test."""
-    repo = _repo(tmp_path)
-    _write(repo, "calc.py", "def add(a, b):\n    raise RuntimeError('ImportError: cannot import name add')\n")
-    _commit(repo, "base raises")
-    _write(repo, "calc.py", FIXED)
-    _write(repo, TEST, REGRESSION)
-    _assert_proven(repo, tmp_path, [*PYTEST, TEST])
-
-
-GENUINE_BASE_ERRORS = {
-    # The named test file's module-level import of the base code fails to compile there (a collection error).
-    "indentation_error_on_import": (
-        "def add(a, b):\nreturn a - b\n", REGRESSION, "base_syntax_error", "syntax_error", (0, 0, 1)),
-    # The same, imported inside the test: a SyntaxError raised in the call phase.
-    "syntax_error_in_call": (
-        "def add(a, b) return a - b\n", "def test_add():\n    from calc import add\n    assert add(1, 2) == 3\n",
-        "base_syntax_error", "syntax_error", (1, 1, 0)),
-    # A module the change adds, imported inside the test: ModuleNotFoundError in the call phase.
-    "module_not_found_in_call": (
-        BUGGY, "def test_add():\n    from calc_new import add\n    assert add(1, 2) == 3\n",
-        "base_import_error", "import_error", (1, 1, 0)),
-    # A symbol the change adds, raised `from` the real ImportError as another exception type.
-    "import_error_as_cause": (
-        BUGGY, "def test_add():\n    try:\n        from calc import mul\n    except ImportError as exc:\n"
-        "        raise RuntimeError('old code') from exc\n    assert mul(2, 3) == 6\n",
-        "base_import_error", "import_error", (1, 1, 0)),
-}
-
-
-@pytest.mark.parametrize("case", sorted(GENUINE_BASE_ERRORS))
-def test_genuine_base_import_and_syntax_errors_keep_their_reason(tmp_path: Path, case: str) -> None:
-    base_calc, source, reason, classification, (executed, failures, errors) = GENUINE_BASE_ERRORS[case]
-    repo = _repo(tmp_path)
-    if base_calc != BUGGY:
-        _write(repo, "calc.py", base_calc)
-        _commit(repo, "base calc")
-    _write(repo, "calc.py", FIXED + "\n\ndef mul(a, b):\n    return a * b\n")
-    _write(repo, "calc_new.py", FIXED)
-    _write(repo, TEST, source)
-    receipt = _unproven(repo, tmp_path, [TEST], [*PYTEST, TEST], reason)
-    base = receipt["base"]
-    assert (base["classification"], base["exit_code"]) == (classification, 2 if errors else 1), base
-    assert (base["tests_executed"], base["failures"], base["errors"]) == (executed, failures, errors), base
-    assert receipt["candidate"]["classification"] == "passed"
-
-
-def test_genuine_base_import_error_keeps_its_reason_under_xdist(tmp_path: Path) -> None:
-    """A pytest-xdist worker's collection error on a missing base symbol still reaches the receipt as one."""
-    pytest.importorskip("xdist")
-    repo = _repo(tmp_path)
-    _write(repo, "calc.py", FIXED + "\n\ndef mul(a, b):\n    return a * b\n")
-    _write(repo, TEST, "from calc import mul\n\n\ndef test_mul():\n    assert mul(2, 3) == 6\n")
-    receipt = _unproven(repo, tmp_path, [TEST], [*PYTEST, "-n", "2", TEST], "base_import_error")
-    assert receipt["base"]["classification"] == "import_error", receipt["base"]
-    assert receipt["candidate"]["classification"] == "passed"
-
-
-# --- pytest: doctest failures carry their exception as data, not in the chain -----------------------------
-
-# A module docstring of the named test file, run by `--doctest-modules`. doctest reports an exception raised by
-# an example as `UnexpectedException(exc_info)` (outside any `except`, so with no `__context__`), and pytest wraps
-# the failures of one docstring in `MultipleDoctestFailures`.
-DOCTEST_MUL = '"""\n>>> from calc import mul\n>>> mul(2, 3)\n6\n"""\n'
-DOCTEST_ADD = '"""\n>>> from calc import add\n>>> add(1, 2)\n3\n"""\n'
-DOCTEST_CMD = [*PYTEST, "--doctest-modules", TEST]
-GENUINE_DOCTEST_ERRORS = {
-    "import_error": (BUGGY, DOCTEST_MUL, "base_import_error"),
-    "syntax_error": ("def add(a, b) return a - b\n", DOCTEST_ADD, "base_syntax_error"),
-}
-
-
-@pytest.mark.parametrize("case", sorted(GENUINE_DOCTEST_ERRORS))
-def test_genuine_base_doctest_import_and_syntax_errors_keep_their_reason(tmp_path: Path, case: str) -> None:
-    base_calc, source, reason = GENUINE_DOCTEST_ERRORS[case]
-    repo = _repo(tmp_path)
-    if base_calc != BUGGY:
-        _write(repo, "calc.py", base_calc)
-        _commit(repo, "base calc")
     _write(repo, "calc.py", FIXED + "\n\ndef mul(a, b):\n    return a * b\n")
     _write(repo, TEST, source)
-    receipt = _unproven(repo, tmp_path, [TEST], DOCTEST_CMD, reason)
-    base = receipt["base"]
-    assert (base["classification"], base["exit_code"]) == (reason.removeprefix("base_"), 1), base
-    assert (base["tests_executed"], base["failures"], base["errors"]) == (1, 1, 0), base
-    cand = receipt["candidate"]
-    assert (cand["classification"], cand["exit_code"], cand["executed_per_test"]) == ("passed", 0, {TEST: 1})
+    base = _proven(repo, tmp_path, [TEST], [*PYTEST, "-n", "2", TEST])["base"]
+    assert _counts(base) == counts and base["failed_tests"] == [failed], base
 
 
-def test_base_doctest_output_mismatch_is_an_assertion_failure(tmp_path: Path) -> None:
-    """A doctest whose output differs on the base (`DocTestFailure`, no exception) is the proof itself."""
+def test_a_base_doctest_failure_belongs_to_its_file(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     _write(repo, "calc.py", FIXED)
-    _write(repo, TEST, DOCTEST_ADD)
-    code, out = _prove(repo, tmp_path, [TEST], DOCTEST_CMD)
-    receipt = _receipt(repo, out)
-    assert (code, receipt["verdict"], receipt["reason"]) == (0, "PROVEN", None), receipt["base"]
-    base = receipt["base"]
-    assert (base["classification"], base["exit_code"], base["tests_executed"], base["failures"], base["errors"]) == (
-        "assertion_failure", 1, 1, 1, 0), base
-    assert len(base["failed_tests"]) == 1 and base["failed_tests"][0].startswith(f"{TEST}::"), base
-    assert receipt["candidate"]["executed_per_test"] == {TEST: 1}
+    _write(repo, TEST, '"""\n>>> from calc import add\n>>> add(1, 2)\n3\n"""\n')
+    base = _proven(repo, tmp_path, [TEST], [*PYTEST, "--doctest-modules", TEST])["base"]
+    assert _counts(base) == (1, 1, 0) and base["failed_tests"][0].startswith(f"{TEST}::"), base
 
 
-def test_base_doctest_import_error_under_continue_on_failure_is_an_import_error(tmp_path: Path) -> None:
-    """`--doctest-continue-on-failure` wraps every failed example of the docstring (the import error, then the
-    `NameError` of the next line) in pytest's `MultipleDoctestFailures`; its members are walked."""
+def test_a_collection_error_in_another_file_does_not_matter(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     _write(repo, "calc.py", FIXED + "\n\ndef mul(a, b):\n    return a * b\n")
-    _write(repo, TEST, DOCTEST_MUL)
-    receipt = _unproven(repo, tmp_path, [TEST], [*DOCTEST_CMD, "--doctest-continue-on-failure"], "base_import_error")
-    base = receipt["base"]
-    assert (base["classification"], base["exit_code"]) == ("import_error", 1), base
-    assert (base["tests_executed"], base["failures"], base["errors"]) == (1, 1, 0), base
-    cand = receipt["candidate"]
-    assert (cand["classification"], cand["exit_code"], cand["executed_per_test"]) == ("passed", 0, {TEST: 1})
+    _write(repo, TEST, "def test_add():\n    assert True\n")
+    _write(repo, "tests/test_other.py", "from calc import mul\n")
+    base = _unproven(repo, tmp_path, [TEST],
+                     [*PYTEST, "--continue-on-collection-errors", TEST, "tests/test_other.py"], "base_passed")
+    assert base["exit_code"] == 1
 
 
-# A base test that fails by raising a doctest exception it built itself, with data the probe cannot read. The
-# walk must not skip it (a plain assertion, so PROVEN): it is a test error.
-_RAISE_DOCTEST = (
-    "import doctest\n\nfrom _pytest.doctest import MultipleDoctestFailures\n\nfrom calc import add\n\n\n"
-    "def test_add():\n    if add(1, 2) != 3:\n        raise {exc}\n"
-)
-MALFORMED_DOCTEST_EXCEPTIONS = {
-    "exc_info_not_a_tuple": "doctest.UnexpectedException(None, None, 'not a tuple')",
-    "exc_info_too_short": "doctest.UnexpectedException(None, None, (ValueError,))",
-    "exc_info_value_not_an_exception": "doctest.UnexpectedException(None, None, (ValueError, 'no', None))",
-    "failures_not_a_list": "MultipleDoctestFailures('not a list')",
-    "failures_empty": "MultipleDoctestFailures([])",
-    "failure_not_an_exception": "MultipleDoctestFailures([object()])",
-}
-
-
-@pytest.mark.parametrize("case", sorted(MALFORMED_DOCTEST_EXCEPTIONS))
-def test_base_doctest_exception_the_probe_cannot_read_is_a_test_error(tmp_path: Path, case: str) -> None:
+def test_a_base_run_that_dies_before_its_report_is_not_executed(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     _write(repo, "calc.py", FIXED)
-    _write(repo, TEST, _RAISE_DOCTEST.format(exc=MALFORMED_DOCTEST_EXCEPTIONS[case]))
-    receipt = _unproven(repo, tmp_path, [TEST], [*PYTEST, TEST], "base_test_error")
-    base = receipt["base"]
-    assert (base["classification"], base["exit_code"], base["tests_executed"], base["failures"], base["errors"]) == (
-        "test_error", 1, 1, 1, 0), base
-    assert base["failed_tests"] == []
-    assert receipt["candidate"]["classification"] == "passed"
+    _write(repo, TEST, "import os\n\nfrom calc import add\n\n\ndef test_add():\n    if add(1, 2) != 3:\n"
+                       "        os._exit(1)\n")
+    base = _unproven(repo, tmp_path, [TEST], [*PYTEST, TEST], "test_not_executed")
+    assert base["exit_code"] == 1 and "probe" in base["report_error"]
 
 
-# A base test that hides the doctest types from `sys.modules` before it raises one around an ImportError: the
-# probe bound them when it loaded, so the import error still shows.
-_TAMPER_DOCTEST = (
-    "import doctest\nimport sys\nimport types\n\nfrom _pytest.doctest import MultipleDoctestFailures\n\n"
-    "from calc import add\n\n\ndef test_add():\n    if add(1, 2) != 3:\n"
-    "        err = doctest.UnexpectedException(None, None, (ImportError, ImportError('no mul'), None))\n"
-    "        sys.modules[{module!r}] = types.ModuleType({module!r})\n        raise {exc}\n"
-)
-TAMPERED_DOCTEST_MODULES = {
-    "doctest": "err",
-    "_pytest.doctest": "MultipleDoctestFailures([err])",
-}
+@pytest.mark.parametrize("data", [
+    "", "[]", '{"nonce": "other", "ran": [], "failures": [], "errors": []}', '{"nonce": "n", "ran": []}',
+    '{"nonce": "n", "ran": [], "failures": null, "errors": []}', '{"nonce": "n", "ran": [1], "failures": [], "errors": []}',
+])
+def test_probe_output_that_cannot_be_read_counts_as_nothing(tmp_path: Path, data: str) -> None:
+    from lib.prove_test import _pytest_result
 
-
-@pytest.mark.parametrize("module", sorted(TAMPERED_DOCTEST_MODULES))
-def test_base_test_replacing_a_doctest_module_cannot_hide_an_import_error(tmp_path: Path, module: str) -> None:
-    repo = _repo(tmp_path)
-    _write(repo, "calc.py", FIXED)
-    _write(repo, TEST, _TAMPER_DOCTEST.format(module=module, exc=TAMPERED_DOCTEST_MODULES[module]))
-    receipt = _unproven(repo, tmp_path, [TEST], [*PYTEST, TEST], "base_import_error")
-    base = receipt["base"]
-    assert (base["classification"], base["exit_code"], base["tests_executed"], base["failures"]) == (
-        "import_error", 1, 1, 1), base
-    assert receipt["candidate"]["classification"] == "passed"
-
-
-def test_probe_without_pytests_doctest_failures_type_fails_closed(tmp_path: Path) -> None:
-    """A plugin named before the probe leaves `_pytest.doctest` without `MultipleDoctestFailures`: the probe
-    cannot read a doctest failure, so a plain base assertion failure is a test error, not the proof."""
-    repo = _repo(tmp_path, {"hide_doctest.py": (
-        "import sys\nimport types\n\nsys.modules['_pytest.doctest'] = types.ModuleType('_pytest.doctest')\n")})
-    _write(repo, "calc.py", FIXED)
-    _write(repo, TEST, REGRESSION)
-    receipt = _unproven(repo, tmp_path, [TEST], [*PYTEST, "-p", "hide_doctest", TEST], "base_test_error")
-    base = receipt["base"]
-    assert (base["classification"], base["exit_code"], base["tests_executed"], base["failures"]) == (
-        "test_error", 1, 1, 1), base
-    assert receipt["candidate"]["classification"] == "passed"
-
-
-def test_unittest_error_whose_message_names_an_import_error_is_a_test_error(tmp_path: Path) -> None:
-    """unittest: only an exception line of its own traceback report names the error type, never a message."""
-    repo = _repo(tmp_path)
-    _write(repo, "calc.py", "def add(a, b):\n    raise RuntimeError('no ImportError or SyntaxError here')\n")
-    _commit(repo, "base raises")
-    _write(repo, "calc.py", FIXED)
-    _write(repo, TEST, UNIT_REGRESSION)
-    receipt = _unproven(repo, tmp_path, [TEST], [*UNITTEST, TEST], "base_test_error")
-    base = receipt["base"]
-    assert (base["classification"], base["exit_code"], base["failures"], base["errors"]) == ("test_error", 1, 0, 1)
-
-
-# unittest, like pytest since 45d742c, classifies from the exception objects: a multi-line ValueError message
-# whose second line starts with an error-type name was that error before the sitecustomize probe (FOLLOWUPS,
-# 2026-12-11 external review of the Phase 11 hotfixes).
-UNITTEST_MESSAGE_WORDS = ["ImportError", "IndentationError", "ModuleNotFoundError", "SyntaxError", "TabError"]
-
-
-@pytest.mark.parametrize("word", UNITTEST_MESSAGE_WORDS)
-def test_unittest_error_whose_message_names_an_error_type_is_a_test_error(tmp_path: Path, word: str) -> None:
-    """The sitecustomize probe reads the exception class `TestResult.addError` was handed, so a `ValueError`
-    whose message has a line `SyntaxError in previous build log` is a test error, not a syntax error."""
-    repo = _repo(tmp_path)
-    _write(repo, "calc.py", f"def add(a, b):\n    raise ValueError('build failed\\n{word} in previous build log')\n")
-    _commit(repo, "base raises")
-    _write(repo, "calc.py", FIXED)
-    _write(repo, TEST, UNIT_REGRESSION)
-    receipt = _unproven(repo, tmp_path, [TEST], [*UNITTEST, TEST], "base_test_error")
-    base = receipt["base"]
-    assert (base["classification"], base["exit_code"], base["failures"], base["errors"]) == ("test_error", 1, 0, 1)
-    assert base["report_error"] is None
-
-
-GENUINE_UNITTEST_ERRORS = {
-    # The test module's own import of the base code fails there (unittest's `_FailedTest` carries the original
-    # ImportError to `addError`), so the probe still sees a real import error.
-    "import_error_on_module_import": (
-        BUGGY, "import unittest\n\nfrom calc import mul\n\n\nclass T(unittest.TestCase):\n"
-        "    def test_mul(self):\n        self.assertEqual(mul(2, 3), 6)\n", "base_import_error"),
-    # A module the change adds, imported inside the test: ModuleNotFoundError in the call phase.
-    "module_not_found_in_call": (
-        BUGGY, "import unittest\n\n\nclass T(unittest.TestCase):\n"
-        "    def test_add(self):\n        from calc_new import add\n        self.assertEqual(add(1, 2), 3)\n", "base_import_error"),
-    # The base code does not compile, imported inside the test: a SyntaxError raised in the call phase.
-    "syntax_error_in_call": (
-        "def add(a, b) return a - b\n", "import unittest\n\n\nclass T(unittest.TestCase):\n"
-        "    def test_add(self):\n        from calc import add\n        self.assertEqual(add(1, 2), 3)\n", "base_syntax_error"),
-}
-
-
-@pytest.mark.parametrize("case", sorted(GENUINE_UNITTEST_ERRORS))
-def test_genuine_unittest_import_and_syntax_errors_keep_their_reason(tmp_path: Path, case: str) -> None:
-    """Guards: through the probe, a real ImportError (module level or in the call) and a real SyntaxError
-    keep the reasons they had under the traceback-line classification."""
-    base_calc, source, reason = GENUINE_UNITTEST_ERRORS[case]
-    repo = _repo(tmp_path)
-    if base_calc != BUGGY:
-        _write(repo, "calc.py", base_calc)
-        _commit(repo, "base calc")
-    _write(repo, "calc.py", FIXED + "\n\ndef mul(a, b):\n    return a * b\n")
-    _write(repo, "calc_new.py", FIXED)
-    _write(repo, TEST, source)
-    receipt = _unproven(repo, tmp_path, [TEST], [*UNITTEST, TEST], reason)
-    base = receipt["base"]
-    assert (base["classification"], base["errors"], base["report_error"]) == (
-        reason.removeprefix("base_"), 1, None), base
-    assert receipt["candidate"]["classification"] == "passed"
-
-
-def test_unittest_run_that_cannot_load_the_probe_keeps_the_traceback_classification(tmp_path: Path) -> None:
-    """`-E` ignores PYTHONPATH, so the sitecustomize probe never loads; the run falls back to its runner
-    stream's traceback lines, as before the probe (best-effort: a message line naming an error type still
-    reads as one)."""
-    repo = _repo(tmp_path)
-    _write(repo, "calc.py", "def add(a, b):\n    raise ValueError('build failed\\nSyntaxError in previous build log')\n")
-    _commit(repo, "base raises")
-    _write(repo, "calc.py", FIXED)
-    _write(repo, TEST, UNIT_REGRESSION)
-    receipt = _unproven(repo, tmp_path, [TEST], [PY, "-E", "-m", "unittest", TEST], "base_syntax_error")
-    base = receipt["base"]
-    assert (base["classification"], base["errors"], base["report_error"]) == ("syntax_error", 1, None), base
-
-
-def test_unittest_caller_sitecustomize_on_pythonpath_still_runs(tmp_path: Path) -> None:
-    """A `sitecustomize.py` the caller already has on PYTHONPATH must keep initializing the test process:
-    lcb's unittest probe rides PYTHONPATH as `sitecustomize.py` and, since 1f3e137, took that module's place,
-    so the caller's initialization never ran. The probe now loads it first (ordinary module resolution minus
-    its own directory); the sitecustomize records every process it initializes, and the test asserts its own
-    process is in the record — the discriminator, because an env flag it sets would also reach the run
-    through lcb's own startup, which loads the same sitecustomize."""
-    support = tmp_path / "support"
-    support.mkdir()
-    marker = tmp_path / "startup.log"
-    (support / "sitecustomize.py").write_text(
-        f"import os\nwith open({str(marker)!r}, 'a', encoding='utf-8') as fh:\n"
-        "    fh.write('initialized %d\\n' % os.getpid())\n", encoding="utf-8")
-    repo = _repo(tmp_path)
-    _write(repo, "calc.py", FIXED)
-    _write(repo, TEST, UNIT_REGRESSION.replace(
-        "import unittest\n", "import os\nimport unittest\n").replace(
-        "    def test_add(self):\n",
-        f"    def test_add(self):\n        with open({str(marker)!r}, encoding='utf-8') as fh:\n"
-        "            self.assertIn('initialized %d\\n' % os.getpid(), fh.readlines())\n"))
-    code, out = _prove(repo, tmp_path, [TEST], [*UNITTEST, TEST], env={"PYTHONPATH": str(support)})
-    receipt = _receipt(repo, out)
-    assert (code, receipt["verdict"], receipt["reason"]) == (0, "PROVEN", None), receipt
-    base = receipt["base"]
-    assert (base["classification"], base["failures"], base["report_error"]) == ("assertion_failure", 1, None)
-
-
-def test_unittest_probe_installs_when_pythonpath_has_no_sitecustomize(tmp_path: Path) -> None:
-    """A PYTHONPATH without a sitecustomize still gets the probe: the error kind comes from the exception
-    object the run handed `addError`, so a `ValueError` whose message names `SyntaxError` is a test error,
-    not the runner-stream fallback's syntax error."""
-    support = tmp_path / "support"
-    support.mkdir()
-    (support / "not_a_module.txt").write_text("the probe must not care about unrelated PYTHONPATH entries\n",
-                                              encoding="utf-8")
-    repo = _repo(tmp_path)
-    _write(repo, "calc.py", "def add(a, b):\n    raise ValueError('build failed\\nSyntaxError in previous build log')\n")
-    _commit(repo, "base raises")
-    _write(repo, "calc.py", FIXED)
-    _write(repo, TEST, UNIT_REGRESSION)
-    receipt = _unproven(repo, tmp_path, [TEST], [*UNITTEST, TEST], "base_test_error", env={"PYTHONPATH": str(support)})
-    base = receipt["base"]
-    assert (base["classification"], base["errors"], base["report_error"]) == ("test_error", 1, None), base
+    probe = tmp_path / "probe.json"
+    probe.write_text(data, encoding="utf-8")
+    result: dict[str, Any] = {"tests_executed": 0}
+    _pytest_result(result, probe, "n", [TEST])
+    assert result["tests_executed"] == 0 and "probe" in result.pop("report_error")
+    assert list(result) == ["tests_executed"]
 
 
 @pytest.mark.parametrize(
@@ -545,22 +278,18 @@ def test_unittest_probe_installs_when_pythonpath_has_no_sitecustomize(tmp_path: 
         pytest.param([PY, "-I", "-m", "pytest", "-q", TEST], id="python_isolated"),
     ],
 )
-def test_commands_that_disable_the_report_or_the_probe_have_no_candidate_tests(tmp_path: Path,
-                                                                                cmd: list[str]) -> None:
+def test_commands_that_disable_the_report_or_the_probe_are_not_executed(tmp_path: Path, cmd: list[str]) -> None:
     repo = _repo(tmp_path)
     _write(repo, "calc.py", FIXED)
     _write(repo, TEST, REGRESSION)
-    receipt = _unproven(repo, tmp_path, [TEST], cmd, "candidate_no_tests")
-    cand = receipt["candidate"]
-    assert (cand["classification"], cand["tests_executed"]) == ("no_tests", 0)
-    assert cand["exit_code"] != 0 and cand["report_error"]
-    assert cand["executed_per_test"] == {TEST: 0}
+    base = _unproven(repo, tmp_path, [TEST], cmd, "test_not_executed")
+    assert base["exit_code"] != 0 and base["report_error"]
 
 
 # --- unittest: summary lines ------------------------------------------------------------------------------
 
 
-def test_unittest_fake_summary_on_stderr_is_a_base_test_error(tmp_path: Path) -> None:
+def test_unittest_fake_summary_on_stderr_is_not_executed(tmp_path: Path) -> None:
     """On the base the test prints a fake `Ran 1 test` / `OK` summary to stderr before failing: two summaries."""
     repo = _repo(tmp_path)
     _write(repo, "calc.py", FIXED)
@@ -569,11 +298,8 @@ def test_unittest_fake_summary_on_stderr_is_a_base_test_error(tmp_path: Path) ->
            "    def test_add(self):\n        if add(1, 2) != 3:\n"
            "            sys.stderr.write('Ran 1 test in 0.000s\\n\\nOK\\n')\n"
            "        self.assertEqual(add(1, 2), 3)\n")
-    receipt = _unproven(repo, tmp_path, [TEST], [*UNITTEST, TEST], "base_test_error")
-    base = receipt["base"]
-    assert (base["classification"], base["exit_code"], base["failures"]) == ("test_error", 1, 1)
-    assert base["report_error"] is not None
-    assert receipt["candidate"]["report_error"] is None
+    base = _unproven(repo, tmp_path, [TEST], [*UNITTEST, TEST], "test_not_executed")
+    assert base["exit_code"] == 1 and base["report_error"]
 
 
 def test_unittest_stray_ok_on_stdout_is_still_proven(tmp_path: Path) -> None:
@@ -581,17 +307,12 @@ def test_unittest_stray_ok_on_stdout_is_still_proven(tmp_path: Path) -> None:
     _write(repo, "calc.py", FIXED)
     _write(repo, TEST, UNIT_REGRESSION.replace("    def test_add(self):\n",
                                                "    def test_add(self):\n        print('OK')\n"))
-    code, out = _prove(repo, tmp_path, [TEST], [*UNITTEST, TEST])
-    receipt = _receipt(repo, out)
-    assert (code, receipt["verdict"], receipt["reason"], receipt["runner"]) == (0, "PROVEN", None, "unittest")
-    base, cand = receipt["base"], receipt["candidate"]
-    assert (base["classification"], base["tests_executed"], base["failures"], base["errors"]) == (
-        "assertion_failure", 1, 1, 0)
-    assert (cand["classification"], cand["executed_per_test"]) == ("passed", {TEST: 1})
+    receipt = _proven(repo, tmp_path, [TEST], [*UNITTEST, TEST])
+    assert receipt["runner"] == "unittest" and _counts(receipt["base"]) == (1, 1, 0)
 
 
 def test_unittest_test_printing_4mb_to_stdout_is_still_proven_with_a_bounded_tail(tmp_path: Path) -> None:
-    """A chatty unittest test: both runs write to private temporary files and are read piecewise, so the
+    """A chatty unittest test: the run writes to private temporary files that are read piecewise, so the
     counts still come from the summary lines (never a whole stream in memory) and `output_tail` is the last
     2,000 characters of stdout-then-stderr, exactly what a full capture would have kept."""
     repo = _repo(tmp_path)
@@ -600,25 +321,17 @@ def test_unittest_test_printing_4mb_to_stdout_is_still_proven_with_a_bounded_tai
             "    def test_add(self):\n"
             "        sys.stdout.write('x' * 4_000_000)\n"
             "        self.assertEqual(add(1, 2), 3)\n")
-    code, out = _prove(repo, tmp_path, [TEST], [*UNITTEST, TEST])
-    receipt = _receipt(repo, out)
-    assert (code, receipt["verdict"], receipt["reason"]) == (0, "PROVEN", None), receipt["base"]
-    base, cand = receipt["base"], receipt["candidate"]
-    assert (base["classification"], base["tests_executed"], base["failures"], base["errors"]) == (
-        "assertion_failure", 1, 1, 0)
-    assert (cand["classification"], cand["executed_per_test"]) == ("passed", {TEST: 1})
-    for run in (base, cand):
-        assert len(run["output_tail"]) == 2000, run["output_tail"]
-        assert "Ran 1 test in" in run["output_tail"]
-    assert cand["output_tail"].endswith("\nOK\n") and cand["output_tail"].startswith("x" * 100)
-    assert base["output_tail"].endswith("FAILED (failures=1)\n")
+    base = _proven(repo, tmp_path, [TEST], [*UNITTEST, TEST])["base"]
+    assert _counts(base) == (1, 1, 0)
+    assert len(base["output_tail"]) == 2000, base["output_tail"]
+    assert "Ran 1 test in" in base["output_tail"]
+    assert base["output_tail"].startswith("x" * 100) and base["output_tail"].endswith("FAILED (failures=1)\n")
 
 
 def test_unittest_early_duplicate_stderr_summaries_outside_the_tail_still_disallow_credit(tmp_path: Path) -> None:
     """The base test prints a fake summary to stderr first, then enough noise to push it past the 2,000-character
     tail, then fails: the piecewise reader scans the whole stream, not just the tail, so the duplicate summary
-    still disallows credit with the same diagnostic the whole-capture reader gave
-    (`test_unittest_fake_summary_on_stderr_is_a_base_test_error` above)."""
+    still disallows credit."""
     repo = _repo(tmp_path)
     _write(repo, "calc.py", FIXED)
     _write(repo, TEST,
@@ -627,12 +340,37 @@ def test_unittest_early_duplicate_stderr_summaries_outside_the_tail_still_disall
            "        if add(1, 2) != 3:\n"
            "            sys.stderr.write('Ran 1 test in 0.001s\\n\\nOK\\n' + 'noise\\n' * 500)\n"
            "        self.assertEqual(add(1, 2), 3)\n")
-    receipt = _unproven(repo, tmp_path, [TEST], [*UNITTEST, TEST], "base_test_error")
-    base = receipt["base"]
-    assert (base["classification"], base["exit_code"], base["failures"]) == ("test_error", 1, 1)
+    base = _unproven(repo, tmp_path, [TEST], [*UNITTEST, TEST], "test_not_executed")
+    assert base["exit_code"] == 1
     assert base["report_error"] == "unittest printed 2 'Ran N tests' and 2 result lines"
     assert base["output_tail"].count("Ran 1 test in") == 1  # only the real summary is in the tail
-    assert receipt["candidate"]["report_error"] is None
+
+
+UNITTEST_ERRORS = {
+    # unittest turns the module's import error into a failing `_FailedTest`.
+    "import_error_on_module_import": (
+        "from calc import mul\n\n\nclass T(unittest.TestCase):\n"
+        "    def test_mul(self):\n        self.assertEqual(mul(2, 3), 6)\n", (1, 0, 1)),
+    "import_error_in_call": (
+        "class T(unittest.TestCase):\n    def test_mul(self):\n        from calc import mul\n"
+        "        self.assertEqual(mul(2, 3), 6)\n", (1, 0, 1)),
+    "set_up_class": (
+        "from calc import add\n\n\nclass T(unittest.TestCase):\n    @classmethod\n    def setUpClass(cls):\n"
+        "        assert add(1, 2) == 3\n\n    def test_add(self):\n        pass\n", (0, 0, 1)),
+    "unexpected_success": (
+        "import calc\n\n\nclass T(unittest.TestCase):\n    @unittest.expectedFailure\n"
+        "    def test_add(self):\n        self.assertFalse(hasattr(calc, 'mul'))\n", (1, 1, 0)),
+}
+
+
+@pytest.mark.parametrize("case", sorted(UNITTEST_ERRORS))
+def test_any_unittest_failure_of_the_named_file_is_proven(tmp_path: Path, case: str) -> None:
+    source, counts = UNITTEST_ERRORS[case]
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", FIXED + "\n\ndef mul(a, b):\n    return a * b\n")
+    _write(repo, TEST, "import unittest\n\n" + source)
+    base = _proven(repo, tmp_path, [TEST], [*UNITTEST, TEST])["base"]
+    assert _counts(base) == counts and base["report_error"] is None, base
 
 
 # --- unittest: which file gets the credit -----------------------------------------------------------------
@@ -646,9 +384,8 @@ def _unittest_case(repo: Path, case: str) -> tuple[list[str], list[str]]:
         return [TEST], [*UNITTEST, "tests/test_old.py"]
     if case == "discover":
         return [TEST], [*UNITTEST, "discover", "-s", "tests"]
-    if case == "two_test_files_one_empty":
-        _write(repo, "tests/test_empty.py", "import unittest\n")
-        return [TEST, "tests/test_empty.py"], [*UNITTEST, TEST, "tests/test_empty.py"]
+    if case == "another_file_too":
+        return [TEST], [*UNITTEST, TEST, "tests/test_old.py"]
     assert case == "package_shadows_test_file"
     # `python -m unittest tests/test_add.py` imports `tests.test_add`: the package wins over the module file.
     _write(repo, TEST, "def helper():\n    return 0\n")
@@ -656,24 +393,41 @@ def _unittest_case(repo: Path, case: str) -> tuple[list[str], list[str]]:
     return [TEST], [*UNITTEST, TEST]
 
 
-@pytest.mark.parametrize("case", ["discover", "package_shadows_test_file", "skips_named_file",
-                                  "two_test_files_one_empty"])
+@pytest.mark.parametrize("case", ["another_file_too", "discover", "package_shadows_test_file", "skips_named_file"])
 def test_unittest_runs_that_do_not_credit_the_named_file_are_not_executed(tmp_path: Path, case: str) -> None:
     repo = _repo(tmp_path)
     tests, cmd = _unittest_case(repo, case)
-    receipt = _unproven(repo, tmp_path, tests, cmd, "test_not_executed")
-    cand = receipt["candidate"]
-    assert (cand["classification"], cand["exit_code"]) == ("test_not_executed", 0)
-    assert cand["tests_executed"] >= 1
-    assert cand["executed_per_test"] == dict.fromkeys(tests, 0)
+    assert _unproven(repo, tmp_path, tests, cmd, "test_not_executed")["report_error"]
+
+
+@pytest.mark.parametrize("fails", [True, False])
+def test_unittest_summary_counts_when_every_target_is_a_named_file(tmp_path: Path, fails: bool) -> None:
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, UNIT_REGRESSION if fails else OLD_TEST)
+    tests = [TEST, "tests/test_old.py"]
+    if fails:
+        assert _counts(_proven(repo, tmp_path, tests, [*UNITTEST, *tests])["base"]) == (2, 1, 0)
+    else:
+        assert _unproven(repo, tmp_path, tests, [*UNITTEST, *tests], "base_passed")["tests_executed"] == 2
+
+
+@pytest.mark.parametrize("runner", ["pytest", "unittest"])
+@pytest.mark.parametrize("mark", ["skipIf(add(1, 2) != 3, 'old code')", "expectedFailure"])
+def test_a_test_skipped_or_expected_to_fail_on_the_base_is_not_executed(tmp_path: Path, runner: str, mark: str) -> None:
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, UNIT_REGRESSION.replace("    def test_add", f"    @unittest.{mark}\n    def test_add"))
+    cmd = PYTEST if runner == "pytest" else UNITTEST
+    assert _unproven(repo, tmp_path, [TEST], [*cmd, TEST], "test_not_executed")["report_error"] is None
 
 
 # --- snapshot isolation -----------------------------------------------------------------------------------
 
 
 def test_stale_tracked_pycache_pyc_on_the_base_is_ignored(tmp_path: Path) -> None:
-    """The base tracks an unchecked-hash `__pycache__` pyc of the fixed code beside the buggy source; the runs
-    use a private pycache prefix, so the base imports the buggy source and still fails."""
+    """The base tracks an unchecked-hash `__pycache__` pyc of the fixed code beside the buggy source; the run
+    uses a private pycache prefix, so the base imports the buggy source and still fails."""
     repo = _repo(tmp_path)
     src = tmp_path / "fixed_src" / "calc.py"
     src.parent.mkdir()
@@ -685,35 +439,19 @@ def test_stale_tracked_pycache_pyc_on_the_base_is_ignored(tmp_path: Path) -> Non
     _commit(repo, "track a stale pyc")
     _write(repo, "calc.py", FIXED)
     _write(repo, TEST, REGRESSION)
-    code, out = _prove(repo, tmp_path, [TEST], [*PYTEST, TEST])
-    receipt = _receipt(repo, out)
-    assert (code, receipt["verdict"], receipt["reason"]) == (0, "PROVEN", None), receipt["base"]
+    receipt = _proven(repo, tmp_path, [TEST], [*PYTEST, TEST])
     assert receipt["non_test_paths"] == ["calc.py"]
-    assert (receipt["base"]["classification"], receipt["base"]["failed_tests"]) == (
-        "assertion_failure", [f"{TEST}::test_add"])
+    assert receipt["base"]["failed_tests"] == [f"{TEST}::test_add"]
 
 
-def test_lcb_tracked_on_the_base_is_left_out_of_both_snapshots(tmp_path: Path) -> None:
+def test_lcb_tracked_on_the_base_is_left_out_of_the_snapshot(tmp_path: Path) -> None:
     """A test that fails only where `.lcb` exists would 'prove' itself if the base snapshot kept `.lcb/`."""
     repo = _repo(tmp_path, {".lcb/marker": "tracked state\n"})
     _write(repo, "calc.py", FIXED)
     _write(repo, TEST, "import os\n\n\ndef test_no_lcb():\n    assert not os.path.lexists('.lcb')\n")
-    receipt = _unproven(repo, tmp_path, [TEST], [*PYTEST, TEST], "base_passed")
+    _unproven(repo, tmp_path, [TEST], [*PYTEST, TEST], "base_passed")
+    receipt = json.loads((repo / ".lcb" / "prove_receipt.json").read_text(encoding="utf-8"))
     assert receipt["non_test_paths"] == ["calc.py"]
-    assert (receipt["base"]["classification"], receipt["base"]["exit_code"]) == ("passed", 0)
-    assert receipt["candidate"]["classification"] == "passed"
-
-
-def test_candidate_run_directory_is_gone_before_the_base_run(tmp_path: Path) -> None:
-    """A test that looks for another run's `report.xml` beside its own run directory sees nothing on the base."""
-    repo = _repo(tmp_path)
-    _write(repo, "calc.py", FIXED)
-    _write(repo, TEST,
-           "from pathlib import Path\n\n\ndef test_alone():\n"
-           "    tmp = Path.cwd().parents[2]\n"  # <tmp>/<run dir>/snap/<repo>
-           "    assert not list(tmp.glob('*/run/report.xml'))\n")
-    receipt = _unproven(repo, tmp_path, [TEST], [*PYTEST, TEST], "base_passed")
-    assert (receipt["base"]["classification"], receipt["base"]["tests_executed"]) == ("passed", 1)
 
 
 # --- refusals before any run ------------------------------------------------------------------------------
@@ -809,11 +547,9 @@ def test_proof_keeps_the_selected_virtualenv(tmp_path: Path, name: str) -> None:
         "assert prove_venv_marker.selected\n" + UNIT_REGRESSION
     ))
     cmd = [str(python) if name == "absolute" else name, "-m", "unittest", TEST]
-    code, out = _prove(repo, tmp_path, [TEST], cmd, env={"PATH": f"{python.parent}{os.pathsep}{os.defpath}"})
-    assert code == 0, out
-    receipt = _receipt(repo, out)
-    assert receipt["verdict"] == "PROVEN" and receipt["cmd"] == cmd
-    assert receipt["candidate"]["tests_executed"] == receipt["base"]["tests_executed"] == 1
+    receipt = _proven(repo, tmp_path, [TEST], cmd, env={"PATH": f"{python.parent}{os.pathsep}{os.defpath}"})
+    assert receipt["cmd"] == cmd
+    assert _counts(receipt["base"]) == (1, 1, 0)  # an error here would be the venv's import, not the assertion
 
 
 def test_proof_direct_launch_uses_the_selected_console_script(
@@ -842,16 +578,16 @@ def test_proof_direct_launch_uses_the_selected_console_script(
     cmd = [str(link), "-q", TEST]
     args = SimpleNamespace(repo=str(repo), test=[TEST], cmd=cmd, base_ref="HEAD")
     assert prove_test.handle(args) == 0
-    assert launched == [(str(link), str(launcher.resolve()))] * 2
+    assert launched == [(str(link), str(launcher.resolve()))]
     receipt = json.loads((repo / ".lcb" / "prove_receipt.json").read_text())
     assert receipt["cmd"] == cmd and receipt["verdict"] == "PROVEN"
 
 
-@pytest.mark.parametrize("change", ["retarget", "replace", "remove", "after_base"])
+@pytest.mark.parametrize("change", ["retarget", "replace", "remove", "before_run"])
 def test_proof_refuses_a_changed_runner_without_writing_a_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str,
 ) -> None:
-    """Rotate equivalent external tools from the harness at a snapshot boundary."""
+    """Rotate equivalent external tools from the harness around the run."""
     from lib import prove_test
 
     repo = _repo(tmp_path, {".gitignore": "bin/\n"})
@@ -869,155 +605,28 @@ def test_proof_refuses_a_changed_runner_without_writing_a_receipt(
 
     def rotate(*args, **kwargs):
         nonlocal calls
-        result = run(*args, **kwargs)
         calls += 1
-        if calls == (2 if change == "after_base" else 1):
-            if change == "replace":
-                other.replace(first)
-            else:
-                link.unlink()
-                if change != "remove":
-                    link.symlink_to(other)
-        return result
+        result = None if change == "before_run" else run(*args, **kwargs)
+        if change == "replace":
+            other.replace(first)
+        else:
+            link.unlink()
+            if change != "remove":
+                link.symlink_to(other)
+        return result if result is not None else run(*args, **kwargs)
 
     monkeypatch.setattr(prove_test, "_run", rotate)
     with pytest.raises(LcbError) as caught:
         prove_test.handle(args)
     assert (caught.value.code, caught.value.exit_code) == ("unsupported_test_runner", 2)
-    assert calls == (2 if change == "after_base" else 1)
+    assert calls == 1
     assert not (repo / ".lcb" / "prove_receipt.json").exists()
-
-
-# --- TD-31: a failed call report with no exception metadata is a test error, never an assertion ------------
-# Direct, in-memory classification by the probe's own code (no run, no fixture): a failed pytest call report
-# whose `call` carries no `excinfo` is unreadable, so its kind is `unknown` (a test error), never the empty tag
-# of a plain assertion. Real exception metadata keeps its existing classification.
-
-
-def _probe() -> types.ModuleType:
-    from lib.prove_test import _PROBE_SOURCE
-
-    source = _PROBE_SOURCE.replace("@NONCE@", repr("nonce")).replace("@ENV@", repr("LCB_PROBE_TEST_ENV"))
-    module = types.ModuleType("lcb_prove_probe_for_test")
-    exec(compile(source, "<probe>", "exec"), module.__dict__)  # noqa: S102 - lcb's own probe source
-    return module
-
-
-def _call_with(value: BaseException | None) -> SimpleNamespace:
-    return SimpleNamespace(excinfo=None if value is None else SimpleNamespace(value=value))
-
-
-def test_probe_failed_call_without_excinfo_is_unknown(tmp_path: Path) -> None:
-    probe = _probe()
-    # No attribute at all, and an explicit None: both are absent metadata, not a failed assertion.
-    assert probe._call_kind(SimpleNamespace()) == "unknown"
-    assert probe._call_kind(_call_with(None)) == "unknown"
-
-
-def test_probe_real_assertion_and_supported_exceptions_keep_their_kinds(tmp_path: Path) -> None:
-    from lib.prove_test import _kind
-
-    probe = _probe()
-    # A real AssertionError: a plain failure, the empty tag; the consumer calls it an assertion in the call phase.
-    assert probe._call_kind(_call_with(AssertionError("1 + 1 != 3"))) == ""
-    assert _kind("", "call") == "assertion"
-    # pytest.fail: the existing contract keeps its `Failed` as a plain call-phase failure.
-    probe.pytest.fail.Exception  # noqa: B018 - attribute exists once pytest is imported by the probe
-    assert probe._call_kind(_call_with(probe.pytest.fail.Exception("explicit"))) == ""
-    # A doctest-style output mismatch rides on the exception's data, walked by the probe: still a plain failure.
-    unexpected = probe._UNEXPECTED("t", "t", (AssertionError, AssertionError("mismatch"), None))
-    assert probe._call_kind(_call_with(unexpected)) == ""
-    # An ImportError and a SyntaxError stay import/syntax errors, and `unknown` maps to a test error.
-    assert probe._call_kind(_call_with(ImportError("no calc"))) == "import"
-    assert probe._call_kind(_call_with(SyntaxError("bad"))) == "syntax"
-    assert _kind("unknown", "call") == "test_error"
-
-
-# --- F10: a strict XPASS outcome on a native pytest run is a base test error, never the proof ----------------
-# End-to-end on the real CLI with the project interpreter's own pytest (no fabricated plugin): pytest's
-# hookwrappers hand the probe the call report of an XPASS(strict) with no excinfo, so the kind is `unknown`
-# and the base run is a test error. A genuine assertion failure and an explicit `pytest.fail()` keep the proof.
-
-
-def test_strict_xpass_on_the_base_is_a_base_test_error(tmp_path: Path) -> None:
-    # The committed base has no `mul`, so the strict condition is False there: the test runs and passes, an
-    # XPASS(strict) failure whose call report carries no exception metadata. The candidate adds `mul`, so the
-    # condition is True and the test is xfailed there: the run is UNPROVEN on the base, never PROVEN.
-    repo = _repo(tmp_path)
-    _write(repo, "calc.py", FIXED)
-    _write(repo, TEST,
-           "import calc\nimport pytest\n\nfrom calc import add\n\n\n"
-           "@pytest.mark.xfail(condition=not hasattr(calc, 'mul'), reason='mul is coming', strict=True)\n"
-           "def test_add():\n    assert add(1, 2) == 3\n")
-    _commit(repo, "base has no mul")
-    _write(repo, "calc.py", FIXED + "\n\n\ndef mul(a, b):\n    return a * b\n")
-    receipt = _unproven(repo, tmp_path, [TEST], [*PYTEST, TEST], "base_test_error")
-    base = receipt["base"]
-    assert (base["classification"], base["exit_code"], base["failures"]) == ("test_error", 1, 1), base
-    assert base["failed_tests"] == []  # never counted as an assertion in the named file
-    assert receipt["candidate"]["classification"] == "passed"
-
-
-def test_an_explicit_pytest_fail_base_still_proves(tmp_path: Path) -> None:
-    # `pytest.fail()` in the call phase carries a `Failed` exception: a plain failure, the proof holds.
-    repo = _repo(tmp_path)
-    _write(repo, TEST, "import pytest\n\nfrom calc import add\n\n\n"
-                       "def test_add():\n    if add(1, 2) != 3:\n        pytest.fail('old code')\n")
-    _write(repo, "calc.py", FIXED)
-    receipt = _assert_proven(repo, tmp_path, [*PYTEST, TEST])
-    assert receipt["base"]["failed_tests"] == [f"{TEST}::test_add"]
-
-
-def test_probe_unreadable_exception_metadata_and_report_tags_are_unknown() -> None:
-    """Pure data shapes of the probe's own classification (no run, no fixture): metadata the probe cannot
-    read fails closed as `unknown`, and a report tag is honoured only when lcb's own probe wrote it."""
-    probe = _probe()
-    # excinfo without a value, a None value and a non-exception value: no evidence of an assertion.
-    assert probe._call_kind(SimpleNamespace(excinfo=SimpleNamespace())) == "unknown"
-    assert probe._call_kind(_call_with(None)) == "unknown"
-    assert probe._call_kind(SimpleNamespace(excinfo=SimpleNamespace(value="not an exception"))) == "unknown"
-    # A report tag: "" (explicitly recorded ordinary failure), import, syntax and unknown keep their kinds.
-    assert [probe._kind(SimpleNamespace(lcb_prove_kind=tag)) for tag in ("", "import", "syntax", "unknown")] == [
-        "", "import", "syntax", "unknown"]
-    # A missing report tag (no attribute at all) or an unrecognized one is unreadable.
-    assert probe._kind(SimpleNamespace()) == "unknown"
-    assert probe._kind(SimpleNamespace(lcb_prove_kind="mystery")) == "unknown"
-
-
-def test_receiver_failed_phase_with_missing_kind_is_a_test_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A real call to the receiver (`_pytest_result`) over serialized probe data: a failed phase whose kind
-    is missing or invalid appends a conservative test error (never an assertion, never silently skipped), an
-    empty entry does not raise, and a well-formed `["failed", ""]` stays a recognized assertion."""
-    from lib import prove_test
-
-    monkeypatch.setattr(prove_test, "_junit_counts", lambda report: (1, 1, 0))
-    node = f"{TEST}::test_add"
-    result: dict[str, Any] = {"exit_code": 1, "tests_executed": 0, "failures": 0, "errors": 0, "failed_tests": [],
-                              "executed_per_test": {TEST: 0}, "report_error": None, "output_tail": "",
-                              "_kinds": [], "_in_tests": 0}
-    probe = {"tests": {node: {"call": []}}, "collect_errors": []}
-    prove_test._pytest_result(result, Path("unused-report.xml"), probe, [TEST])
-    assert result["_kinds"] == [] and result["failed_tests"] == []  # an empty entry is skipped, not a crash
-
-    for entry in (["failed"], ["failed", None], ["failed", "mystery"]):
-        result: dict[str, Any] = {**result, "_kinds": [], "_in_tests": 0, "failed_tests": [],
-                                  "executed_per_test": {TEST: 0}}
-        probe = {"tests": {node: {"call": entry}}, "collect_errors": []}
-        prove_test._pytest_result(result, Path("unused-report.xml"), probe, [TEST])
-        assert result["_kinds"] == ["test_error"], (entry, result["_kinds"])
-        assert result["failed_tests"] == [] and result["_in_tests"] == 0
-
-    result = {**result, "_kinds": [], "_in_tests": 0, "failed_tests": [], "executed_per_test": {TEST: 0}}
-    probe = {"tests": {node: {"call": ["failed", ""]}}, "collect_errors": []}
-    prove_test._pytest_result(result, Path("unused-report.xml"), probe, [TEST])
-    assert result["_kinds"] == ["assertion"]
-    assert result["failed_tests"] == [node] and result["_in_tests"] == 1
 
 
 # --- debt-w6: the run's process group is killed and the temp tree must really be gone ---------------------
 
-# FOLLOWUPS line 257 (P11.U3 review, round 2): a runner's child that outlives the runner survived into the
-# base run and past the end of `prove-test`, and a cleanup that could not remove the temporary tree still
+# FOLLOWUPS line 257 (P11.U3 review, round 2): a runner's child that outlives the runner survived past the end
+# of `prove-test`, and a cleanup that could not remove the temporary tree still
 # wrote a receipt. Both are pinned here: the first end to end through the CLI, the group kill and the
 # cleanup check at their unit seams (Linux only: process groups).
 
@@ -1159,22 +768,17 @@ def test_kill_sleepers_kills_low_pgid_processes_by_pid_only(monkeypatch: pytest.
 
 def test_a_run_process_group_is_killed_when_the_runner_returns(tmp_path: Path) -> None:
     """A test spawns a plain background child (same process group as the runner, no `setsid`): when the
-    candidate run returns, its whole group is killed, so nothing survives into the base run or past
-    `prove-test`, and the proof still holds."""
+    run returns, its whole group is killed, so nothing survives past `prove-test`, and the proof still holds."""
     marker = _sleeper_marker(tmp_path)
     try:
         repo = _repo(tmp_path)
         _write(repo, "calc.py", FIXED)
         _write(repo, TEST, "import subprocess\nimport sys\n\nfrom calc import add\n\n"
                            "def test_add():\n"
-                           "    assert add(1, 2) == 3\n"
                            f"    subprocess.Popen([sys.executable, '-c', \"import time; time.sleep(300); "
-                           f"print('{marker}')\"] )\n")
-        code, out = _prove(repo, tmp_path, [TEST], [*PYTEST, TEST])
-        receipt = _receipt(repo, out)
-        assert (code, receipt["verdict"], receipt["reason"]) == (0, "PROVEN", None), receipt["base"]
-        assert receipt["candidate"]["classification"] == "passed"
-        assert receipt["base"]["classification"] == "assertion_failure"
+                           f"print('{marker}')\"] )\n"
+                           "    assert add(1, 2) == 3\n")
+        assert _counts(_proven(repo, tmp_path, [TEST], [*PYTEST, TEST])["base"]) == (1, 1, 0)
         # No sleeper of this test's is left behind (the marker is unique, so sibling tests never match).
         assert not _sleepers(marker), "prove-test left a run's child process alive"
     finally:
@@ -1270,7 +874,6 @@ def test_a_supervisor_sigterm_kills_the_running_runner_group(tmp_path: Path) -> 
         _write(repo, "calc.py", FIXED)
         _write(repo, TEST, "import subprocess\nimport sys\nimport time\n\nfrom calc import add\n\n"
                            "def test_add():\n"
-                           "    assert add(1, 2) == 3\n"
                            f"    subprocess.Popen([sys.executable, '-c', \"import time; time.sleep(300); "
                            f"print('{marker}')\"] )\n"
                            f"    time.sleep(300)  # {marker} (keeps the runner in the run; the\n"

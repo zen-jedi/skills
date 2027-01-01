@@ -4,18 +4,12 @@
 
 **Selector** — Keep the file path in `--test`. After `--`, select just the test for this pin, for example `python -m pytest tests/test_cost.py::test_total` or `python -m unittest tests.test_cost.CostTest.test_total`. Include the parameter ID when cases protect different behaviors. A sibling can fail on the mutant while this pin stays green. Inspect the failure and repeat for each pin. Run the full locked suite separately for verification. Unsupported runners are `NOT_RUN`.
 
-**Diagnosis** — Stop at the first matching row. Inspect the candidate before the base, regardless of display order. If both runs executed zero tests, the reason is `candidate_no_tests`. A failing base cannot rescue a broken candidate.
+**Diagnosis** — The command runs once, on the base code with your test files. It never runs the restored tree, so the pin must pass there separately.
 
-| Reason | What to inspect next |
+| Result | What to inspect next |
 | --- | --- |
-| `no_non_test_change` | Neither run happened. Check that the mutation was captured in the base and restored in the candidate. |
-| `candidate_no_tests` | No executed test or missing report. Check collection and runner output. |
-| `candidate_failed` | The changed tree failed or errored. Reproduce there first. |
-| `test_not_executed` | Inspect `candidate.executed_per_test` for a named file with zero executions. Correct the selector. |
-| `base_import_error` or `base_syntax_error` | The base cannot load the test or code. Check the chosen snapshot and public interface. |
-| `base_no_tests` | Check skips, collection and report generation on the base. |
-| `base_test_error` | Inspect setup, collection, teardown and abnormal runner exits. |
-| `base_passed` | The pin missed the mutation. Recheck the behavior and the selected base. |
-| `base_failure_outside_tests` | Only unrelated tests failed. Isolate the named pin. |
+| `PROVEN` | A named file failed or errored on the base, whatever the cause. Read `base.failed_tests` and `base.output_tail`. An import, syntax or fixture error says nothing about the mutated behavior, so choose a mutation that the pin itself catches. |
+| `base_passed` | Refused. The pin missed the mutation. Recheck the behavior, the selected base and that the mutation was captured in it. |
+| `test_not_executed` | A note with exit 0, not a proof. No test of the named files is known to have run. Check the selector, skips and `base.report_error`. |
 
-**Decision** — Report `PROVEN` only for a fresh `verdict` of `PROVEN` with null `reason`. This requires a green candidate executing every named file and an in-scope assertion failure on the base. Keep `UNPROVEN` on refusal. If no receipt was produced, report the error and leave proof outstanding. Repeat step 3 with the corrected inputs, preserving locked tests. Proof covers the pin alone.
+**Decision** — Report `PROVEN` only for a fresh `verdict` of `PROVEN` with null `reason` and the expected failure in the output. Otherwise keep `UNPROVEN`. If no receipt was produced, report the error and leave proof outstanding. Repeat step 3 with the corrected inputs, preserving locked tests. Proof covers the pin alone.

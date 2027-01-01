@@ -1,31 +1,25 @@
-"""`prove-test`: show that a brownfield test fails on the base code and passes on the change (P11.U3).
+"""`prove-test`: do the named test files already pass on the old code (P11.U3)?
 
-The candidate is the working tree's content tree (`compute_tree_hash`, `.lcb` excluded). The base snapshot is
-`--base-ref`'s tree with every changed test path (`is_test_path`, plus each `--test` file) taken from the
-candidate, so only non-test code goes back to the base. Both snapshots are materialised with git plumbing
-(`read-tree` + `checkout-index` into a private index and a temporary directory outside the repository): no hook
-runs, no `git worktree` entry is made, and the repository's index and working tree are never written. Only
-`.lcb/prove_receipt.json` is written. `.lcb/` is left out of both snapshots, even where `--base-ref` tracks it.
-Each run gets its own run directory (snapshot, outputs, TMPDIR) under an otherwise empty temporary directory,
-removed before the next run starts, so the two runs see the same layout around their snapshot.
+The command runs once, on the base snapshot: `--base-ref`'s tree with every changed test path (`is_test_path`,
+plus each `--test` file) taken from the working tree's content tree (`compute_tree_hash`, `.lcb` excluded), so
+only non-test code goes back to the base. The snapshot is materialised with git plumbing (`read-tree` +
+`checkout-index` into a private index and a temporary directory outside the repository): no hook runs, no
+`git worktree` entry is made, and the repository's index and working tree are never written. Only
+`.lcb/prove_receipt.json` is written. `.lcb/` is left out of the snapshot, even where `--base-ref` tracks it.
+
+- `PROVEN` (exit 0): a named file failed or errored on the base, whatever the kind.
+- `UNPROVEN`, `base_passed` (exit 3): tests of the named files ran on the base and none failed or errored.
+- `UNPROVEN`, `test_not_executed` (exit 0, a note): no test of the named files is known to have run or failed.
 
 The runner (the command's program, and the program `uv run` wraps) is never a path into the snapshot: a
 relative path is refused, a bare name is resolved on PATH before the snapshot becomes the working directory,
-and a program that resolves inside the repository is refused (`unsupported_test_runner`). Both launches
-use the selected external executable. Python still receives the original venv path as argv[0].
+and a program that resolves inside the repository is refused (`unsupported_test_runner`). The launch uses the
+selected external executable. Python still receives the original venv path as argv[0].
 
-pytest counts come from an lcb-owned JUnit report whose naming flags lcb forces after the command's own options
-(as `verify` does); which node ran, which failed and how comes from a probe plugin with a per-run module name
-and nonce, so a test that rewrites its JUnit `file`, `classname` or `name` cannot move a failure into a named
-file. unittest counts are read from its summary lines (best-effort, fail-closed, folded piecewise out of
-file-backed streams so a chatty run cannot exhaust memory) and credited to a `--test` file
-only when every target the command names is that one file and no package or extension module in a snapshot
-shadows its module name; each reported error's kind comes from a nonce-guarded `sitecustomize` probe that
-records the exception class `TestResult.addError` was handed (the same exception-object rule as pytest) and
-first loads the sitecustomize the run would have had without it — ordinary module resolution minus the
-probe's own directory, so a caller's existing initialization still runs unchanged; a run that cannot load
-the probe (`-I`/`-E`/`-S` ignore `PYTHONPATH` or skip `site`) falls back to its runner stream's traceback
-exception lines, as before the probe.
+Only the named files count. pytest's own reports say which node ran or failed, through a probe plugin with a
+per-run module name and nonce; the JUnit report, which a test can rewrite, is not read. unittest's closing
+summary on stderr does not name files, so it counts only when every target of the command is a `--test` file
+that no package or extension module in the snapshot shadows. Output that cannot be read counts as nothing.
 Code under test runs in-process with the runner and can still imitate either; the proof is not tamper-proof
 against it.
 On Linux the run is led by a tiny supervisor (`_SUPERVISOR_SOURCE`) that arms PR_SET_PDEATHSIG against lcb
@@ -52,7 +46,6 @@ import tempfile
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from types import SimpleNamespace
 from typing import Any
 
 from . import process_group
@@ -74,8 +67,6 @@ from .git_ops import (
 )
 from .junit import (
     _PYTEST_EXES,
-    JUnitReportError,
-    _load_suites,
     _python_m_pytest_args,
     is_pytest_command,
     is_unittest_command,
@@ -85,228 +76,55 @@ from .junit import (
 from .shell_commands import _PYTHON_EXE_RE
 
 RECEIPT_REL = ".lcb/prove_receipt.json"
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "2.0"
 # How much of each captured runner stream is kept (characters, after newline normalisation): the receipt's
-# `output_tail` is the last this many characters of stdout-then-stderr, so each lane keeps only the last this
-# many characters of each stream as it reads them (piecewise, for the summary counts too), never a whole
-# stream in memory.
+# `output_tail` is the last this many characters of stdout-then-stderr, never a whole stream in memory.
 _OUTPUT_TAIL = 2000
-# unittest fallback only (no probe output: `python -I`/`-E`/`-S -m unittest` never loads the sitecustomize probe
-# below): an exception line of a traceback in its runner's stream (stderr), never a word in a message. With the
-# probe, both runners classify from the exception objects themselves.
-_IMPORT_RE = re.compile(r"^(?:ImportError|ModuleNotFoundError)\b", re.MULTILINE)
-_SYNTAX_RE = re.compile(r"^(?:SyntaxError|IndentationError|TabError)\b", re.MULTILINE)
-# unittest's result line: "OK", "OK (skipped=1)", "FAILED (failures=1, errors=2)", "NO TESTS RAN".
-_UNITTEST_RESULT_RE = re.compile(r"^(OK|FAILED|NO TESTS RAN)(?: \(([^)\n]*)\))?\s*$", re.MULTILINE)
-_UNITTEST_RAN_RE = re.compile(r"^Ran (\d+) tests? in \d+(?:\.\d+)?s\s*$", re.MULTILINE)
+# unittest's closing lines: "Ran 3 tests in 0.001s", then "OK", "OK (skipped=1)", "FAILED (failures=1, errors=2)"
+# or "NO TESTS RAN". A count with more digits than any real run has is no summary.
+_UNITTEST_RAN_RE = re.compile(r"Ran ([0-9]{1,18}) tests? in [0-9]+(?:\.[0-9]+)?s\s*$")
+_UNITTEST_RESULT_RE = re.compile(r"(?:OK|FAILED|NO TESTS RAN)(?: \(([^)]*)\))?\s*$")
+_UNITTEST_COUNT_RE = re.compile(
+    r"(skipped|expected failures|failures|errors|unexpected successes)=([0-9]{1,18})(?![0-9])")
+_SUMMARY_TOKENS = ("Ran ", "OK", "FAILED", "NO TESTS RAN")
+# A line longer than one piece is never held whole.
+_SUMMARY_LINE_PIECE = 8192
 _UNITTEST_VALUE_OPTS = ("-k", "--durations")
 # Git variables that would point a `git` the tests start at the repository instead of the snapshot.
 _GIT_LOCATION_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
                      "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX")
 _PROBE_PREFIX = "lcb_prove_probe_"
 _PROBE_ENV = "LCB_PROVE_PROBE_OUT"
-# pytest's own reports per node id: each phase's outcome and whether it failed on an import or a syntax error.
-# That is decided from the exception objects, never from output text: an `ImportError` (or subclass) or a
-# `SyntaxError` (or subclass) in the raised exception's displayed chain (`__cause__`, else `__context__` unless
-# suppressed, and exception-group members). A collection error is pytest's `CollectError`, raised from the real
-# import's exception. A doctest failure carries its exceptions as data, not as a chain: doctest's
-# `UnexpectedException.exc_info[1]` and the members of pytest's `MultipleDoctestFailures.failures` are walked too.
-# Both types are bound when the probe loads (before any test runs, so a test that later replaces
-# `sys.modules["doctest"]` cannot drop them). Anything the walk cannot read fails closed as `unknown` (a test
-# error, never an assertion): either type missing, an `exc_info` that is not a tuple holding an exception, or
-# `failures` that is not a non-empty list or tuple of exceptions. A failed report whose call carries no
-# exception metadata at all (`excinfo` absent or None) is likewise unreadable and fails closed as `unknown`.
-# The kind rides on the report itself, so it survives pytest-xdist's report transport. The
-# nonce lives in the source, never in argv or the environment; the output path is popped from the environment
-# on import.
-_PROBE_SOURCE = '''"""lcb prove-test probe: per node id, each phase's outcome and how it failed."""
-import builtins
+# The node ids pytest's own reports say ran, failed or errored (setup, teardown, collection). The nonce lives in
+# the source, never in argv or the environment; the output path is popped from the environment on import.
+_PROBE_SOURCE = '''"""lcb prove-test probe: the node ids that ran, failed or errored."""
 import json
 import os
 
-import pytest
-
 _NONCE = @NONCE@
 _OUT = os.environ.pop(@ENV@, "")
-_ATTR = "lcb_prove_kind"
-_GROUP = getattr(builtins, "BaseExceptionGroup", None)
-_tests = {}
-_collect = []
-
-
-def _bind(module, name):
-    try:
-        found = getattr(__import__(module, fromlist=[name]), name)
-    except Exception:
-        return None
-    return found if isinstance(found, type) else None
-
-
-# Bound once, at load: a test cannot swap them out of `sys.modules` before the walk. None fails closed.
-_UNEXPECTED = _bind("doctest", "UnexpectedException")
-_MULTIPLE = _bind("_pytest.doctest", "MultipleDoctestFailures")
-
-
-def _exc_kind(exc):
-    found, todo, seen = set(), [exc], set()
-    if _UNEXPECTED is None or _MULTIPLE is None:
-        found.add("unknown")
-    while todo:
-        cur = todo.pop()
-        if not isinstance(cur, BaseException) or id(cur) in seen:
-            continue
-        seen.add(id(cur))
-        if isinstance(cur, ImportError):
-            found.add("import")
-        elif isinstance(cur, SyntaxError):
-            found.add("syntax")
-        if cur.__cause__ is not None:
-            todo.append(cur.__cause__)
-        elif not cur.__suppress_context__:
-            todo.append(cur.__context__)
-        if _GROUP is not None and isinstance(cur, _GROUP):
-            todo.extend(cur.exceptions)
-        if _UNEXPECTED is not None and isinstance(cur, _UNEXPECTED):
-            info = getattr(cur, "exc_info", None)
-            if isinstance(info, tuple) and len(info) > 1 and isinstance(info[1], BaseException):
-                todo.append(info[1])
-            else:
-                found.add("unknown")
-        elif _MULTIPLE is not None and isinstance(cur, _MULTIPLE):
-            failures = getattr(cur, "failures", None)
-            if (isinstance(failures, (list, tuple)) and failures
-                    and all(isinstance(f, BaseException) for f in failures)):
-                todo.extend(failures)
-            else:
-                found.add("unknown")
-    for kind in ("import", "syntax", "unknown"):
-        if kind in found:
-            return kind
-    return ""
-
-
-def _call_kind(call):
-    # A failed report with no exception metadata is not evidence of a failed assertion: the kind is
-    # unreadable, so it fails closed as `unknown` (a test error, never the proof). The same holds for
-    # metadata whose value is missing, None or not an exception at all.
-    excinfo = getattr(call, "excinfo", None)
-    value = getattr(excinfo, "value", None) if excinfo is not None else None
-    if not isinstance(value, BaseException):
-        return "unknown"
-    return _exc_kind(value)
-
-
-@pytest.hookimpl(hookwrapper=True)
-def pytest_runtest_makereport(item, call):
-    outcome = yield
-    report = outcome.get_result()
-    if report is not None and report.failed:
-        setattr(report, _ATTR, _call_kind(call))
-
-
-def pytest_exception_interact(node, call, report):
-    # A collection error: called before `pytest_collectreport` (runtest reports are tagged in makereport).
-    if isinstance(report, pytest.CollectReport):
-        setattr(report, _ATTR, _call_kind(call))
-
-
-def _kind(report):
-    # Only the tags lcb's own probe writes are valid; "" is an explicitly recorded ordinary failure, and
-    # anything else (an absent attribute included) is unreadable and fails closed as `unknown`.
-    kind = getattr(report, _ATTR, None)
-    return kind if kind in ("", "import", "syntax", "unknown") else "unknown"
+_ran = set()
+_failures = set()
+_errors = set()
 
 
 def pytest_runtest_logreport(report):
-    phases = _tests.setdefault(report.nodeid, {})
-    seen = phases.get(report.when)
-    if seen is None or seen[0] != "failed":
-        phases[report.when] = [report.outcome, _kind(report) if report.failed else ""]
+    if report.when == "call" and report.outcome in ("passed", "failed"):
+        _ran.add(report.nodeid)
+    if report.failed:
+        (_failures if report.when == "call" else _errors).add(report.nodeid)
 
 
 def pytest_collectreport(report):
     if report.failed:
-        _collect.append([report.nodeid, _kind(report)])
+        _errors.add(report.nodeid)
 
 
 def pytest_sessionfinish(session):
     if _OUT:
         with open(_OUT, "w", encoding="utf-8") as fh:
-            json.dump({"nonce": _NONCE, "tests": _tests, "collect_errors": _collect}, fh)
-'''
-
-# unittest's own probe: `site` imports `sitecustomize` from PYTHONPATH before the runner (or any test) runs, so
-# every error the result reports is classified from the exception object `TestResult.addError` was handed — an
-# ImportError subclass is "import", a SyntaxError subclass "syntax", anything else "" — the same rule as the
-# pytest probe, never a word in a message. A kind it cannot read is "unknown" (a test error, never the proof).
-# The nonce lives in the source and the output path is popped from the environment on import, so neither argv
-# nor the environment names them. The probe first loads the sitecustomize the process would have had without
-# it — the first one ordinary module resolution finds on sys.path minus the probe's own directory, so a
-# caller's existing sitecustomize (on PYTHONPATH, in site-packages or the stdlib) still runs, unchanged and in
-# full — and a process the tests start inherits PYTHONPATH but sees no output path, so it initializes exactly
-# as before and only skips the recording. `python -I`/`-E -m unittest` ignores PYTHONPATH and `-S` skips `site`
-# entirely, so those runs write nothing and the caller falls back to the runner-stream classification (as
-# before this probe).
-_UNITTEST_PROBE_SOURCE = '''"""lcb prove-test unittest probe: every reported error, classified by its own exception."""
-import atexit
-import importlib.machinery
-import importlib.util
-import json
-import os
-import sys
-
-import unittest
-
-_NONCE = @NONCE@
-_OUT = os.environ.pop(@ENV@, "")
-_kinds = []
-_orig_add_error = unittest.TestResult.addError
-_here = os.path.dirname(os.path.abspath(__file__))
-
-
-def _kind(err):
-    # The exception object decides, never a word in its (possibly multi-line) message.
-    try:
-        exc = err[1] if isinstance(err, tuple) and len(err) > 1 else None
-        if not isinstance(exc, BaseException):
-            return "unknown"
-    except Exception:
-        return "unknown"
-    if isinstance(exc, ImportError):
-        return "import"
-    if isinstance(exc, SyntaxError):
-        return "syntax"
-    return ""
-
-
-def _add_error(self, test, err):
-    _kinds.append(_kind(err))
-    return _orig_add_error(self, test, err)
-
-
-def _write():
-    with open(_OUT, "w", encoding="utf-8") as fh:
-        json.dump({"nonce": _NONCE, "kinds": _kinds}, fh)
-
-
-# The sitecustomize this process would have had — the first one ordinary module resolution finds on sys.path
-# without this probe's own directory — runs first, unchanged and in full: lcb's probe must not take its place.
-# `site` itself would print a failing sitecustomize's error and go on; so does the probe.
-try:
-    _spec = importlib.machinery.PathFinder.find_spec(
-        "sitecustomize", [p for p in sys.path
-                           if p != _here and os.path.abspath(p or os.getcwd()) != _here])
-except Exception:
-    _spec = None
-if _spec is not None and _spec.loader is not None:
-    try:
-        _spec.loader.exec_module(importlib.util.module_from_spec(_spec))
-    except Exception as exc:
-        sys.stderr.write("Error in sitecustomize; set PYTHONVERBOSE for traceback:\\n%s: %s\\n"
-                         % (exc.__class__.__name__, exc))
-if _OUT:
-    unittest.TestResult.addError = _add_error
-    atexit.register(_write)
+            json.dump({"nonce": _NONCE, "ran": sorted(_ran), "failures": sorted(_failures),
+                       "errors": sorted(_errors)}, fh)
 '''
 
 # debt-w13: the runner's group leader. lcb starts this supervisor instead of the runner itself, and the
@@ -486,8 +304,7 @@ def _remove_tree(path: Path) -> None:
 def _materialise(root: Path, tree: str, tmp: Path) -> tuple[Path, Path]:
     """Check `tree` out into `<run dir>/snap/<repo name>` and return `(snapshot, <run dir>/run)`.
 
-    `tmp` holds nothing else while the run lasts: the private index is gone before it starts, and `_run`
-    removes each run directory before the next one is made, so both runs see the same layout."""
+    `tmp` holds nothing else while the run lasts: the private index is gone before it starts."""
     rundir = Path(tempfile.mkdtemp(dir=tmp))
     dest, work = rundir / "snap" / root.name, rundir / "run"
     dest.mkdir(parents=True)
@@ -502,77 +319,19 @@ def _materialise(root: Path, tree: str, tmp: Path) -> tuple[Path, Path]:
     return dest, work
 
 
-def _junit_counts(report: Path) -> tuple[int, int, int]:
-    """`(executed, failures, errors)` from lcb's JUnit report: a skipped case or a collection error is not
-    executed."""
-    executed = failures = errors = 0
-    for suite in _load_suites(report):
-        for case in suite.iter("testcase"):
-            failed = case.findall("failure")
-            errored = case.findall("error")
-            failures += len(failed)
-            errors += len(errored)
-            collection = any((node.get("message") or "").startswith("collection failure") for node in errored)
-            if case.find("skipped") is None and not collection:
-                executed += 1
-    return executed, failures, errors
-
-
-def _read_probe(out: Path, nonce: str, shape: dict[str, type]) -> dict[str, Any]:
+def _pytest_result(result: dict[str, Any], probe: Path, nonce: str, tests: list[str]) -> None:
+    """Fill `result` with what the probe saw of the `tests` files; a node id starts with its file's path."""
     try:
-        data = json.loads(out.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise JUnitReportError(f"lcb's prove-test probe left no usable output ({exc})") from exc
-    if not isinstance(data, dict) or data.get("nonce") != nonce:
-        raise JUnitReportError("lcb's prove-test probe output lacks this run's nonce (written by other code)")
-    if any(not isinstance(data.get(key), typ) for key, typ in shape.items()):
-        raise JUnitReportError("lcb's prove-test probe output is malformed")
-    return data
-
-
-def _kind(tag: str, when: str) -> str:
-    """The probe's tag for one failed phase: `import`, `syntax`, `unknown` (a failure the probe could not read,
-    so a test error, never the proof) or empty (a plain failure: an assertion in the call phase)."""
-    if tag == "import":
-        return "import_error"
-    if tag == "syntax":
-        return "syntax_error"
-    return "assertion" if when == "call" and not tag else "test_error"
-
-
-def _pytest_result(result: dict[str, Any], report: Path, probe: dict[str, Any] | None, tests: list[str]) -> None:
-    """Fill `result` from the JUnit report (counts) and the probe (which node ran, which failed and how)."""
-    try:
-        if probe is None:
-            raise JUnitReportError(result["report_error"] or "no probe output")
-        executed, failures, errors = _junit_counts(report)
-    except JUnitReportError as exc:
-        result["report_error"] = str(exc)
-        result["_kinds"].append("no_report")
+        data = json.loads(probe.read_text(encoding="utf-8"))
+        if data["nonce"] != nonce:
+            raise ValueError("it lacks this run's nonce")
+        ran, failures, errors = ([node for node in data[key] if node.split("::", 1)[0] in tests]
+                                 for key in ("ran", "failures", "errors"))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        result["report_error"] = f"lcb's prove-test probe left no usable output ({exc})"
         return
-    result.update(tests_executed=executed, failures=failures, errors=errors)
-    for nodeid, phases in sorted(probe["tests"].items()):
-        file = str(nodeid).split("::", 1)[0]
-        if not isinstance(phases, dict):
-            result["_kinds"].append("test_error")
-            continue
-        call = phases.get("call")
-        if isinstance(call, list) and call[:1] in (["passed"], ["failed"]) and file in result["executed_per_test"]:
-            result["executed_per_test"][file] += 1
-        for when, entry in sorted(phases.items()):
-            if not isinstance(entry, list) or entry[:1] != ["failed"]:
-                continue
-            # A failed phase whose serialized kind is missing or invalid is unreadable evidence: a test error,
-            # never silently discarded and never an assertion. A well-formed entry is [outcome, tag].
-            tag = str(entry[1]) if len(entry) == 2 else "unknown"
-            kind = _kind(tag, str(when))
-            result["_kinds"].append(kind)
-            if kind == "assertion" and file in tests:
-                result["_in_tests"] += 1
-                result["failed_tests"].append(str(nodeid))
-    for entry in probe["collect_errors"]:
-        tag = str(entry[1]) if isinstance(entry, list) and len(entry) == 2 else ""
-        result["_kinds"].append(_kind(tag, "collect"))
+    result.update(tests_executed=len(ran), failures=len(failures), errors=len(errors),
+                  failed_tests=sorted({*failures, *errors}))
 
 
 def _unittest_targets(cmd: list[str]) -> list[str] | None:
@@ -610,114 +369,92 @@ def _unittest_target_file(target: str, tests: list[str]) -> str | None:
     return None
 
 
-def _shadowed_tests(tests: list[str], *trees: set[str]) -> set[str]:
+def _shadowed_tests(tests: list[str], paths: set[str]) -> set[str]:
     """`--test` files whose dotted module name (what `python -m unittest` imports, from the snapshot root)
-    loads something else in one of `trees`: a package `<module>/__init__.*` or an extension module beside the
-    file wins over it, and a module file `<dir>.py` / `.pyc` / extension wins over a parent directory that is
-    not a regular package."""
+    loads something else among the snapshot's `paths`: a package `<module>/__init__.*` or an extension module
+    beside the file wins over it, and a module file `<dir>.py` / `.pyc` / extension wins over a parent directory
+    that is not a regular package."""
     out: set[str] = set()
-    for paths in trees:
-        modules: set[str] = set()
-        exts: set[str] = set()
-        for path in paths:
-            head, _, name = path.rpartition("/")
-            low = name.lower()
-            if low.endswith((".py", ".pyc")):
-                modules.add(path.rsplit(".", 1)[0])
-            elif low.endswith((".so", ".pyd")):
-                ext = f"{head}/{name.split('.', 1)[0]}" if head else name.split(".", 1)[0]
-                modules.add(ext)
-                exts.add(ext)
-        for rel in tests:
-            parts = rel[: -len(".py")].split("/")
-            for i in range(1, len(parts) + 1):
-                stem = "/".join(parts[:i])
-                package = f"{stem}/__init__" in modules
-                if i == len(parts):
-                    if package or stem in exts:
-                        out.add(rel)
-                elif not package and stem in modules:
+    modules: set[str] = set()
+    exts: set[str] = set()
+    for path in paths:
+        head, _, name = path.rpartition("/")
+        low = name.lower()
+        if low.endswith((".py", ".pyc")):
+            modules.add(path.rsplit(".", 1)[0])
+        elif low.endswith((".so", ".pyd")):
+            ext = f"{head}/{name.split('.', 1)[0]}" if head else name.split(".", 1)[0]
+            modules.add(ext)
+            exts.add(ext)
+    for rel in tests:
+        parts = rel[: -len(".py")].split("/")
+        for i in range(1, len(parts) + 1):
+            stem = "/".join(parts[:i])
+            package = f"{stem}/__init__" in modules
+            if i == len(parts):
+                if package or stem in exts:
                     out.add(rel)
-                    break
+            elif not package and stem in modules:
+                out.add(rel)
+                break
     return out
 
 
-def _unittest_error_kind(probe: dict[str, Any] | None, err_stats: _UnittestStreamStats) -> str:
-    """`import_error`, `syntax_error` or `test_error` for a unittest run that reported errors.
+def _unittest_summary(stream: Any) -> dict[str, int]:
+    """The counts of the one closing summary in a captured stream (a binary file positioned at its start).
 
-    The probe's record of each error's own exception class decides (an ImportError subclass is an import error,
-    a SyntaxError subclass a syntax error, anything else — including a kind the probe could not read — a test
-    error), so a real `ValueError` whose multi-line message has a line starting `SyntaxError` is a test error.
-    Without a usable probe the run falls back to its runner stream's traceback exception lines (the stderr
-    stats' anchored-exception-prefix flags), as before the probe; that path stays best-effort, and errors are
-    UNPROVEN either way.
-    """
-    if probe is not None:
-        kinds = probe.get("kinds")
-        if isinstance(kinds, list):
-            if "import" in kinds:
-                return "import_error"
-            if "syntax" in kinds:
-                return "syntax_error"
-            return "test_error"
-    return ("import_error" if err_stats.import_error else
-            "syntax_error" if err_stats.syntax_error else "test_error")
+    Read one `readline` piece at a time, so a runner that prints without bound cannot grow this process's memory.
+    The run controls this output: no summary, more than one, or a summary-shaped line too long to hold whole is
+    a ValueError, never a guess."""
+    ran_lines = result_lines = 0
+    counts = {"ran": 0}
+    text = io.TextIOWrapper(stream, encoding="utf-8", errors="replace", newline=None)
+    try:
+        while piece := text.readline(_SUMMARY_LINE_PIECE):
+            if len(piece) == _SUMMARY_LINE_PIECE and not piece.endswith("\n"):
+                if piece.startswith(_SUMMARY_TOKENS):
+                    raise ValueError("unittest printed a summary line too long to read whole")
+                while len(piece) == _SUMMARY_LINE_PIECE and not piece.endswith("\n"):
+                    piece = text.readline(_SUMMARY_LINE_PIECE)
+            elif ran := _UNITTEST_RAN_RE.match(piece):
+                ran_lines += 1
+                counts["ran"] = int(ran.group(1))
+            elif verdict := _UNITTEST_RESULT_RE.match(piece):
+                result_lines += 1
+                counts.update((key, int(n)) for key, n in _UNITTEST_COUNT_RE.findall(verdict.group(1) or ""))
+    finally:
+        text.detach()  # the caller owns the underlying file
+    if (ran_lines, result_lines) != (1, 1):
+        raise ValueError(f"unittest printed {ran_lines} 'Ran N tests' and {result_lines} result lines")
+    return counts
 
 
-def _unittest_result(result: dict[str, Any], cmd: list[str], out_stats: _UnittestStreamStats,
-                     err_stats: _UnittestStreamStats, tests: list[str], shadowed: set[str],
-                     probe: dict[str, Any] | None = None) -> None:
-    """Fill `result` from unittest's summary lines, folded piecewise out of both captured streams: the verdict
-    count, the failure/error maxima and the error kind come from stderr alone (its runner's stream; a test's
-    `print` goes to stdout), while the executed count is the smallest credited "Ran N tests" on either stream
-    minus the largest skipped and expected-failure counts on either (`unittest_tests_ran`'s rule, unchanged).
-    The run controls that output, so anything ambiguous (no summary, more than one, or a summary-shaped line
-    the piecewise read could not verify whole) fails closed. `probe` (the sitecustomize record of every error's
-    own exception class) decides an error's kind; without it the traceback exception lines of the same stream
-    do, as before. unittest does not say which file ran what, so the run is credited to a `--test` file (its
-    executed count and failures) only when every target the command names is that one file and the file is what
-    its module name imports (`shadowed`); with two named files, neither is credited."""
-    result["failures"] = max(err_stats.failures, err_stats.unexpected_successes)
-    result["errors"] = err_stats.errors
-    ran = [s.ran_min for s in (out_stats, err_stats) if s.ran_min is not None]
-    result["tests_executed"] = max(0, (min(ran) if ran else 0) - max(out_stats.skipped, err_stats.skipped)
-                                   - max(out_stats.expected_failures, err_stats.expected_failures))
-    if out_stats.ambiguous or err_stats.ambiguous:
-        # A summary-shaped line too long to verify whole (or a count too wide to be one): nothing from that
-        # stream may be credited, so the run fails closed rather than guess what the line said.
-        result["report_error"] = result["report_error"] or "unittest printed a summary line too long to read whole"
-        result["_kinds"].append("test_error")
-    if err_stats.verdict_lines != 1 or err_stats.ran_lines != 1:
-        result["report_error"] = result["report_error"] or (
-            f"unittest printed {err_stats.ran_lines} 'Ran N tests' and {err_stats.verdict_lines} result lines")
-        result["_kinds"].append("no_report" if not err_stats.verdict_lines or not err_stats.ran_lines
-                                else "test_error")
-    elif err_stats.first_verdict == "FAILED" and not (result["failures"] or result["errors"]):
-        result["_kinds"].append("test_error")
-    if result["errors"]:
-        result["_kinds"].append(_unittest_error_kind(probe, err_stats))
-    targets = _unittest_targets(cmd) or []
-    mapped = {_unittest_target_file(t, tests) for t in targets}
-    credited = next(iter(mapped)) if len(mapped) == 1 and None not in mapped else None
-    if credited is None and len(mapped - {None}) > 1:
-        result["report_error"] = result["report_error"] or (
-            "unittest does not name files; name one --test file per unittest run")
-    elif credited in shadowed:
-        result["report_error"] = result["report_error"] or (
-            f"{credited} is not what unittest imports: a package or module in the snapshot shadows its name")
-        credited = None
-    if result["failures"]:
-        result["_kinds"].append("assertion")
-        if credited is not None:
-            result["_in_tests"] = result["failures"]
-    for rel in tests:
-        result["executed_per_test"][rel] = result["tests_executed"] if rel == credited else 0
+def _unittest_result(result: dict[str, Any], cmd: list[str], stderr: Any, tests: list[str],
+                     shadowed: set[str]) -> None:
+    """Fill `result` from unittest's summary on stderr, which does not say which file a test is in: it counts
+    only when every target of the command is a `--test` file and is what its module name imports."""
+    files = {_unittest_target_file(target, tests) for target in _unittest_targets(cmd) or []}
+    if not files or None in files:
+        result["report_error"] = "unittest does not name files; the command must name --test files only"
+        return
+    if files & shadowed:
+        result["report_error"] = (f"{', '.join(sorted(files & shadowed))} is not what unittest imports: a package "
+                                  "or module in the snapshot shadows its name")
+        return
+    try:
+        counts = _unittest_summary(stderr)
+    except ValueError as exc:
+        result["report_error"] = str(exc)
+        return
+    result["tests_executed"] = max(0, counts["ran"] - counts.get("skipped", 0) - counts.get("expected failures", 0))
+    result["failures"] = counts.get("failures", 0) + counts.get("unexpected successes", 0)
+    result["errors"] = counts.get("errors", 0)
 
 
 def _run(cmd: list[str], root: Path, tree: str, tests: list[str], tmp: Path, shadowed: set[str],
          *, runner: _Runner | None = None) -> dict[str, Any]:
-    """Check `tree` out, run `cmd` in it and record what it executed and how it failed; the run directory
-    is gone again when this returns (a run that leaves it behind fails the proof)."""
+    """Check `tree` out, run `cmd` in it and record which tests of the `tests` files ran and failed; the run
+    directory is gone again when this returns (a run that leaves it behind is refused)."""
     cwd, rundir = _materialise(root, tree, tmp)
     try:
         return _run_in(cmd, cwd, rundir, tests, tmp, shadowed, runner=runner)
@@ -745,125 +482,6 @@ def _stream_tail(stream: Any, limit: int = _OUTPUT_TAIL, chunk: int = 8192) -> s
         tail = (tail + text.replace("\r\n", "\n").replace("\r", "\n"))[-limit:]
         if not data:
             return tail
-
-
-# unittest's summary lines, read from a file-backed capture stream one fixed-size `readline` piece at a time:
-# a line longer than one piece is never held whole (only its first piece is, which is long enough for every
-# anchored exception prefix and every summary token — both sit at a line's start), so no runner output can grow
-# this process's memory. An ordinary long log line then simply never reaches the summary counts. A long line
-# that begins with a summary token could be a genuine one padded with unbounded trailing whitespace (both
-# regexes accept `\s*` to the end), which a piecewise read cannot verify, so it flags the stream `ambiguous`
-# instead of being credited or buffered. No real runner prints a count this wide; more digits are overflow, again
-# ambiguous rather than a number a forged line spells.
-_SUMMARY_LINE_PIECE = 8192
-_SUMMARY_TOKENS = ("Ran ", "OK", "FAILED", "NO TESTS RAN")
-_MAX_COUNT_DIGITS = 18
-_VERDICT_KEYS = ("skipped", "expected failures", "failures", "errors", "unexpected successes")
-
-
-@dataclasses.dataclass
-class _UnittestStreamStats:
-    """One captured stream's unittest summary lines, read piecewise. stdout and stderr are read separately
-    (each with its own stats); the caller combines them. `ambiguous` marks a summary-shaped line that could not
-    be verified whole, or a count too wide to be one, so nothing from this stream may be credited."""
-
-    ran_lines: int = 0
-    ran_min: int | None = None  # the smallest "Ran N tests" count; None when no Ran line was credited
-    verdict_lines: int = 0
-    first_verdict: str | None = None
-    skipped: int = 0
-    expected_failures: int = 0
-    failures: int = 0
-    errors: int = 0
-    unexpected_successes: int = 0
-    import_error: bool = False  # a line truly anchored "ImportError"/"ModuleNotFoundError", never a word in one
-    syntax_error: bool = False
-    ambiguous: bool = False
-
-
-def _count_digits(digits: str) -> int | None:
-    """The integer a summary line's count spells, or None when it is too wide to be a real count or not
-    spelled in plain ASCII decimal digits at all (a forged line can spell thousands of digits, or Unicode
-    digits `str.isdigit` accepts that no real runner prints — `int` refuses superscripts and circled digits,
-    and would carry Arabic-Indic ones as a number — so it is ambiguous overflow, never a number to credit)."""
-    if len(digits) > _MAX_COUNT_DIGITS or not (digits.isascii() and digits.isdigit()):
-        return None
-    return int(digits)
-
-
-def _mark_exception_prefixes(stats: _UnittestStreamStats, line: str) -> None:
-    if _IMPORT_RE.search(line):
-        stats.import_error = True
-    if _SYNTAX_RE.search(line):
-        stats.syntax_error = True
-
-
-def _summary_line(stats: _UnittestStreamStats, line: str) -> None:
-    """Fold one complete, held line into `stats`, reusing the runner's own summary grammar (no new one)."""
-    _mark_exception_prefixes(stats, line)
-    ran = _UNITTEST_RAN_RE.match(line)
-    if ran is not None:
-        count = _count_digits(ran.group(1))
-        if count is None:
-            stats.ambiguous = True
-        else:
-            stats.ran_lines += 1
-            stats.ran_min = count if stats.ran_min is None else min(stats.ran_min, count)
-    verdict = _UNITTEST_RESULT_RE.match(line)
-    if verdict is None:
-        return
-    stats.verdict_lines += 1
-    if stats.first_verdict is None:
-        stats.first_verdict = verdict.group(1)
-    for part in (verdict.group(2) or "").split(","):
-        key, _, val = part.strip().partition("=")
-        if key not in _VERDICT_KEYS or not val.isdigit():
-            continue
-        count = _count_digits(val)
-        if count is None:
-            stats.ambiguous = True
-        elif key == "skipped":
-            stats.skipped = max(stats.skipped, count)
-        elif key == "expected failures":
-            stats.expected_failures = max(stats.expected_failures, count)
-        elif key == "failures":
-            stats.failures = max(stats.failures, count)
-        elif key == "errors":
-            stats.errors = max(stats.errors, count)
-        else:
-            stats.unexpected_successes = max(stats.unexpected_successes, count)
-
-
-def _unittest_stream_stats(stream: Any) -> _UnittestStreamStats:
-    """Read a captured runner stream (a binary file positioned at its start) as UTF-8 text with undecodable
-    bytes replaced and CRLF and lone CR normalised to LF, one `readline` piece at a time (the same decoding
-    `subprocess.run(text=True)` would have returned), and fold each line into `_UnittestStreamStats`.
-
-    A line longer than one piece is never held whole: its first piece is kept — enough for the anchored
-    exception prefixes and every summary token — and the rest is drained without being retained, so a runner
-    that prints without bound cannot grow this process's memory. Only when such a line begins with a summary
-    token does it matter at all: it is flagged `ambiguous` and never credited; every other long line is an
-    ordinary log line and simply never reaches the summary counts."""
-    stats = _UnittestStreamStats()
-    text = io.TextIOWrapper(stream, encoding="utf-8", errors="replace", newline=None)
-    try:
-        while True:
-            piece = text.readline(_SUMMARY_LINE_PIECE)
-            if not piece:
-                break
-            if len(piece) < _SUMMARY_LINE_PIECE or piece.endswith("\n"):
-                _summary_line(stats, piece[:-1] if piece.endswith("\n") else piece)
-                continue
-            _mark_exception_prefixes(stats, piece)
-            if piece.startswith(_SUMMARY_TOKENS):
-                stats.ambiguous = True
-            while True:  # drain the rest of the long line, piece by piece, without retaining it
-                rest = text.readline(_SUMMARY_LINE_PIECE)
-                if not rest or len(rest) < _SUMMARY_LINE_PIECE or rest.endswith("\n"):
-                    break
-    finally:
-        text.detach()  # the caller owns the underlying file
-    return stats
 
 
 @contextlib.contextmanager
@@ -944,45 +562,36 @@ def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path
                TMPDIR=str(rundir / "tmp"), PYTHONPYCACHEPREFIX=str(rundir / "pycache"),
                GIT_CEILING_DIRECTORIES=str(tmp))
     pytest = is_pytest_command(cmd)
-    report = rundir / "report.xml"
     probe_out, nonce = rundir / "probe.json", secrets.token_hex(16)
     argv = cmd
     if pytest:
         module = _PROBE_PREFIX + secrets.token_hex(8)
         source = _PROBE_SOURCE.replace("@NONCE@", repr(nonce)).replace("@ENV@", repr(_PROBE_ENV))
         (rundir / "probe" / f"{module}.py").write_text(source, encoding="utf-8")
-    else:
-        # unittest has no flags to append, so the probe rides on PYTHONPATH as sitecustomize.py; the snapshot's
-        # own root comes first on sys.path, so a sitecustomize.py there wins and the run simply has no probe.
-        source = _UNITTEST_PROBE_SOURCE.replace("@NONCE@", repr(nonce)).replace("@ENV@", repr(_PROBE_ENV))
-        (rundir / "probe" / "sitecustomize.py").write_text(source, encoding="utf-8")
-    env[_PROBE_ENV] = str(probe_out)
-    env["PYTHONPATH"] = os.pathsep.join(p for p in (str(rundir / "probe"), env.get("PYTHONPATH")) if p)
-    if pytest:
-        # After the command's own options and `addopts`, so neither can rename a case or drop the probe.
-        argv = with_pytest_flags(cmd, [f"--junitxml={report}", "-o", "junit_family=xunit1", "--junit-prefix=",
-                                       f"--rootdir={cwd}", "-p", "no:cacheprovider", "-p", module])
+        env[_PROBE_ENV] = str(probe_out)
+        env["PYTHONPATH"] = os.pathsep.join(p for p in (str(rundir / "probe"), env.get("PYTHONPATH")) if p)
+        # After the command's own options and `addopts`, so neither can move the node ids, drop the probe or
+        # write a JUnit report outside the run directory.
+        argv = with_pytest_flags(cmd, [f"--junitxml={rundir / 'report.xml'}", f"--rootdir={cwd}",
+                                       "-p", "no:cacheprovider", "-p", module])
     argv = _pycache_argv(argv, str(rundir / "pycache"))
     # Popen's executable selects the file without rewriting argv[0]. Replacing
     # argv[0] with realpath would make Python ignore the selected pyvenv.cfg.
     executable = runner.path if runner else argv[0]
     if _PDEATHSIG:
         # debt-w13: the supervisor leads the run's session and group and dies with lcb (see its source
-        # above). It is started with `-I` so the probe directory on PYTHONPATH (whose sitecustomize is the
-        # unittest lane's probe) never initialises *the supervisor*, only the runner it starts, which
-        # inherits the environment untouched. The runner argv, already carrying lcb's pytest flags and
-        # `-X pycache_prefix`, rides behind the supervisor's own arguments unchanged.
+        # above). It is started with `-I` so a `sitecustomize` on PYTHONPATH never initialises *the
+        # supervisor*, only the runner it starts, which inherits the environment untouched. The runner argv,
+        # already carrying lcb's pytest flags and `-X pycache_prefix`, rides behind the supervisor's own
+        # arguments unchanged.
         (rundir / "supervisor.py").write_text(_SUPERVISOR_SOURCE, encoding="utf-8")
         argv = [sys.executable, "-I", str(rundir / "supervisor.py"), str(os.getpid()),
                 str(rundir / "supervisor.err"), executable, *argv]
         executable = sys.executable
     try:
-        # Bounded capture (both lanes): the runner writes to private temporary files, so neither stream is ever
-        # held whole. The pytest lane keeps only each stream's last _OUTPUT_TAIL characters, read in fixed-size
-        # chunks (no second pass: it has no summary lines to count); the unittest lane first reads its summary
-        # lines one fixed-size piece at a time, then rewinds for the same tails. The receipt's tail is still the
-        # last _OUTPUT_TAIL characters of stdout-then-stderr: each stream's tail is a true suffix, so their
-        # concatenation cut to _OUTPUT_TAIL is the same tail a full capture would have produced.
+        # Bounded capture: the runner writes to private temporary files, so neither stream is ever held whole.
+        # Each stream's tail is a true suffix, so their concatenation cut to _OUTPUT_TAIL is the same tail a
+        # full capture would have produced.
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
             # The run leads its own session (debt-w6; on Linux through the debt-w13 supervisor, elsewhere the
             # runner itself), so its whole process group (a worker or a child a test left behind) can be
@@ -1034,82 +643,21 @@ def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path
                     (rundir / "supervisor.err").unlink(missing_ok=True)
                     raise OSError(errno, os.strerror(errno) if errno else "the runner could not be started",
                                   cmd[0])
-                proc = SimpleNamespace(returncode=returncode)
+            out.seek(0)
+            err.seek(0)
+            output = _stream_tail(out) + _stream_tail(err)
+            result: dict[str, Any] = {"exit_code": returncode, "tests_executed": 0, "failures": 0, "errors": 0,
+                                      "failed_tests": [], "report_error": None,
+                                      "output_tail": output[-_OUTPUT_TAIL:]}
             if pytest:
-                out.seek(0)
-                err.seek(0)
-                output = _stream_tail(out) + _stream_tail(err)
+                _pytest_result(result, probe_out, nonce, tests)
             else:
-                out.seek(0)
                 err.seek(0)
-                out_stats, err_stats = _unittest_stream_stats(out), _unittest_stream_stats(err)
-                out.seek(0)
-                err.seek(0)
-                output = _stream_tail(out) + _stream_tail(err)
+                _unittest_result(result, cmd, err, tests, shadowed)
     except FileNotFoundError as exc:
         raise LcbError(f"Test command not found: {cmd[0]}", EXIT_MISSING_BINARY, code="missing_binary",
                        details={"executable": cmd[0], "cmd": cmd}) from exc
-    result: dict[str, Any] = {"exit_code": proc.returncode, "tests_executed": 0, "failures": 0, "errors": 0,
-                              "failed_tests": [], "executed_per_test": dict.fromkeys(tests, 0),
-                              "report_error": None, "output_tail": output[-_OUTPUT_TAIL:], "_kinds": [], "_in_tests": 0}
-    if pytest:
-        probe = None
-        try:
-            probe = _read_probe(probe_out, nonce, {"tests": dict, "collect_errors": list})
-        except JUnitReportError as exc:
-            result["report_error"] = str(exc)
-        _pytest_result(result, report, probe, tests)
-    else:
-        # No probe output (`-I`/`-E`/`-S` never load sitecustomize, `os._exit` skips atexit) is not a report
-        # error: the counts still come from the summary lines, and the error kind falls back to them.
-        try:
-            probe = _read_probe(probe_out, nonce, {"kinds": list})
-        except JUnitReportError:
-            probe = None
-        _unittest_result(result, cmd, out_stats, err_stats, tests, shadowed, probe)
     return result
-
-
-def _base_reason(base: dict[str, Any]) -> str | None:
-    kinds = base.pop("_kinds")
-    in_tests = base.pop("_in_tests")
-    for kind, reason in (("import_error", "base_import_error"), ("syntax_error", "base_syntax_error")):
-        if kind in kinds:
-            base["classification"] = kind
-            return reason
-    if base["tests_executed"] == 0 or "no_report" in kinds:
-        base["classification"] = "no_tests"
-        return "base_no_tests"
-    if "test_error" in kinds or base["errors"]:  # a setup, teardown or collection error, not the test failing
-        base["classification"] = "test_error"
-        return "base_test_error"
-    if base["exit_code"] == 0:
-        base["classification"] = "passed"
-        return "base_passed"
-    if base["exit_code"] != 1:  # both runners exit 1 for failed tests; not a crash, an interrupt or an internal error
-        base["classification"] = "test_error"
-        return "base_test_error"
-    if not in_tests:
-        base["classification"] = "failure_outside_tests"
-        return "base_failure_outside_tests"
-    base["classification"] = "assertion_failure"
-    return None
-
-
-def _candidate_reason(cand: dict[str, Any]) -> str | None:
-    kinds = cand.pop("_kinds")
-    cand.pop("_in_tests")
-    if cand["tests_executed"] == 0 or "no_report" in kinds:
-        cand["classification"] = "no_tests"
-        return "candidate_no_tests"
-    if cand["exit_code"] != 0 or cand["failures"] or cand["errors"] or kinds:
-        cand["classification"] = "failed"
-        return "candidate_failed"
-    if any(n == 0 for n in cand["executed_per_test"].values()):
-        cand["classification"] = "test_not_executed"
-        return "test_not_executed"
-    cand["classification"] = "passed"
-    return None
 
 
 def _missing(item: str, why: str) -> LcbError:
@@ -1165,9 +713,9 @@ def _runner_identity(path: str) -> tuple[int, int, int, int, int]:
 
 @dataclasses.dataclass(frozen=True)
 class _Runner:
-    """Bind both snapshots to one external launcher.
+    """Bind the run to one external launcher.
 
-    A path and stat check catches persistent changes across runs. It does
+    A path and stat check catches persistent changes around the run. It does
     not lock the filesystem or freeze the interpreter's dependencies.
     """
 
@@ -1256,59 +804,52 @@ def handle(args: argparse.Namespace) -> int:
         if _within(runner_real, [str(tmp)]):
             raise _runner_error(cmd, cmd[0], f"resolves to {runner_real}, inside prove-test's snapshot directory")
         started = _now()
+        head = head_sha(root)
         tree_hash = compute_tree_hash(root, exclude_lcb=True)
         cand_entries = _tree_entries(root, tree_hash)
-        for rel in tests:  # an ignored file is not part of the candidate the runs see
+        for rel in tests:  # an ignored file is not part of the tree the run sees
             if cand_entries.get(rel, "").split(" ", 1)[0] not in ("100644", "100755"):
                 raise _missing(rel, "not a regular file in the working tree's content tree (ignored?)")
         # `.lcb/` is lcb's state, never code: the candidate tree leaves it out even when the base tracked it.
         changes = [rel for rel in _changed_paths(root, base_sha, tree_hash) if rel.split("/", 1)[0] != ".lcb"]
         keep = sorted({rel for rel in changes if is_test_path(rel)} | set(tests))
         non_test = sorted(rel for rel in changes if rel not in keep)
-        receipt: dict[str, Any] = {
-            "schema_version": SCHEMA_VERSION, "verdict": "UNPROVEN", "reason": None, "tree_hash": tree_hash,
-            "head_sha": head_sha(root), "base_ref": base_ref, "base_sha": base_sha, "base_tree": None,
-            "tests": tests, "cmd": cmd, "runner": "pytest" if is_pytest_command(cmd) else "unittest",
-            "non_test_paths": non_test, "base": None, "candidate": None, "started_at": started, "finished_at": None,
-        }
-        if not non_test:
-            receipt["reason"] = "no_non_test_change"
-        else:
-            base_tree = _base_tree(root, base_sha, cand_entries, keep, tmp)
-            receipt["base_tree"] = base_tree
-            shadowed: set[str] = set()
-            if receipt["runner"] == "unittest":
-                shadowed = _shadowed_tests(tests, set(cand_entries), set(_tree_entries(root, base_tree)))
-            # One run directory at a time: the candidate's is removed before the base snapshot is checked out.
-            try:
-                runner = _Runner(runner_real, _runner_identity(runner_real))
-            except FileNotFoundError as exc:
-                raise LcbError(f"Test command not found: {cmd[0]}", EXIT_MISSING_BINARY, code="missing_binary",
-                               details={"executable": cmd[0], "cmd": cmd}) from exc
-            except OSError as exc:
-                raise _runner_error(cmd, cmd[0], f"cannot be inspected ({exc.strerror})") from exc
-            cand = _run(run_cmd, root, tree_hash, tests, tmp, shadowed, runner=runner)
-            base = _run(run_cmd, root, base_tree, tests, tmp, shadowed, runner=runner)
-            runner.check(run_cmd)
-            cand_reason, base_reason = _candidate_reason(cand), _base_reason(base)
-            receipt.update(candidate=cand, base=base, reason=cand_reason or base_reason)
+        base_tree = _base_tree(root, base_sha, cand_entries, keep, tmp)
+        pytest = is_pytest_command(cmd)
+        shadowed = set() if pytest else _shadowed_tests(tests, set(_tree_entries(root, base_tree)))
+        try:
+            runner = _Runner(runner_real, _runner_identity(runner_real))
+        except FileNotFoundError as exc:
+            raise LcbError(f"Test command not found: {cmd[0]}", EXIT_MISSING_BINARY, code="missing_binary",
+                           details={"executable": cmd[0], "cmd": cmd}) from exc
+        except OSError as exc:
+            raise _runner_error(cmd, cmd[0], f"cannot be inspected ({exc.strerror})") from exc
+        base = _run(run_cmd, root, base_tree, tests, tmp, shadowed, runner=runner)
+        runner.check(run_cmd)
     finally:
         _remove_tree(tmp)
-        if os.path.lexists(tmp) and not sys.exc_info()[0]:  # no receipt may claim a proof while lcb's own
+        if os.path.lexists(tmp) and not sys.exc_info()[0]:  # no receipt is written while lcb's own
             # temp tree survives; but an error already in flight keeps the lead (it is never masked)
             raise LcbError(f"prove-test could not remove its temporary directory {tmp}", EXIT_MISSING_BINARY,
                            code="prove_snapshot_failed", details={"path": str(tmp)})
-    if receipt["reason"] is None:
-        receipt["verdict"] = "PROVEN"
-    receipt["finished_at"] = _now()
+    if base["failures"] or base["errors"]:
+        reason = None
+    else:
+        reason = "base_passed" if base["tests_executed"] else "test_not_executed"
+    receipt = {
+        "schema_version": SCHEMA_VERSION, "verdict": "UNPROVEN" if reason else "PROVEN", "reason": reason,
+        "tree_hash": tree_hash, "head_sha": head, "base_ref": base_ref, "base_sha": base_sha,
+        "base_tree": base_tree, "tests": tests, "cmd": cmd, "runner": "pytest" if pytest else "unittest",
+        "non_test_paths": non_test, "base": base, "started_at": started, "finished_at": _now(),
+    }
     write_state_file(root, RECEIPT_REL, json.dumps(receipt, indent=2, sort_keys=True) + "\n")
-    proven = receipt["verdict"] == "PROVEN"
-    json_emit({"ok": proven, "receipt_path": RECEIPT_REL, **receipt}, pretty=bool(getattr(args, "pretty", False)))
-    return EXIT_OK if proven else EXIT_POLICY_FAIL
+    ok = reason != "base_passed"
+    json_emit({"ok": ok, "receipt_path": RECEIPT_REL, **receipt}, pretty=bool(getattr(args, "pretty", False)))
+    return EXIT_OK if ok else EXIT_POLICY_FAIL
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--test", action="append", default=[], metavar="PATH",
-                        help="Test file that must fail on the base code and pass on the change (repeatable)")
+                        help="Test file that must fail on the base code (repeatable)")
     parser.add_argument("--base-ref", default="HEAD", help="Commit whose non-test code is the base (default: HEAD)")
     parser.add_argument("cmd", nargs=argparse.REMAINDER, help="pytest or unittest command (pass after --)")

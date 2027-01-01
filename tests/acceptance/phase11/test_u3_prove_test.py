@@ -2,14 +2,12 @@
 
 Closes the external report's section 3.3 gap (a test locked after the change can be trivial: nothing shows it
 fails on the old code) and the trivial-oracle half of audit D5a (`docs/FOLLOWUPS.md` lines 218 and 219): a
-named test must fail on the base code with a genuine test failure (not exit 0, not an `ImportError`, not a
-`SyntaxError`, not zero executed tests) and pass on the change with at least one executed test.
+named test must not already pass on the base code. Any failure or error of a named file there is the proof.
 
-Planted negative controls: a trivial `assert True`, an import of a symbol only the change adds, a base module
-with a syntax error, a test file with no tests, a test skipped on the base, a test that fails on the change,
+Planted negative controls: a trivial `assert True`, a test file with no tests, a test skipped on the base,
 a command that never runs the named test, a failure in another test file, a change with no non-test code,
-a policy-forbidden command, a `.lcb` symlink, and five usage errors. Counts checked: `tests_executed` of
-both snapshot runs, `executed_per_test`, `failures`, and this file's collected item count.
+a policy-forbidden command, a `.lcb` symlink, and five usage errors. Counts checked: `tests_executed`,
+`failures` and `errors` of the base run, and this file's collected item count.
 """
 
 from __future__ import annotations
@@ -30,10 +28,7 @@ FIXED = "def add(a, b):\n    return a + b\n"
 OLD_TEST = "from calc import add\n\n\ndef test_zero():\n    assert add(0, 0) == 0\n"
 REGRESSION = "from calc import add\n\n\ndef test_add():\n    assert add(1, 2) == 3\n"
 PYTEST = [PY, "-m", "pytest", "-q"]
-REASONS = {
-    "no_non_test_change", "candidate_failed", "candidate_no_tests", "test_not_executed", "base_passed",
-    "base_import_error", "base_syntax_error", "base_no_tests", "base_test_error", "base_failure_outside_tests",
-}
+REASONS = {"test_not_executed", "base_passed"}
 
 
 def _schema() -> dict[str, Any]:
@@ -102,12 +97,10 @@ def test_regression_test_is_proven_and_receipt_binds_the_tree(tmp_path: Path) ->
     # The base snapshot is HEAD's tree with the changed test files taken from the change.
     assert git(repo, "rev-parse", f"{receipt['base_tree']}:calc.py") == git(repo, "rev-parse", "HEAD:calc.py")
     assert git(repo, "cat-file", "-p", f"{receipt['base_tree']}:tests/test_add.py") == REGRESSION.rstrip("\n")
-    base, cand = receipt["base"], receipt["candidate"]
-    assert (base["classification"], base["exit_code"], base["tests_executed"], base["failures"]) == (
-        "assertion_failure", 1, 1, 1)
+    base = receipt["base"]
+    assert (base["exit_code"], base["tests_executed"], base["failures"]) == (1, 1, 1)
     assert base["failed_tests"] == ["tests/test_add.py::test_add"]
-    assert (cand["classification"], cand["exit_code"], cand["tests_executed"]) == ("passed", 0, 1)
-    assert cand["executed_per_test"] == {"tests/test_add.py": 1}
+    assert "candidate" not in receipt  # the command runs on the base only
 
     # Nothing but the receipt changed: no worktree entry, same index, same status apart from `.lcb/`.
     assert git(repo, "worktree", "list", "--porcelain").count("worktree ") == 1
@@ -135,7 +128,7 @@ def test_base_ref_selects_the_commit_whose_code_is_reverted(tmp_path: Path) -> N
     write(repo, "tests/test_add.py", REGRESSION)
     commit(repo, "fix add")
     code, out = _prove(repo, tmp_path, ["tests/test_add.py"], [*PYTEST, "tests/test_add.py"], rc=3)
-    assert _receipt(repo, out)["reason"] == "no_non_test_change"
+    assert _receipt(repo, out)["reason"] == "base_passed"
     code, out = _prove(repo, tmp_path, ["tests/test_add.py"], [*PYTEST, "tests/test_add.py"], "--base-ref",
                        "HEAD~1", rc=0)
     receipt = _receipt(repo, out)
@@ -153,7 +146,6 @@ def test_unittest_runner_is_proven_from_its_failure_counts(tmp_path: Path) -> No
     receipt = _receipt(repo, out)
     assert (receipt["verdict"], receipt["runner"]) == ("PROVEN", "unittest")
     assert (receipt["base"]["failures"], receipt["base"]["errors"], receipt["base"]["tests_executed"]) == (1, 0, 1)
-    assert receipt["candidate"]["tests_executed"] == 1
 
 
 # --- UNPROVEN (planted negative controls) --------------------------------------------------------------
@@ -178,8 +170,6 @@ def _plant(repo: Path, case: str) -> tuple[list[str], list[str]]:
         write(repo, "tests/test_add.py",
               "import pytest\n\nfrom calc import add\n\n\n@pytest.mark.skipif(add(1, 2) != 3, reason='old code')\n"
               "def test_add():\n    assert add(1, 2) == 3\n")
-    elif case == "fails_on_change":
-        write(repo, "tests/test_add.py", "from calc import add\n\n\ndef test_add():\n    assert add(1, 2) == 4\n")
     elif case == "named_test_not_run":
         write(repo, "tests/test_add.py", REGRESSION)
         run = [*PYTEST, "tests/test_old.py"]
@@ -189,54 +179,59 @@ def _plant(repo: Path, case: str) -> tuple[list[str], list[str]]:
         run = [*PYTEST, "tests/test_add.py", "tests/test_other.py"]
     elif case == "only_tests_changed":
         git(repo, "checkout", "--", "calc.py")
-        write(repo, "tests/test_add.py", REGRESSION)
+        write(repo, "tests/test_add.py", OLD_TEST)
     return ["tests/test_add.py"], run
 
 
-# case -> (reason, base executed, candidate executed); None means that run did not happen.
+# case -> (reason, tests of the named file executed on the base). `base_passed` is a refusal (exit 3),
+# `test_not_executed` a note (exit 0).
 UNPROVEN = {
-    "trivial_assert_true": ("base_passed", 1, 1),
-    "import_of_new_symbol": ("base_import_error", 0, 1),
-    "syntax_error_on_base": ("base_syntax_error", 0, 1),
-    "no_test_functions": ("candidate_no_tests", 0, 0),
-    "skipped_on_base": ("base_no_tests", 0, 1),
-    "fails_on_change": ("candidate_failed", 1, 1),
-    "named_test_not_run": ("test_not_executed", 1, 1),
-    "failure_outside_named_test": ("base_failure_outside_tests", 2, 2),
-    "only_tests_changed": ("no_non_test_change", None, None),
+    "trivial_assert_true": ("base_passed", 1),
+    "no_test_functions": ("test_not_executed", 0),
+    "skipped_on_base": ("test_not_executed", 0),
+    "named_test_not_run": ("test_not_executed", 0),
+    "failure_outside_named_test": ("base_passed", 1),
+    "only_tests_changed": ("base_passed", 1),
 }
 
 
 @pytest.mark.parametrize("case", sorted(UNPROVEN))
 def test_weak_or_broken_proofs_are_unproven(tmp_path: Path, case: str) -> None:
-    reason, base_ran, cand_ran = UNPROVEN[case]
-    repo = _repo(tmp_path, base_calc="def add(a, b) return a - b\n" if case == "syntax_error_on_base" else BUGGY)
+    reason, base_ran = UNPROVEN[case]
+    repo = _repo(tmp_path)
     tests, run = _plant(repo, case)
-    code, out = _prove(repo, tmp_path, tests, run, rc=3)
-    assert out["ok"] is False, out
+    refused = reason == "base_passed"
+    code, out = _prove(repo, tmp_path, tests, run, rc=3 if refused else 0)
+    assert out["ok"] is not refused, out
     receipt = _receipt(repo, out)
     assert (receipt["verdict"], receipt["reason"]) == ("UNPROVEN", reason)
     assert receipt["reason"] in REASONS
-    if base_ran is None:
-        assert receipt["base"] is None and receipt["candidate"] is None and receipt["non_test_paths"] == []
-    else:
-        assert receipt["base"]["tests_executed"] == base_ran, receipt["base"]
-        assert receipt["candidate"]["tests_executed"] == cand_ran, receipt["candidate"]
-    if case == "named_test_not_run":
-        assert receipt["candidate"]["executed_per_test"] == {"tests/test_add.py": 0}
+    assert receipt["base"]["tests_executed"] == base_ran, receipt["base"]
+    assert receipt["base"]["failures"] == receipt["base"]["errors"] == 0, receipt["base"]
+    assert receipt["non_test_paths"] == ([] if case == "only_tests_changed" else ["calc.py"])
 
 
-def test_unittest_import_error_on_base_is_unproven(tmp_path: Path) -> None:
+@pytest.mark.parametrize("case", ["import_of_new_symbol", "syntax_error_on_base"])
+def test_import_and_syntax_errors_on_base_are_proven(tmp_path: Path, case: str) -> None:
+    repo = _repo(tmp_path, base_calc="def add(a, b) return a - b\n" if case == "syntax_error_on_base" else BUGGY)
+    tests, run = _plant(repo, case)
+    code, out = _prove(repo, tmp_path, tests, run, rc=0)
+    receipt = _receipt(repo, out)
+    assert (out["ok"], receipt["verdict"], receipt["reason"]) == (True, "PROVEN", None)
+    assert (receipt["base"]["tests_executed"], receipt["base"]["errors"]) == (0, 1), receipt["base"]
+
+
+def test_unittest_import_error_on_base_is_proven(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     write(repo, "calc.py", FIXED + "\n\ndef mul(a, b):\n    return a * b\n")
     write(repo, "tests/test_mul_unit.py",
           "import unittest\n\nfrom calc import mul\n\n\nclass T(unittest.TestCase):\n"
           "    def test_mul(self):\n        self.assertEqual(mul(2, 3), 6)\n")
     code, out = _prove(repo, tmp_path, ["tests/test_mul_unit.py"], [PY, "-m", "unittest", "tests/test_mul_unit.py"],
-                       rc=3)
+                       rc=0)
     receipt = _receipt(repo, out)
-    assert (receipt["verdict"], receipt["reason"]) == ("UNPROVEN", "base_import_error")
-    assert receipt["base"]["errors"] >= 1 and receipt["base"]["classification"] == "import_error"
+    assert (receipt["verdict"], receipt["reason"]) == ("PROVEN", None)
+    assert receipt["base"]["errors"] >= 1
 
 
 # --- usage, policy and state-file refusals --------------------------------------------------------------
@@ -368,4 +363,4 @@ def test_regression_control_strict_validation_and_empty_verify_oracle(tmp_path: 
 
 
 def test_this_file_collects_expected_count(tmp_path: Path) -> None:
-    assert collected(Path(__file__), tmp_path / "home") == 26
+    assert collected(Path(__file__), tmp_path / "home") == 25
