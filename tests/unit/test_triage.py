@@ -801,6 +801,13 @@ def test_triage_fallback_without_git_grep_counts_same_package_importers(
     assert target_entry["internal_importer_count"] == 6 and target_entry["is_entrypoint"] is True, target_entry
 
 
+def test_import_search_reads_code_files_only(tmp_path: Path) -> None:
+    """A tracked data file with many matches must not be searched: one of 4 MB cost triage 28 s of CPU."""
+    code = ["app/a.py", "app/B.PY", "web/c.ts", "src/d.h"]
+    repo = init_git_repo(tmp_path / "data", files={**dict.fromkeys(code, "import core\n"), ".durations": '{"core": 1}\n'})
+    assert sorted(triage_module._git_grep_matching_lines(repo, ["core"])) == sorted(code)
+
+
 # --- P13.U9: a file path triage writes into allowed_paths admits that file only -------------------
 
 

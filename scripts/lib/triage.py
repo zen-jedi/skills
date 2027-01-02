@@ -215,13 +215,17 @@ def _git_grep_matching_lines(
     root: Path,
     patterns: list[str],
 ) -> dict[str, list[str]] | None:
-    """Run fast `git grep -F -z` returning {relpath: [matching_lines]} or None on git error."""
+    """Lines of code files that hold a pattern, as {relpath: [lines]}, or None on git error.
+
+    Only code files are searched: git spends half a minute of CPU on one tracked 4 MB data file.
+    """
     cleaned = [p for p in dict.fromkeys(patterns) if p]
     if not cleaned:
         return {}
     git_args = ["-c", "core.quotePath=false", "grep", "-F", "-z"]
     for pat in cleaned:
         git_args.extend(["-e", pat])
+    git_args += ["--", *(f":(icase)*{suffix}" for suffix in sorted(_PY_EXTS | _TS_JS_EXTS | c_source.SUFFIXES))]
     res = run_git(root, git_args)
     if res.returncode == 1:
         return {}
