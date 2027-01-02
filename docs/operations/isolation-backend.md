@@ -127,16 +127,40 @@ It covers every launch through `findings._isolated`.
 - **Allowed on purpose:** `ptrace`. It reaches only processes of the same PID namespace, and
   LeakSanitizer needs it: refusing it fails a correct program built with AddressSanitizer.
 - **Machines:** x86-64 and aarch64. Elsewhere the namespace runs without the filter, as before.
-- **Not covered:** the profile observers (`project check`). They are pinned files that start bwrap
-  themselves, so passing them a filter changes their hashes. The OCI backend keeps Podman's own profile.
+- **Profile observers:** the five `project check` profiles use `isolation.popen_bwrap` for every build
+  and sample. Each launch inherits the filter pipe alongside its own JSON status descriptor. A filter
+  failure never triggers an unfiltered retry. The records observer runs inside the existing snapshot
+  namespace. The OCI backend keeps Podman's own profile.
+
+### Profile observer upgrade
+
+For the 2027-01-02 seccomp change, review the installed `scripts/lib/isolation.py` and the following
+`profiles/<profile>/observer.py` files together. The shared launcher is part of the trusted installation.
+The closed checker key sets stay unchanged. Only the `observer.py` value changes when upgrading from
+`7b93a46`. These release digests are for comparison only. The authority's committed files remain decisive.
+
+| Profile | New SHA-256 of `observer.py` |
+|---|---|
+| `browser-static-v1` | `eb59ac950f96843599c52094b3d40039aa4d5ee3e570715191d38083d04b49c1` |
+| `cli-json-v1` | `a4d9670c23d046987f7944416201b3ff5f603e28675781aa9470ac495c780385` |
+| `http-sqlite-v1` | `92fcaae963aa5fc952e9671733653044393a0f37cca1bf342ffd8045479f932b` |
+| `python-library-v1` | `92fcaae963aa5fc952e9671733653044393a0f37cca1bf342ffd8045479f932b` |
+| `queue-worker-v1` | `92fcaae963aa5fc952e9671733653044393a0f37cca1bf342ffd8045479f932b` |
+
+For each installed profile, compare the remaining entries with the reviewed release before committing
+the new digest in `project-approvals`. For CLI use `observer-pins.json` (2.0) and
+`observer-pins.v2.1.json` (2.1). Other profiles use `observer-pins.<profile>.json` and
+`observer-pins.<profile>.v2.1.json`. Keep each file's own schema and optional seed keys.
+An old digest fails with `observer_pin_mismatch` (exit 5). Roll back the installation and the
+corresponding authority commit together.
 
 ## Where the seam plugs in
 
 `findings._namespace_works` and `findings._isolated` resolve their launch through
 `isolation.snapshot_launch`; with the default backend both use the same bwrap argv (the
 bind-faking double in `test_isolation_backend.py` still passes), started through `isolation.run_bwrap`.
-`project_cli.check` calls `isolation.assert_supported_role` first. `_ENV` contents and the
-profile observer files are untouched (no pin event).
+`project_cli` checks the requested role before invoking the profile observer. Both launch paths share
+the filter setup. Bounded capture, the fixed environment and status handling stay with the observer.
 
 ## Scoped commands
 

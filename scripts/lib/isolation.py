@@ -344,17 +344,27 @@ def seccomp_program(machine=None):
 
 
 def run_bwrap(command, *, pass_fds=(), **kwargs):
-    """`subprocess.run` for a bwrap argv, with the system call filter attached. bwrap reads the program from an
-    inherited fd, so every launch gets a pipe of its own."""
+    """Run bwrap to completion with the host's system call filter."""
+    return _launch_bwrap(subprocess.run, command, pass_fds, kwargs)
+
+
+def popen_bwrap(command, *, pass_fds=(), **kwargs):
+    """Start a filtered bwrap child. The caller owns its pipes, deadline and reaping."""
+    return _launch_bwrap(subprocess.Popen, command, pass_fds, kwargs)
+
+
+def _launch_bwrap(launch, command, pass_fds, kwargs):
+    # bwrap consumes a fresh program per invocation. Popen inherits the read end at
+    # spawn, so the parent can close its copy before the caller starts capturing.
     program = seccomp_program()
     if program is None:
-        return subprocess.run(command, pass_fds=pass_fds, **kwargs)
+        return launch(command, pass_fds=pass_fds, **kwargs)
     read_end, write_end = os.pipe()
     try:
         with os.fdopen(write_end, "wb") as pipe:
             pipe.write(program)  # far below a pipe's capacity: it never blocks
-        return subprocess.run([command[0], "--seccomp", str(read_end), *command[1:]],
-                              pass_fds=(*pass_fds, read_end), **kwargs)
+        return launch([command[0], "--seccomp", str(read_end), *command[1:]],
+                      pass_fds=(*pass_fds, read_end), **kwargs)
     finally:
         os.close(read_end)
 

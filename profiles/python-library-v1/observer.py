@@ -55,13 +55,15 @@ def parse_status(lines, returncode):
 
 
 def observe(namespace, state, argv):
+    from lib.isolation import popen_bwrap
+
     with tempfile.TemporaryFile() as status:
         fd = status.fileno()
         command = [*namespace, "--bind", os.fspath(state), "/state", "--chdir", "/state",
                    "--json-status-fd", str(fd), "--", "/usr/bin/python3", "-I", "-S", "-B", *argv]
         try:
-            with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                  pass_fds=(fd,), env={"PATH": "/usr/bin:/bin", "HOME": "/tmp", "LC_ALL": "C.UTF-8"}) as proc:
+            with popen_bwrap(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             pass_fds=(fd,), env={"PATH": "/usr/bin:/bin", "HOME": "/tmp", "LC_ALL": "C.UTF-8"}) as proc:
                 try:
                     sample = capture(proc)
                 finally:
