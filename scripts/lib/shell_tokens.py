@@ -37,6 +37,8 @@ class Part:
     # $(...) belongs to this lexical source. Descendants keep absolute
     # offsets here, even if this part is inside a double-quoted word.
     nested: tuple[Token, ...] | None = None
+    # The $(...) parts inside $((...)).
+    inner: tuple[Part, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,9 +183,19 @@ def _expansion(source: str, i: int, quoted: bool, depth: int) -> Part | None:
     else:
         return None
     value = source[i : end + 1]
-    if "$(" in value[2:] or "`" in value:
+    if "`" in value or (kind == "parameter" and "$(" in value[2:]):
         raise ShellSyntaxError("nested expansion with unknown effects")
-    return Part(kind, i, end + 1, value, quoted)
+    inner: list[Part] = []
+    at = source.find("$(", i + 3, end)
+    if at >= 0 and _close(source, i + 3, ")") != end - 1:  # $((a); b) runs a and b
+        raise ShellSyntaxError("nested expansion with unknown effects")
+    while at >= 0:
+        part = _expansion(source, at, True, depth + 1)
+        if part is None or part.end > end:
+            raise ShellSyntaxError("nested expansion with unknown effects")
+        inner.extend(part.inner if part.kind == "arithmetic" else (part,))
+        at = source.find("$(", part.end, end)
+    return Part(kind, i, end + 1, value, quoted, inner=tuple(inner))
 
 
 def _word(source: str, start: int, depth: int) -> Token:
@@ -544,7 +556,7 @@ def _commands(tokens: tuple[Token, ...]) -> Iterator[Command]:
     pipeline = False
 
     def expansions(t: Token) -> None:
-        for part in t.parts:
+        for part in (p for outer in t.parts for p in (outer, *outer.inner)):
             if part.kind == "command":
                 start = 2 if part.value.startswith("$(") else 1
                 child = Word(part.value[start:-1])

@@ -772,6 +772,42 @@ def _mentions_lcb_state(root: Path, parsed: shell.Program) -> bool:
     return any(str(state.parent) in cmd_line for state in _lcb_state_dirs(root)[1:])
 
 
+# Builtins that leave something in the shell for a later command: a name, a function, an option or a directory list.
+_SHELL_STATE_CMDS = frozenset({
+    ".", "alias", "builtin", "command", "coproc", "declare", "enable", "eval", "exec", "export", "getopts", "hash",
+    "let", "local", "mapfile", "popd", "pushd", "read", "readarray", "readonly", "set", "shopt", "source", "trap",
+    "typeset", "unalias", "unset",
+})
+
+
+def _state_is_only_read(root: Path, parsed: shell.Program) -> bool:
+    """Only whole reading pipelines name LCB state. The commands beside them never name it and hand nothing over, so
+    the guard would allow each of them as a call of its own."""
+    source, tokens = parsed.source, parsed.tokens
+    if (
+        len(parsed.commands) > _MAX_SEGMENTS or "$_" in source or "${_" in source
+        or any(t.incomplete or t.role not in ("", "target") or t.kind in ("COMMENT", "HEREDOC") for t in tokens)
+        or (_GIT_DIR_MENTION_RE.search(source) and _LCB_WORD_RE.search(source))
+    ):
+        return False
+    for command in parsed.commands:
+        rest = _strip_env_prefix(list(command.argv))
+        if not rest or rest[0] in _SHELL_STATE_CMDS:
+            return False
+    parts, start = [], 0
+    for token in tokens:
+        if token.kind == "OP" and token.value not in ("|", "|&"):
+            parts.append(source[start:token.start])
+            start = token.end
+    for part in (*parts, source[start:]):
+        line = shell.program(part)
+        if _mentions_lcb_state(root, line) and (
+            any(c.argv[:1] == ("cd",) for c in line.commands) or not _command_is_read_only(line)
+        ):
+            return False
+    return True
+
+
 _TAR_COMMANDS = frozenset({"tar", "bsdtar", "gtar"})
 _ARCHIVE_EXTRACTORS = _TAR_COMMANDS | {"unzip", "cpio", "7z", "7za"}
 _COPY_CMDS = frozenset({"cp", "rsync", "install"})
@@ -2641,6 +2677,7 @@ def _walk_program(
     if (
         (scope is not None or (enrolled and any(t.incomplete for t in parsed.tokens)))
         and _mentions_lcb_state(root, parsed) and not _command_is_read_only(parsed)
+        and not _state_is_only_read(root, parsed)
     ):
         return _with_next(
             "Blocked command that names LCB state (.lcb/ or <git-dir>/lcb/) and does more than read it",
