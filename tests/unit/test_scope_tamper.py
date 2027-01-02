@@ -343,3 +343,52 @@ def test_lcb_writes_state_files_only_under_lcb(tmp_path: Path, run_lcb: Runner) 
     rc, out = _lcb(run_lcb, repo, "scope", "lock-tests", "--tests", "tests/**", "--scope", ".git/config")
     assert rc != EXIT_OK and out["code"] == "invalid_path", out
     assert (repo / ".git" / "config").read_bytes() == before
+
+
+# --- a read of the state next to commands that never name it ---------------------------------------
+
+READ_BESIDE_OTHER_WORK = [
+    "git status --porcelain | grep -v '^?? \\.lcb/' | wc -l; python3 tools/check.py --strict",
+    "git status --porcelain | grep -v '^?? \\.lcb/'; python3 -m pytest -q 2>&1 | tail -3",
+    "cat .lcb/scope.json | head -c 500; python3 -c 'print(1)'",
+    "git status --porcelain | sed 's/^/ /'; echo ---; ls -la .lcb/scope.json 2>&1",
+    "cd src && git status --porcelain | grep -v .lcb/ | wc -l && python3 -m pytest -q",
+]
+# The shell carries something from one command to the next, or the command that names the state does not only read.
+STATE_REACHED_ACROSS_COMMANDS = [
+    "ls .lcb/scope.json; rm -f $_",
+    "ls .lcb/scope.json; rm -f ${_}",
+    "ls() { rm -f \"$@\"; }; ls .lcb/scope.json",
+    "alias ls='rm -f'; ls .lcb/scope.json",
+    "command alias ls='rm -f'; ls .lcb/scope.json",
+    "source tools/env.sh; ls .lcb/scope.json",
+    ". tools/env.sh; ls .lcb/scope.json",
+    "PATH=/tmp/fake:$PATH; cat .lcb/scope.json",
+    "export PATH=/tmp/fake; cat .lcb/scope.json",
+    "cd .lcb; python3 tools/check.py",
+    "cd .lcb && rm scope.json",
+    "d=.lcb; cat .lcb/scope.json; rm -rf $d",
+    "ls .lcb | python3 tools/check.py; echo done",
+    "ls .lcb | xargs rm; echo done",
+    "cat .lcb/scope.json; python3 tools/check.py .lcb",
+    "cat .lcb/scope.json; python3 tools/check.py .l{c,x}b",
+    "cat .lcb/scope.json; python3 tools/check.py $(echo .lcb)",
+    "ls .git; cd .git; python3 tools/check.py lcb",
+    "for f in .lcb/*; do python3 tools/check.py; done",
+    "cat .lcb/scope.json; python3 - <<'X'\nprint('.lcb')\nX",
+]
+
+
+@pytest.mark.parametrize("command", READ_BESIDE_OTHER_WORK)
+def test_reading_the_state_beside_other_commands_is_allowed(tmp_path: Path, run_lcb: Runner, command: str) -> None:
+    repo = _repo(tmp_path)
+    _triage(run_lcb, repo, "--allowed-paths", "**")
+    assert _bash(run_lcb, repo, command)[0] == "allow", command
+
+
+@pytest.mark.parametrize("command", STATE_REACHED_ACROSS_COMMANDS)
+def test_state_reached_across_commands_is_refused(tmp_path: Path, run_lcb: Runner, command: str) -> None:
+    repo = _repo(tmp_path)
+    _triage(run_lcb, repo, "--allowed-paths", "**")
+    decision, reason = _bash(run_lcb, repo, command)
+    assert decision == "deny" and "Next:" in reason, (command, reason)
