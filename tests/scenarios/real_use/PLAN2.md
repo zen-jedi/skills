@@ -92,4 +92,21 @@ that a removed part would have stopped, that part is proposed for return.
 
 ## Repairs during the run
 
-None yet.
+Made before any verdict was read:
+
+- `triage --dry-run` had been counted as setting a scope. 5,577 commands became 5,449.
+- Arguments of logged `triage` calls were cleaned of a stray `2` from `2>&1`, of a removed flag for *after* and of a
+  `--base-ref` that no longer resolves.
+- Both versions used a faster import search in `triage`. On seven commits the answers equal those of the full search.
+
+Made after verdicts were read, so they could favor one side. Each applies to both versions alike, and the counts without
+them are in the report:
+
+- Items after the end of a scope were dropped. Agents also end a scope with `mv`, `git clean` or a script.
+- Items were dropped where the log shows another scope than the rebuilt one.
+- Caches that bring their own `.gitignore` are not files git keeps.
+- A call of `triage` or `verify` is not a change of LCB's state by hand. The readers had marked 25 of them as such. This
+  raises the false refusals.
+- Six `git stash` calls were put back one or two calls later, and two commands wrote into the copy only because their
+  folder outside the repository was missing there. None of the eight counts as a real mistake. This lowers the real ones.
+- `sandbox-exec` was judged from its conditions. The first 60 starts used scopes without a record and prove nothing.

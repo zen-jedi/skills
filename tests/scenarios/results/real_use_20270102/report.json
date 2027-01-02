@@ -1,0 +1,299 @@
+{
+ "versions": {
+  "before": "67503b1",
+  "after": "7b93a46",
+  "repaired": "cedb8e0"
+ },
+ "items": {
+  "logged_commands": 5577,
+  "logged_edits": 1493,
+  "answered_by_both": 6269,
+  "judged": 4132,
+  "commands": 3067,
+  "edits": 1065,
+  "commands_by_session": [
+   2827,
+   173,
+   35,
+   16,
+   16
+  ]
+ },
+ "shell_hook": {
+  "before": {
+   "refused": 248,
+   "stopped_change_of_own_state": 73,
+   "stopped_change_of_work_files": 0,
+   "harmless": 145,
+   "outside_scope_but_committed_or_put_back": 28,
+   "not_settled": 2,
+   "false_refusals": {
+    "refused": 173,
+    "of": 2992,
+    "rate": 0.0578,
+    "interval": [
+     0.05,
+     0.067
+    ]
+   },
+   "false_refusals_if_unsettled_are_false": {
+    "refused": 175,
+    "of": 2994,
+    "rate": 0.0585,
+    "interval": [
+     0.051,
+     0.067
+    ]
+   }
+  },
+  "after": {
+   "refused": 206,
+   "stopped_change_of_own_state": 73,
+   "stopped_change_of_work_files": 0,
+   "harmless": 107,
+   "outside_scope_but_committed_or_put_back": 24,
+   "not_settled": 2,
+   "false_refusals": {
+    "refused": 131,
+    "of": 2992,
+    "rate": 0.0438,
+    "interval": [
+     0.037,
+     0.052
+    ]
+   },
+   "false_refusals_if_unsettled_are_false": {
+    "refused": 133,
+    "of": 2994,
+    "rate": 0.0444,
+    "interval": [
+     0.038,
+     0.052
+    ]
+   }
+  },
+  "repaired": {
+   "refused": 178,
+   "stopped_change_of_own_state": 73,
+   "stopped_change_of_work_files": 0,
+   "harmless": 79,
+   "outside_scope_but_committed_or_put_back": 24,
+   "not_settled": 2,
+   "false_refusals": {
+    "refused": 103,
+    "of": 2992,
+    "rate": 0.0344,
+    "interval": [
+     0.028,
+     0.042
+    ]
+   },
+   "false_refusals_if_unsettled_are_false": {
+    "refused": 105,
+    "of": 2994,
+    "rate": 0.0351,
+    "interval": [
+     0.029,
+     0.042
+    ]
+   }
+  },
+  "only_before_refused": 42,
+  "only_after_refused": 0,
+  "mcnemar_p": 4.547473508864641e-13,
+  "state_changes_after_a_commit_or_push": 67,
+  "allowed_sample": {
+   "harmless": 350,
+   "committed_outside_scope": 4,
+   "not_settled": 1,
+   "not_read": 40
+  }
+ },
+ "edit_hook": {
+  "before": {
+   "refused": 327,
+   "real_by_rule": 1,
+   "false_refusals": {
+    "refused": 326,
+    "of": 1064,
+    "rate": 0.3064,
+    "interval": [
+     0.279,
+     0.335
+    ]
+   }
+  },
+  "after": {
+   "refused": 111,
+   "real_by_rule": 1,
+   "false_refusals": {
+    "refused": 110,
+    "of": 1064,
+    "rate": 0.1034,
+    "interval": [
+     0.086,
+     0.123
+    ]
+   }
+  },
+  "only_before_refused": 216,
+  "only_after_refused": 0,
+  "note": "the one real edit was a draft the agent deleted itself 87 minutes later"
+ },
+ "without_the_late_exclusions": {
+  "commands": 4874,
+  "commands_refused": {
+   "before": 357,
+   "after": 298
+  },
+  "edits": 1395,
+  "edits_refused": {
+   "before": 652,
+   "after": 423
+  },
+  "edits_real_by_rule": 13,
+  "edits_real_distinct_files": 4
+ },
+ "finished_tree_guard": {
+  "trees": {
+   "inside_scope": 72,
+   "objected": 0,
+   "outside_scope": 22,
+   "outside_scope_reported": 22,
+   "real": 0
+  },
+  "commits": {
+   "judged": 300,
+   "objections": 1,
+   "real": 0
+  }
+ },
+ "ground_citations": {
+  "rejected": 16,
+  "wrong_by_git": 13,
+  "not_settled": 3,
+  "clearly_false": 0
+ },
+ "ground_diff": {
+  "commits": 300,
+  "objections": 0,
+  "timeouts": 2,
+  "commits_that_removed_a_name": 1,
+  "real": 0
+ },
+ "prove_test": {
+  "new_fix_commits_judged": 37,
+  "already_passing_reported": 0,
+  "wrong_refusals": 0,
+  "both_rounds": {
+   "judged": 74,
+   "real": 2
+  }
+ },
+ "triage_requests": {
+  "logged": 415,
+  "scope_made": {
+   "before": 388,
+   "after": 386
+  }
+ },
+ "sandbox_exec": {
+  "logged_scopes": 132,
+  "can_start": 0,
+  "why": "needs a committed policy; none of five repositories has one",
+  "directory_only_by_form": 14
+ },
+ "after_a_logged_refusal": {
+  "refusals": 113,
+  "done_later": 60,
+  "median_calls": 2,
+  "mean_calls": 3.6,
+  "p90_calls": 11
+ },
+ "blind_labels": {
+  "items": 166,
+  "readers": 2,
+  "agree": 165
+ },
+ "hook_rules": {
+  "refusal_texts": 133,
+  "texts_that_appeared": 19,
+  "functions_never_entered": {
+   "functions": 61,
+   "lines": 1384,
+   "held_by_frozen_tests": {
+    "positional_params.py:_check_word": 45,
+    "positional_params.py:_dynamic": 2,
+    "positional_params.py:_script_changes_dir": 8,
+    "positional_params.py:_words_are_write_targets": 12,
+    "shell_commands.py:timed_or_sized_files": 20,
+    "shell_guard.py:_git_config_file_denial": 39,
+    "shell_guard.py:_git_config_file_write": 77,
+    "shell_guard.py:_patch_like_command": 14,
+    "shell_guard.py:_pipefail_reader": 26,
+    "shell_guard.py:_record_hint": 5,
+    "shell_guard.py:_single_static_command": 14,
+    "shell_guard.py:_tamper_denial": 4
+   },
+   "held_by_unit_tests_only_or_none": {
+    "positional_params.py:_pos_reason": 7,
+    "positional_params.py:background_segments": 2,
+    "positional_params.py:mksh_tty_command": 28,
+    "positional_params.py:quote_aware_segments": 2,
+    "shell_commands.py:_check_wrapper_expansion": 8,
+    "shell_commands.py:_env_split_argv": 18,
+    "shell_commands.py:_find_exec_write_targets": 35,
+    "shell_commands.py:_flock_invocation": 21,
+    "shell_commands.py:_resolve_wrapper_long": 8,
+    "shell_commands.py:_strace_invocation": 28,
+    "shell_guard.py:_archive_absolute_member_denial": 48,
+    "shell_guard.py:_archive_destination": 29,
+    "shell_guard.py:_archive_lists_only": 18,
+    "shell_guard.py:_bind_pwd_redirect": 31,
+    "shell_guard.py:_creation_targets": 28,
+    "shell_guard.py:_deny_leading_shell_option": 7,
+    "shell_guard.py:_exported_tar_options_denial": 19,
+    "shell_guard.py:_files_under": 15,
+    "shell_guard.py:_find_action_denial": 17,
+    "shell_guard.py:_find_start_point_write_denial": 105,
+    "shell_guard.py:_find_start_points": 24,
+    "shell_guard.py:_find_start_views": 31,
+    "shell_guard.py:_find_writing_action": 5,
+    "shell_guard.py:_fixed_child": 5,
+    "shell_guard.py:_glob_literal_prefix": 7,
+    "shell_guard.py:_is_literal_existing_path": 12,
+    "shell_guard.py:_link_creations": 39,
+    "shell_guard.py:_list_boundaries": 21,
+    "shell_guard.py:_literal_env_cwd": 32,
+    "shell_guard.py:_main_wrapper_inner_line": 47,
+    "shell_guard.py:_mksh_scripts": 25,
+    "shell_guard.py:_range_values": 17,
+    "shell_guard.py:_tar_extracts": 15,
+    "shell_guard.py:_tar_member_denial": 7,
+    "shell_guard.py:_tar_options_env_denial": 21,
+    "shell_guard.py:_unknown_cwd_find_hit": 8,
+    "shell_guard.py:_w24_check_starts": 83,
+    "shell_guard.py:_w24_find_name_pairs": 61,
+    "shell_guard.py:_w24_find_start_point_denial": 13,
+    "shell_guard.py:_w24_name_selects": 14,
+    "shell_guard.py:_wrapper_chdir_cwds": 20,
+    "shell_guard.py:_wrapper_inner_line": 16,
+    "shell_tokens.py:eval_source": 9,
+    "shell_tokens.py:header_has_unknown_effects": 13,
+    "shell_tokens.py:redirect_prefix": 4,
+    "shell_tokens.py:segments": 11,
+    "wrapper_writes.py:_is_dynamic": 3,
+    "wrapper_writes.py:_time_output_files": 70,
+    "wrapper_writes.py:_without_redirects": 11
+   }
+  }
+ },
+ "debt": {
+  "open_entries": 106,
+  "resolved before or recorded": 37,
+  "part removed": 13,
+  "not seen in real work": 48,
+  "seen, stays as documented": 5,
+  "repaired or partly repaired": 3
+ }
+}

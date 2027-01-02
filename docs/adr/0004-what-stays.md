@@ -2,7 +2,8 @@
 
 - **Date:** 2027-01-01
 - **Status:** measured, decided by the registered rule and carried out. The owner approved every removal except
-  `sandbox-profile`. The count on sessions after the removals is still open.
+  `sandbox-profile`. The [second count](#second-count-2027-01-02) proposes to remove the scope as well, which the owner
+  has not decided. A count on sessions after the removals is still open.
 - **Evidence:** [plan](../../tests/scenarios/real_use/PLAN.md), published as `90478d5` before the first replay, and
   [counts](../../tests/scenarios/results/real_use_20270101/report.json). The repositories and logs are private, so only
   counts are here.
@@ -101,3 +102,40 @@ the real boundary for shell writes.
 - **The judge can miss.** A violation nobody noticed looks harmless. One deleted test name did come back later, in a merge
   of 5,269 files where the same name was used for another test.
 - The count has to be repeated on sessions after the removals. Until then this is provisional.
+
+## Second count, 2027-01-02
+
+The rule was [published first](../../tests/scenarios/real_use/PLAN2.md) as `d21c0f7`. Every logged command and edit was
+judged by `67503b1` (before the removals) and `7b93a46` (after), at its own commit and scope. Counts are in
+[the report](../../tests/scenarios/results/real_use_20270102/report.json).
+
+**The removals made nothing worse.** 42 commands and 216 edits that *before* refused now pass, and all of them were
+harmless or wanted. Nothing is refused only by *after* (exact McNemar p < 0.001).
+
+| Part | Real mistakes stopped | Harmless work refused | By the rule |
+|---|---|---|---|
+| Shell hook | 73 of 3,067 commands, all of them an agent clearing LCB's own state; in work files 0 | 131 of 2,992, 4.4% (3.7–5.2%); 103, 3.4% (2.8–4.2%) after the repair | repaired, **keep** |
+| Edit hook | 1 of 1,065 edits, a draft the agent deleted itself | 110 of 1,064, 10.3% (8.6–12.3%) | **propose removal** |
+| `guard` on the finished tree | 0 in 94 trees and 300 commits | 22 trees, 1 commit | **propose removal** |
+| `ground` on citations | 13 wrong line ranges | none clear, 3 not settled | **keep** |
+| `ground --diff` | 0 in 300 commits | 0 | **propose removal** |
+| `prove-test` | 0 in 37 new fix commits, 2 in all 74 | 0 | too little data, the owner decides |
+| `sandbox-exec` | | starts for 0 of 132 logged scopes | needs a committed policy; no repository has one |
+| `sandbox-profile`, `project build` | never called | | too little data |
+
+**Read beside the rule.** The shell hook passes only because the rule counts LCB's own state. 67 of those 73 commands came
+after a commit or push, when the agent was done and threw the scope away. In the work files of these logs the scope stopped
+no mistake that lasted. What it did stop was work that was wanted: 108 refused edits went to files that were committed
+within a day. If the edit hook and `guard` go, the shell hook protects a scope that nothing else enforces. So the
+proposal is to remove the scope as a whole: both hooks, `guard`, `triage` and `scope`. That needs the owner, because
+frozen tests pin it.
+
+**Code no real command needed.** 19 of the hook's 133 refusal texts ever appeared. In the five modules that read shell text,
+61 functions with 1,384 lines were never entered by any logged command or edit. Frozen tests reach 12 of them (266 lines),
+the other 49 (1,118 lines) are reached by unit tests only or by nothing. Their removal is proposed, listed by name in the
+report. If the scope goes, they go with it. This says they are rare here, not that they are wrong.
+
+**Limits.** One session holds 92% of the commands. The agents knew that a hook was watching, so what they avoided is not
+in the logs. 4,132 of 6,269 answered items were judged; the rest had no certain scope. That exclusion came after some
+verdicts were known. Without it the edit hook has 13 real refusals in 4 files against 410 false ones, still over the limit.
+The installed copies in use are older than the removals, so the third count has no data until they are updated.
