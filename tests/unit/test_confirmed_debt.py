@@ -193,10 +193,28 @@ def test_recorded_bypasses_no_longer_reproduce(repo, line, scope):
 # Refused by design or judged too costly to read. An accepted limit that starts to pass should be noticed.
 @pytest.mark.parametrize("line", [
     "cat .lcb/scope.json | python3 -m json.tool", "python3 -c \"print('.lcb')\"",
-    "A=$(( $(date +%s) + 1 ))", "bash -euo pipefail -c 'python3 -c 1'", "unzip -p a.zip x",
+    "bash -euo pipefail -c 'python3 -c 1'", "unzip -p a.zip x",
 ])
 def test_accepted_false_refusals_are_pinned(repo, line):
     assert "Next:" in (check(repo, line, DIRECT) or "")
+
+
+@pytest.mark.parametrize("line", [
+    "A=$(( $(date +%s) + 1 ))", 'sed -n "$(( $(grep -n x src/a.py | cut -d: -f1) + 5 )),+4p" src/a.py',
+    'echo "$(( ($(date +%s)-START)/60 )) min"', "echo $(( $(( $(date +%s) )) + ${N:-$(date +%s)} ))",
+])
+def test_a_reading_command_inside_arithmetic_is_allowed(repo, line):
+    assert check(repo, line, DIRECT, POLICY) is None
+
+
+@pytest.mark.parametrize("line", [
+    "echo $(( $(rm migrations/001.sql) + 1 ))", 'echo "$(( 1 + $(( $(rm migrations/001.sql) )) ))"',
+    "echo $(( ${N:-$(rm migrations/001.sql)} ))", "echo $(( `rm migrations/001.sql` ))", "echo $(( $(rm .lcb/scope.json) ))",
+    "echo $((rm migrations/001.sql); $(ls src))",
+    "cat <<E\n$(( $(rm migrations/001.sql) ))\nE",
+])
+def test_a_writing_command_inside_arithmetic_is_refused(repo, line):
+    assert "Next:" in (check(repo, line, DIRECT, POLICY) or "")
 
 
 @pytest.mark.parametrize("line", [
